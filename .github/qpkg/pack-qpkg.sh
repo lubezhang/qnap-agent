@@ -7,20 +7,35 @@ BIN_PATH="${BIN_PATH:-/work/target/aarch64-unknown-linux-musl/release/qnap-agent
 OUT_DIR="${OUT_DIR:-/work/dist-qpkg}"
 
 apk add --no-cache \
-  bash git tar gzip xz file coreutils diffutils rsync findutils sed gawk \
-  python3 py3-pillow rsvg-convert
+  bash git tar gzip bzip2 xz file coreutils diffutils rsync findutils grep sed gawk \
+  gcc musl-dev python3 py3-pillow rsvg-convert
 
-# Ensure hardcoded paths expected by QNAP QDK qbuild exist on Alpine
+# Ensure all hardcoded paths expected by QNAP QDK qbuild exist on Alpine
 for pair in \
-  "/bin/cut:$(command -v cut)" \
-  "/bin/tar:$(command -v tar)" \
-  "/bin/sed:$(command -v sed)" \
-  "/bin/cp:$(command -v cp)" \
-  "/bin/ls:$(command -v ls)" \
-  "/bin/rm:$(command -v rm)" \
-  "/bin/cat:$(command -v cat)" \
-  "/bin/dd:$(command -v dd)" \
-  "/usr/bin/expr:$(command -v expr)"; do
+  "/bin/bash:$(command -v bash || true)" \
+  "/bin/cat:$(command -v cat || true)" \
+  "/bin/chmod:$(command -v chmod || true)" \
+  "/bin/cp:$(command -v cp || true)" \
+  "/bin/cut:$(command -v cut || true)" \
+  "/bin/dd:$(command -v dd || true)" \
+  "/bin/echo:$(command -v echo || true)" \
+  "/bin/grep:$(command -v grep || true)" \
+  "/bin/gunzip:$(command -v gunzip || true)" \
+  "/bin/gzip:$(command -v gzip || true)" \
+  "/bin/ls:$(command -v ls || true)" \
+  "/bin/mkdir:$(command -v mkdir || true)" \
+  "/bin/mv:$(command -v mv || true)" \
+  "/bin/rm:$(command -v rm || true)" \
+  "/bin/sed:$(command -v sed || true)" \
+  "/bin/tar:$(command -v tar || true)" \
+  "/bin/uname:$(command -v uname || true)" \
+  "/usr/bin/basename:$(command -v basename || true)" \
+  "/usr/bin/bunzip2:$(command -v bunzip2 || true)" \
+  "/usr/bin/expr:$(command -v expr || true)" \
+  "/usr/bin/hexdump:$(command -v hexdump || true)" \
+  "/usr/bin/rsync:$(command -v rsync || true)" \
+  "/usr/bin/tail:$(command -v tail || true)" \
+  "/usr/bin/whoami:$(command -v whoami || true)"; do
   dst="${pair%%:*}"
   src="${pair#*:}"
   if [ ! -e "$dst" ] && [ -n "$src" ]; then
@@ -32,7 +47,15 @@ if [ ! -d /opt/QDK ]; then
   git clone --depth 1 https://github.com/qnap-dev/QDK.git /opt/QDK
 fi
 chmod +x /opt/QDK/shared/bin/qbuild
-printf 'QDK_PATH=/opt/QDK/shared\n' > /etc/qdk.conf
+
+# Build and install QDK's native qpkg_encrypt checksum tool for non-QTS hosts
+gcc -O2 -o /bin/qpkg_encrypt /opt/QDK/src/qpkg_encrypt.c
+chmod 755 /bin/qpkg_encrypt
+
+# qbuild reads /etc/config/qdk.conf first; without it, QDK's bundled shared/qdk.conf
+# rewrites QDK_PATH based on `pwd` and breaks template lookup outside the QDK tree.
+mkdir -p /etc/config
+printf 'QDK_VERSION=2.5.4\nQDK_PATH=/opt/QDK/shared\n' > /etc/config/qdk.conf
 
 STAGE=/tmp/qpkg-stage
 rm -rf "$STAGE" "$OUT_DIR"
@@ -74,7 +97,7 @@ print("Generated & verified 3 GIF89a QPKG icons.")
 PYEOF
 
 cd "$STAGE"
-QDK_PATH=/opt/QDK/shared /opt/QDK/shared/bin/qbuild --build-arch arm_64 --build-dir "$OUT_DIR"
+QDK_PATH=/opt/QDK/shared /opt/QDK/shared/bin/qbuild -v --build-arch arm_64 --build-dir "$OUT_DIR"
 
 python3 - <<'PYEOF'
 import glob, hashlib, os
