@@ -1,0 +1,71 @@
+# QnapAgent 开发规范与工程红线
+
+> **项目形态**：**QNAP NAS（QTS App Center）原生 `.qpkg` 插件**（非 Docker 容器、非通用桌面程序），面向 ARM64 QNAP 设备（以 TS-428 为硬件基准）。  
+> **目标读者**：在本仓库执行研发、重构、排错与审查的工程师及 AI Coding Agent。  
+> **配套文档**：[系统架构设计](../architecture/system-architecture.md) · [全量功能需求（PRD）](../requirements/2026-12-28-full-prd/full-prd.md) · [GEMINI.md](../../GEMINI.md) · [README.md](../../README.md)
+
+---
+
+## 1. 工具链与 TS-428 硬件红线
+
+- **工具链与静态编译**：统一使用 Rust `edition = "2024"`、`rust-version = "1.96.0"`，目标平台为 `aarch64-unknown-linux-musl` 全静态单二进制（兼容 QTS 4.3.6 的 Linux 4.2.x 老内核与旧 `glibc`）。
+- **`ZeroClaw` 组合与反腐层（ACL）**：
+  - 仅按需引入 `zeroclaw-{providers, memory, security, runtime}`；严禁开启无关 IM 通道、Tauri 桌面 RPC、Postgres/MariaDB/Qdrant 或本地推理特性（本机隔离 Webhook 直接复用 `axum`）。
+  - 所有 `zeroclaw_*` 上游类型必须通过 `src/adapters/` 下的薄 Trait（`LlmGateway`、`MemoryEngine`、`SandboxVault`、`ChannelAdapter`）隔离，禁止直接渗透进 `orchestrator/`、`tools/`、`routes/` 业务层。
+- **TLS 与数据库铁律**：
+  - 所有涉及 HTTPS 的依赖一律 `default-features = false` 并显式切换至 `rustls` + `ring`（如 `rustls-tls-webpki-roots-no-provider` / `__rustls-ring`），**严禁引入 `openssl-sys`**。
+  - `rusqlite`（`0.40`）必须开启 `bundled`（内置 FTS5）+ WAL 模式，采用单写连接 + `spawn_blocking`（或专用 DB Actor 线程），并配置 `cache_size = -4096`、`journal_size_limit = 16777216` 与 `wal_autocheckpoint = 0`（仅在有写入时每 60s 执行 `PASSIVE` checkpoint，无写入零触盘以保护 NAS 机械硬盘休眠）。
+- **QPKG 插件形态与生命周期红线**：
+  - 交付产物是供 QTS **App Center** 安装/启停/升级的原生 `.qpkg` 插件包（脚本模板位于 `.github/qpkg/`：`qpkg.cfg`、`package_routines`、`shared/QnapAgent.sh`、`icon.svg`），运行时安装路径为 `/share/<DATA_VOL>/.qpkg/QnapAgent/`。
+  - `QnapAgent.sh` 与 `package_routines` 必须严格遵循 QTS BusyBox POSIX `sh` 语法（通过 `sh -n` 校验）：通过 `/sbin/getcfg` 读取 `/etc/config/qpkg.conf` 启停状态与 `Install_Path`，强导出 `HOME=${QPKG_DIR}/data` 与 `TMPDIR=${QPKG_DIR}/data/tmp`，PID 文件落盘 `${QPKG_DIR}/data/tmp/qnap-agent.pid`；`stop` 先发 `SIGTERM` 等待优雅排空再兜底强杀。
+  - **升级/重装零数据丢失**：`package_routines` 的预安装、安装后与卸载钩子严禁删除 `${QPKG_DIR}/data/`。
+- **Web 与低内存并发约束**：
+  - `axum 0.8` 路由参数统一使用 `{param}` 和 `/{*path}`，禁止 `:param`；SSE（`text/event-stream`）响应必须排除 gzip 压缩。
+  - Tokio 运行时显式配置 `worker_threads(2)`；坚持 **1 Bot = 1 `tokio` 异步协程**，严禁按 Bot 拉起外部 CLI 子进程，严禁引入 Docker、JVM、Python、本地大模型、本地 ONNX Embedding 或无头 Chromium。
+  - 内存低压保护阀读取 Linux 4.2 兼容的 `/proc/meminfo` 与 `/proc/loadavg`（禁用 `io_uring`、cgroup v2 PSI 与 `bubblewrap`）。
+- **存储与跨插件隔离**：
+  - **严禁**向 `/` 或 QTS `/tmp` RAM Disk 写入任何数据库、缓存、事件日志或临时文件，全部路径必须锚定 `${DATA_DIR}/`（守护脚本强制导出 `HOME` 与 `TMPDIR=${QPKG_DIR}/data/tmp`）。
+  - **严禁**跨插件直接写其他 QPKG（如 `qnap-media-hub`）的 SQLite 数据库；本机跨插件联动一律走 `127.0.0.1` HTTP REST / JSON-RPC + Bearer Token。
+
+## 2. 安全与权限执行细则（不可绕过）
+
+- **默认 `Full Access + Undo`**：常规只读与可逆写操作（目录整理/重命名、下载下发、同卷硬链接归档、记忆与配置调整）默认直接执行不打断，但必须同步写入 `undo_ledger`（支持一键回滚）与 SHA-256 哈希链 `audit_log`。
+- **三条硬红线（任何权限级别均不得跳过）**：
+  1. **`Safety Floor` 与凭据隔离**：禁写 `/etc/config/*`（仅只读 `qpkg.conf`）、禁触 `/tmp`、禁读取/打印 `vault.bin`；文件工具一律通过 `cap-std`（`O_NOFOLLOW`）访问白名单目录防软链逃逸；密钥与 Cookie 采用 `ChaCha20-Poly1305` 加密存储（`zeroize` 用完即擦），LLM 与工具参数仅可见 `cred://<alias>` 句柄，日志与返回文本强制脱敏。
+  2. **物理删除强制审批**：`fs_delete`、删除媒体源文件、清空下载并删本地数据等不可逆操作始终挂起 `ApprovalBroker`，等待用户通过内联卡片点击允许/拒绝（15 分钟超时自动拒绝）。
+  3. **来源防伪标签**：非主人直发内容由宿主强制注入 `[From <who> · <what> · <authority>]` 并转义全角括号与同形异义字符；PT 网页、Webhook 与同伴 Bot 汇报强制标记为 `information only` 并 JSON 字符串化，严禁借用主人权限或批准高危操作。
+- **敏感文件禁提交**：严禁向 Git 提交 `*.qpkg`、`*.db*`、`vault.bin`、明文密码、API Key、PT Cookie 或完整 Token，严禁在日志中打印完整凭据。
+
+## 3. 前端与状态流约定
+
+- `web/` 采用 **Preact 10 + `@preact/signals` + TypeScript + Vite + Tailwind CSS v4**，构建产物经 `rust-embed` 内嵌进单二进制（NAS 运行时零 Node 依赖）。
+- 严格遵循 **HTTP Commands + 单条 `/api/events` SSE Reducer**（支持 `Last-Event-ID` 断线补帧），不引入多余轮询或多路 WebSocket。
+- 界面遵循 *Calm by default* 原则，统一使用语义色彩 Token 支持 Midnight（深色）/ Daylight（浅色）双主题。
+
+## 4. 本地研发、构建流水线、验证门禁与 Git 规范
+
+- **本地研发与打包速查**：
+  - 本地启动：`pnpm --dir web build && cargo run -- --data-dir ./data --port 8630`
+  - **版本号与 GitHub Actions 联动规则**（杜绝多处手动同步漂移）：
+    - 流水线 `.github/workflows/build-qpkg.yml` 自动解析唯一版本号并同时注入 Rust 编译期（`QNAP_AGENT_BUILD_VERSION` → `build.rs` → `APP_VERSION`，覆盖 `/health`、`/api/bootstrap`、Web 侧边栏、`--version` 与 `User-Agent`）以及暂存 `qpkg.cfg` 的 `QPKG_VER`：
+      1. **正式/预发布版本**：推送 `v*` Git Tag（如 `git tag v0.2.0 && git push origin v0.2.0`）→ 版本号自动取 `0.2.0`，并自动发布 GitHub Release 上传 `.qpkg` 与 `SHA256SUMS.txt`；
+      2. **手动指定构建**：在 GitHub Actions 触发 `workflow_dispatch` 并填写 `version` 输入项；
+      3. **分支/PR 持续构建**：读取 `Cargo.toml` 基础版本自动生成 `<base>-dev.<run_number>.<short_sha>`（版本号单调递增，便于直接在 TS-428 App Center 覆盖安装测试）；
+      4. **本地编译**：未设置 `QNAP_AGENT_BUILD_VERSION` 时自动回退为 `Cargo.toml` 的 `version`。
+  - CI 自动打包：使用 GitHub Actions 原生 **`ubuntu-24.04-arm`** Runner：`node:22-alpine` 构建前端 → `rust:1.96-alpine` 静态编译 `aarch64-unknown-linux-musl` 并用 `file` 断言静态链接 → `alpine:3.20` + 官方 QNAP **QDK2 (`qbuild`)** 打包校验并生成 `SHA256SUMS.txt`（细节见[系统架构第 11 节](../architecture/system-architecture.md#11-qpkg-部署规格cicd-流水线与资源预算)）。
+- **排错原则**：修改前先核实真实数据源、调用链与归属层，在根因层修复问题，严禁通过硬编码或兜底展示掩盖上游缺陷。
+- 代码落地后，提交前必须通过对应质量门禁：
+  - Rust：`cargo test`、`cargo build --release`（CI 须通过 `aarch64-unknown-linux-musl` 静态链接断言）；
+  - 前端：`pnpm build` 与 TypeScript 类型检查；
+  - QPKG 脚本：`sh -n` 语法校验。
+- 所有 Git 提交信息统一使用**英文 Conventional Commits**（如 `feat: ...`、`fix: ...`、`docs: ...`、`refactor: ...`、`chore: ...`）。
+
+## 5. 文档管理与命名规范
+
+- **文档目录布局**：全部项目文档统一存放在 `docs/`（[README.md](../../README.md) 仅放项目概览、快速开始与文档索引），禁止在仓库中创建零散临时 `.md` 文件：
+  - `docs/architecture/`：系统分层架构、核心链路与技术选型决策（唯一真源：`system-architecture.md`）。
+  - `docs/dev/`：通用工程约定、环境搭建、常用操作手册与验证门禁（本文档）。
+  - `docs/requirements/`：功能需求、技术调研、设计方案、实现计划与验收记录。
+- **需求目录命名**：每项功能或调研在 `docs/requirements/<requirement-dir>/` 下独立建目录，格式为 `YYYY-MM-DD-` + **最多 3 个全小写英文单词（kebab-case）**，禁止中文或非 ASCII 字符（允许常用缩写，如 `qpkg`、`api`、`mvp`、`pt`、`mcp`、`auth`）。
+- **需求目录内文件命名**：省略重复日期前缀，使用全小写英文 kebab-case 且最多 3 词（不含扩展名），推荐语义后缀：`*-design.md`、`*-plan.md`、`*-api.md` / `*-contract.md`、`*-analysis.md`、`*-verify.md`。
+- **资源与相对路径**：需求截图与静态资源随需求目录存放；文档内所有链接与资源引用一律使用**相对路径**（如 `./stage1-plan.md`、`../../architecture/system-architecture.md`），**严禁硬编码本机绝对路径**（`file:///` 或 `/Users/...`）。移动或重命名文档时须同步检查并修复受影响的相对链接。

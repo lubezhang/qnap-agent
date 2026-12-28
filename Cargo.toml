@@ -1,0 +1,78 @@
+[package]
+name = "qnap-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.0"
+description = "Grok-Bot-style multi-agent QPKG powered by ZeroClaw core crates for ARM64 QNAP NAS"
+
+[dependencies]
+# ZeroClaw core crates (minimal features, strictly zero OpenSSL)
+zeroclaw-providers = { git = "https://github.com/zeroclaw-labs/zeroclaw", tag = "v0.9.1" }
+zeroclaw-memory = { git = "https://github.com/zeroclaw-labs/zeroclaw", tag = "v0.9.1", default-features = false }
+zeroclaw-security = { git = "https://github.com/zeroclaw-labs/zeroclaw", tag = "v0.9.1" }
+zeroclaw-config = { git = "https://github.com/zeroclaw-labs/zeroclaw", tag = "v0.9.1", default-features = false }
+
+# Async runtime (main.rs explicitly sets worker_threads(2))
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "sync", "time", "net", "process"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+async-trait = "0.1"
+dashmap = "6"
+
+# Web / SSE / Static embed
+axum = { version = "0.8", features = ["ws"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
+rust-embed = "8"
+mime_guess = "2"
+
+# HTTP client (rustls + ring only, zero openssl-sys)
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots-no-provider", "__rustls-ring", "socks"] }
+
+# Embedded SQLite + FTS5 (bundled in rusqlite 0.40 enables FTS5 by default)
+rusqlite = { version = "0.40", features = ["bundled", "functions", "fallible_uint"] }
+
+# Serialization, config & JSON Schema
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+toml = "1"
+
+# Crypto Vault (ChaCha20-Poly1305) & capability sandbox (cap-std)
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.10"
+hex = "0.4"
+base64 = "0.22"
+subtle = "2"
+zeroize = { version = "1.8", features = ["derive", "alloc"] }
+cap-std = "4"
+
+# Errors, logging, regex, time, IDs, CLI
+anyhow = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+regex = "1.10"
+uuid = { version = "1", features = ["v4", "v7"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+http-body-util = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"

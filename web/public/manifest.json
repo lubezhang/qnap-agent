@@ -1,0 +1,10 @@
+{
+  "name": "QnapAgent 家庭中枢",
+  "short_name": "QnapAgent",
+  "description": "QNAP ARM64 NAS 多角色协作 AI Agent 工作台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": []
+}

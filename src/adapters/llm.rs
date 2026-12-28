@@ -1,0 +1,574 @@
+//! Anti-corruption layer for LLM streaming & connectivity probing.
+//!
+//! Supports OpenAI-Compatible (DeepSeek reasoning_content, OpenAI, OpenRouter, Ollama, vLLM)
+//! and Anthropic Messages API (with ephemeral prompt-cache breakpoint on `system_stable`
+//! and Extended Thinking streaming). Strictly uses rustls + ring (zero OpenSSL).
+
+use crate::contracts::{ProviderKind, ProviderRecord, ToolSpec};
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmMessage {
+    pub role: LlmRole,
+    pub content: String,
+    #[serde(default)]
+    pub tool_calls: Vec<LlmToolCall>,
+    pub tool_call_id: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmRequest {
+    pub provider: ProviderRecord,
+    pub api_key: Option<String>,
+    pub model: String,
+    /// Byte-stable prefix (SOUL + tools contract + provenance) for cache hit maximization.
+    pub system_stable: String,
+    /// Dynamic roster / memory / 48h brief injected after the cache breakpoint.
+    pub system_volatile: String,
+    pub messages: Vec<LlmMessage>,
+    pub tools: Vec<ToolSpec>,
+    pub max_tokens: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum LlmStreamDelta {
+    Text(String),
+    Reasoning(String),
+    ToolCall(LlmToolCall),
+    Done { finish_reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+    pub models: Vec<String>,
+}
+
+#[async_trait]
+pub trait LlmGateway: Send + Sync {
+    async fn stream_chat(&self, req: LlmRequest, tx: mpsc::Sender<LlmStreamDelta>) -> Result<()>;
+    async fn probe(&self, provider: &ProviderRecord, api_key: Option<&str>) -> ProbeResult;
+}
+
+pub struct HttpLlmGateway {
+    client: reqwest::Client,
+}
+
+impl HttpLlmGateway {
+    pub fn new() -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(180))
+            .user_agent(format!("QnapAgent/{}", crate::APP_VERSION))
+            .build()
+            .context("build rustls reqwest client")?;
+        // Touch zeroclaw-providers types to ensure ACL alignment with upstream crate
+        let _ = std::mem::size_of::<zeroclaw_providers::traits::NonRetryableProviderError>();
+        Ok(Self { client })
+    }
+
+    async fn stream_openai(&self, req: LlmRequest, tx: mpsc::Sender<LlmStreamDelta>) -> Result<()> {
+        let base = req.provider.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else {
+            format!("{base}/chat/completions")
+        };
+
+        let mut messages: Vec<Value> = Vec::new();
+        if !req.system_stable.trim().is_empty() {
+            messages.push(json!({ "role": "system", "content": req.system_stable }));
+        }
+        if !req.system_volatile.trim().is_empty() {
+            messages.push(json!({ "role": "system", "content": req.system_volatile }));
+        }
+        for m in &req.messages {
+            match m.role {
+                LlmRole::System => {
+                    messages.push(json!({ "role": "system", "content": m.content }));
+                }
+                LlmRole::User => {
+                    messages.push(json!({ "role": "user", "content": m.content }));
+                }
+                LlmRole::Assistant => {
+                    if m.tool_calls.is_empty() {
+                        messages.push(json!({ "role": "assistant", "content": m.content }));
+                    } else {
+                        let tcs: Vec<Value> = m
+                            .tool_calls
+                            .iter()
+                            .map(|tc| {
+                                json!({
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.arguments.to_string(),
+                                    }
+                                })
+                            })
+                            .collect();
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": if m.content.is_empty() { Value::Null } else { Value::String(m.content.clone()) },
+                            "tool_calls": tcs,
+                        }));
+                    }
+                }
+                LlmRole::Tool => {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
+                        "content": m.content,
+                    }));
+                }
+            }
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "messages": messages,
+            "stream": true,
+            "max_tokens": req.max_tokens,
+        });
+
+        if !req.tools.is_empty() {
+            let tools_val: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        }
+                    })
+                })
+                .collect();
+            body["tools"] = Value::Array(tools_val);
+        }
+
+        let mut builder = self.client.post(&url).json(&body);
+        if let Some(key) = req.api_key.as_deref().filter(|k| !k.is_empty()) {
+            builder = builder.bearer_auth(key);
+        }
+
+        let resp = builder.send().await.context("send OpenAI-compat chat request")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            bail!("模型接口返回 HTTP {status}: {}", truncate_err(&err_text));
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        // Fallback if upstream ignored stream=true and returned plain JSON
+        if content_type.contains("application/json") {
+            let val: Value = resp.json().await.context("parse non-stream OpenAI JSON")?;
+            if let Some(choice) = val.pointer("/choices/0") {
+                if let Some(reasoning) = choice
+                    .pointer("/message/reasoning_content")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = tx.send(LlmStreamDelta::Reasoning(reasoning.to_string())).await;
+                }
+                if let Some(content) = choice
+                    .pointer("/message/content")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = tx.send(LlmStreamDelta::Text(content.to_string())).await;
+                }
+                if let Some(arr) = choice.pointer("/message/tool_calls").and_then(|v| v.as_array()) {
+                    for tc in arr {
+                        let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string();
+                        let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let args_str = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                        let arguments: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                        if !name.is_empty() {
+                            let _ = tx.send(LlmStreamDelta::ToolCall(LlmToolCall { id, name, arguments })).await;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(LlmStreamDelta::Done { finish_reason: "stop".into() }).await;
+            return Ok(());
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+        let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut finish_reason = "stop".to_string();
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.context("read OpenAI SSE chunk")?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim_end_matches('\r').to_string();
+                buf.drain(..=pos);
+
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() {
+                    continue;
+                }
+                if data == "[DONE]" {
+                    break;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                let Some(choice) = val.pointer("/choices/0") else {
+                    continue;
+                };
+                if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                    finish_reason = fr.to_string();
+                }
+                if let Some(delta) = choice.get("delta") {
+                    if let Some(r) = delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let _ = tx.send(LlmStreamDelta::Reasoning(r.to_string())).await;
+                    }
+                    if let Some(c) = delta
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let _ = tx.send(LlmStreamDelta::Text(c.to_string())).await;
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                        for tc in tcs {
+                            let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            let entry = tool_acc.entry(idx).or_insert_with(|| {
+                                (format!("call_{idx}"), String::new(), String::new())
+                            });
+                            if let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                entry.0 = id.to_string();
+                            }
+                            if let Some(name) = tc.pointer("/function/name").and_then(|v| v.as_str()) {
+                                entry.1.push_str(name);
+                            }
+                            if let Some(args) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
+                                entry.2.push_str(args);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (_, (id, name, args_str)) in tool_acc {
+            if !name.is_empty() {
+                let arguments: Value = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                let _ = tx.send(LlmStreamDelta::ToolCall(LlmToolCall { id, name, arguments })).await;
+            }
+        }
+
+        let _ = tx.send(LlmStreamDelta::Done { finish_reason }).await;
+        Ok(())
+    }
+
+    async fn stream_anthropic(&self, req: LlmRequest, tx: mpsc::Sender<LlmStreamDelta>) -> Result<()> {
+        let base = req.provider.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/messages") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{base}/messages")
+        } else {
+            format!("{base}/v1/messages")
+        };
+
+        let mut system_blocks: Vec<Value> = Vec::new();
+        if !req.system_stable.trim().is_empty() {
+            system_blocks.push(json!({
+                "type": "text",
+                "text": req.system_stable,
+                "cache_control": { "type": "ephemeral" }
+            }));
+        }
+        if !req.system_volatile.trim().is_empty() {
+            system_blocks.push(json!({
+                "type": "text",
+                "text": req.system_volatile
+            }));
+        }
+
+        let mut messages: Vec<Value> = Vec::new();
+        for m in &req.messages {
+            match m.role {
+                LlmRole::User => {
+                    messages.push(json!({ "role": "user", "content": m.content }));
+                }
+                LlmRole::Assistant => {
+                    let mut blocks: Vec<Value> = Vec::new();
+                    if !m.content.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": m.content }));
+                    }
+                    for tc in &m.tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.arguments,
+                        }));
+                    }
+                    messages.push(json!({ "role": "assistant", "content": blocks }));
+                }
+                LlmRole::Tool => {
+                    messages.push(json!({
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                            "content": m.content,
+                        }]
+                    }));
+                }
+                LlmRole::System => {}
+            }
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "max_tokens": req.max_tokens.max(1024),
+            "stream": true,
+            "messages": messages,
+        });
+        if !system_blocks.is_empty() {
+            body["system"] = Value::Array(system_blocks);
+        }
+        if !req.tools.is_empty() {
+            let tools_val: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters,
+                    })
+                })
+                .collect();
+            body["tools"] = Value::Array(tools_val);
+        }
+
+        let api_key = req.api_key.as_deref().unwrap_or("");
+        let resp = self
+            .client
+            .post(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await
+            .context("send Anthropic messages request")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            bail!("Anthropic 接口返回 HTTP {status}: {}", truncate_err(&err_text));
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+        let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut finish_reason = "end_turn".to_string();
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.context("read Anthropic SSE chunk")?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim_end_matches('\r').to_string();
+                buf.drain(..=pos);
+
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                let Ok(val) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match ev_type {
+                    "content_block_start" => {
+                        let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        if val.pointer("/content_block/type").and_then(|v| v.as_str()) == Some("tool_use") {
+                            let id = val.pointer("/content_block/id").and_then(|v| v.as_str()).unwrap_or("tool_0").to_string();
+                            let name = val.pointer("/content_block/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            tool_acc.insert(idx, (id, name, String::new()));
+                        }
+                    }
+                    "content_block_delta" => {
+                        let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let dtype = val.pointer("/delta/type").and_then(|v| v.as_str()).unwrap_or("");
+                        match dtype {
+                            "text_delta" => {
+                                if let Some(t) = val.pointer("/delta/text").and_then(|v| v.as_str()) {
+                                    let _ = tx.send(LlmStreamDelta::Text(t.to_string())).await;
+                                }
+                            }
+                            "thinking_delta" => {
+                                if let Some(t) = val.pointer("/delta/thinking").and_then(|v| v.as_str()) {
+                                    let _ = tx.send(LlmStreamDelta::Reasoning(t.to_string())).await;
+                                }
+                            }
+                            "input_json_delta" => {
+                                if let Some(p) = val.pointer("/delta/partial_json").and_then(|v| v.as_str())
+                                    && let Some(entry) = tool_acc.get_mut(&idx)
+                                {
+                                    entry.2.push_str(p);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "message_delta" => {
+                        if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
+                            finish_reason = sr.to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (_, (id, name, args_str)) in tool_acc {
+            if !name.is_empty() {
+                let arguments: Value = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                let _ = tx.send(LlmStreamDelta::ToolCall(LlmToolCall { id, name, arguments })).await;
+            }
+        }
+
+        let _ = tx.send(LlmStreamDelta::Done { finish_reason }).await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl LlmGateway for HttpLlmGateway {
+    async fn stream_chat(&self, req: LlmRequest, tx: mpsc::Sender<LlmStreamDelta>) -> Result<()> {
+        match req.provider.kind {
+            ProviderKind::OpenaiCompat => self.stream_openai(req, tx).await,
+            ProviderKind::Anthropic => self.stream_anthropic(req, tx).await,
+        }
+    }
+
+    async fn probe(&self, provider: &ProviderRecord, api_key: Option<&str>) -> ProbeResult {
+        let start = Instant::now();
+        let base = provider.base_url.trim_end_matches('/');
+        let req = match provider.kind {
+            ProviderKind::OpenaiCompat => {
+                let url = format!("{base}/models");
+                let mut b = self.client.get(&url).timeout(Duration::from_secs(12));
+                if let Some(k) = api_key.filter(|k| !k.is_empty()) {
+                    b = b.bearer_auth(k);
+                }
+                b
+            }
+            ProviderKind::Anthropic => {
+                let url = if base.ends_with("/v1") {
+                    format!("{base}/models")
+                } else {
+                    format!("{base}/v1/models")
+                };
+                self.client
+                    .get(&url)
+                    .header("x-api-key", api_key.unwrap_or(""))
+                    .header("anthropic-version", "2023-06-01")
+                    .timeout(Duration::from_secs(12))
+            }
+        };
+
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let latency_ms = start.elapsed().as_millis() as u64;
+                if status.is_success() {
+                    let body: Value = resp.json().await.unwrap_or(Value::Null);
+                    let models: Vec<String> = body
+                        .get("data")
+                        .and_then(|d| d.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(String::from))
+                                .take(50)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    ProbeResult {
+                        ok: true,
+                        latency_ms,
+                        message: format!("连通成功（发现 {} 个模型）", models.len()),
+                        models,
+                    }
+                } else {
+                    let text = resp.text().await.unwrap_or_default();
+                    ProbeResult {
+                        ok: false,
+                        latency_ms,
+                        message: format!("HTTP {status}: {}", truncate_err(&text)),
+                        models: Vec::new(),
+                    }
+                }
+            }
+            Err(e) => ProbeResult {
+                ok: false,
+                latency_ms: start.elapsed().as_millis() as u64,
+                message: format!("网络请求失败: {e}"),
+                models: Vec::new(),
+            },
+        }
+    }
+}
+
+fn truncate_err(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= 240 {
+        trimmed.to_string()
+    } else {
+        let sub: String = trimmed.chars().take(240).collect();
+        format!("{sub}…")
+    }
+}

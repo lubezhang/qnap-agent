@@ -1,0 +1,194 @@
+export type ProviderKind = 'openai_compat' | 'anthropic';
+export type ApprovalMode = 'full' | 'ask';
+export type RoutingMode = 'lead' | 'mention_only' | 'auto';
+export type ThreadKind = 'direct' | 'room';
+export type MessageRole = 'user' | 'assistant' | 'system' | 'activity' | 'approval' | 'question' | 'undo';
+
+export interface ProviderRecord {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  base_url: string;
+  default_model: string;
+  models: string[];
+  cred_alias: string;
+  has_api_key: boolean;
+  enabled: boolean;
+  updated_at: string;
+}
+
+export interface MemoryGrant {
+  peer_bot_id: string;
+  categories: string[];
+}
+
+export interface BotProfile {
+  id: string;
+  name: string;
+  emoji: string;
+  color: string;
+  role_summary: string;
+  provider_id: string | null;
+  model: string | null;
+  approval_mode: ApprovalMode;
+  allowed_tools: string[];
+  allowed_roots: string[];
+  memory_grants: MemoryGrant[];
+  pinned: boolean;
+  hidden: boolean;
+  builtin: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Room {
+  id: string;
+  name: string;
+  description: string;
+  lead_bot_id: string;
+  routing_mode: RoutingMode;
+  member_bot_ids: string[];
+  thread_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Thread {
+  id: string;
+  kind: ThreadKind;
+  bot_id: string | null;
+  room_id: string | null;
+  title: string;
+  is_main: boolean;
+  pinned: boolean;
+  archived: boolean;
+  provider_override: string | null;
+  model_override: string | null;
+  approval_override: ApprovalMode | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MessageRecord {
+  id: string;
+  thread_id: string;
+  role: MessageRole;
+  bot_id: string | null;
+  content: string;
+  reasoning: string | null;
+  metadata: Record<string, any>;
+  pending_req_id: string | null;
+  created_at: string;
+}
+
+export interface QuestionOption {
+  id: string;
+  label: string;
+  description?: string | null;
+}
+
+export interface PendingRequest {
+  req_id: string;
+  thread_id: string;
+  bot_id: string;
+  assignment_id: string;
+  kind: 'approval' | 'question';
+  title: string;
+  detail: string;
+  tool_name?: string | null;
+  tool_args?: any;
+  options: QuestionOption[];
+  multi_select: boolean;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface UndoEntry {
+  id: string;
+  thread_id: string | null;
+  bot_id: string;
+  summary: string;
+  action: any;
+  reverted: boolean;
+  reverted_at: string | null;
+  created_at: string;
+}
+
+export interface MemoryFileView {
+  path: string;
+  content: string;
+  hash: string;
+  lines: number;
+  bytes: number;
+  max_lines: number | null;
+  max_bytes: number;
+}
+
+export interface JournalEntry {
+  id: string;
+  ts: string;
+  rel_path: string;
+  op: string;
+  before_hash: string;
+  after_hash: string;
+  before_text: string;
+  redacted: boolean;
+}
+
+export interface SystemPressure {
+  mem_total_mb: number;
+  mem_available_mb: number;
+  load_1m: number;
+  load_5m: number;
+  load_15m: number;
+  low_memory: boolean;
+  threshold_mb: number;
+  sampled_at: string;
+}
+
+export interface ToolSpec {
+  name: string;
+  description: string;
+  risk: 'read_only' | 'reversible_write' | 'physical_delete';
+  parameters: any;
+}
+
+export interface NasOverview {
+  mem_total_mb: number;
+  mem_available_mb: number;
+  low_memory: boolean;
+  load_1m: number;
+  load_5m: number;
+  load_15m: number;
+  volumes: Array<{
+    mount_point: string;
+    total_gb: number;
+    used_gb: number;
+    avail_gb: number;
+    used_pct: number;
+  }>;
+  disks: { status: string; source: string; detail: any };
+  qpkgs: Array<{
+    name: string;
+    display_name?: string | null;
+    version?: string | null;
+    enable: boolean;
+    install_path?: string | null;
+    web_port?: string | null;
+  }>;
+  qpkg_source_available: boolean;
+}
+
+export interface BootstrapData {
+  version?: string;
+  providers: ProviderRecord[];
+  bots: BotProfile[];
+  rooms: Room[];
+  threads: Thread[];
+  pending_requests: PendingRequest[];
+  allowed_roots: string[];
+  theme: 'midnight' | 'daylight';
+  pressure: SystemPressure;
+  tools: ToolSpec[];
+  latest_seq: number;
+}

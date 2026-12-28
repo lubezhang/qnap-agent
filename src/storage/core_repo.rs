@@ -1,0 +1,707 @@
+use crate::contracts::{
+    ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotProfile, MemoryGrant, ProviderKind,
+    ProviderRecord, Room, RoutingMode, Thread, ThreadKind, TurnEvidence, UndoAction, UndoEntry,
+};
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+fn parse_dt(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+// --- Settings ---
+
+pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<Value>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &Value) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        params![key, serde_json::to_string(value)?, now],
+    )?;
+    Ok(())
+}
+
+pub fn get_allowed_roots(conn: &Connection) -> Result<Vec<String>> {
+    Ok(get_setting(conn, "allowed_roots")?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default())
+}
+
+pub fn set_allowed_roots(conn: &Connection, roots: &[String]) -> Result<()> {
+    set_setting(conn, "allowed_roots", &serde_json::to_value(roots)?)
+}
+
+// --- Providers ---
+
+pub fn list_providers(conn: &Connection) -> Result<Vec<ProviderRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, kind, base_url, default_model, models_json, cred_alias, has_api_key, enabled, updated_at
+         FROM providers ORDER BY name ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let kind_str: String = r.get(2)?;
+        let kind = match kind_str.as_str() {
+            "anthropic" => ProviderKind::Anthropic,
+            _ => ProviderKind::OpenaiCompat,
+        };
+        let models_json: String = r.get(5)?;
+        let models: Vec<String> = serde_json::from_str(&models_json).unwrap_or_default();
+        Ok(ProviderRecord {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            kind,
+            base_url: r.get(3)?,
+            default_model: r.get(4)?,
+            models,
+            cred_alias: r.get(6)?,
+            has_api_key: r.get::<_, i64>(7)? != 0,
+            enabled: r.get::<_, i64>(8)? != 0,
+            updated_at: parse_dt(&r.get::<_, String>(9)?),
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_provider(conn: &Connection, id: &str) -> Result<Option<ProviderRecord>> {
+    Ok(list_providers(conn)?.into_iter().find(|p| p.id == id))
+}
+
+pub fn upsert_provider(conn: &Connection, record: &ProviderRecord) -> Result<()> {
+    let kind_str = match record.kind {
+        ProviderKind::OpenaiCompat => "openai_compat",
+        ProviderKind::Anthropic => "anthropic",
+    };
+    conn.execute(
+        "INSERT INTO providers (id, name, kind, base_url, default_model, models_json, cred_alias, has_api_key, enabled, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           kind = excluded.kind,
+           base_url = excluded.base_url,
+           default_model = excluded.default_model,
+           models_json = excluded.models_json,
+           cred_alias = excluded.cred_alias,
+           has_api_key = excluded.has_api_key,
+           enabled = excluded.enabled,
+           updated_at = excluded.updated_at",
+        params![
+            record.id,
+            record.name,
+            kind_str,
+            record.base_url,
+            record.default_model,
+            serde_json::to_string(&record.models)?,
+            record.cred_alias,
+            if record.has_api_key { 1 } else { 0 },
+            if record.enabled { 1 } else { 0 },
+            record.updated_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn delete_provider(conn: &Connection, id: &str) -> Result<bool> {
+    let n = conn.execute("DELETE FROM providers WHERE id = ?1", params![id])?;
+    Ok(n > 0)
+}
+
+// --- Bots ---
+
+fn map_bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
+    let tools_json: String = r.get(8)?;
+    let roots_json: String = r.get(9)?;
+    let grants_json: String = r.get(10)?;
+    Ok(BotProfile {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        emoji: r.get(2)?,
+        color: r.get(3)?,
+        role_summary: r.get(4)?,
+        provider_id: r.get(5)?,
+        model: r.get(6)?,
+        approval_mode: ApprovalMode::from_str_lossy(&r.get::<_, String>(7)?),
+        allowed_tools: serde_json::from_str(&tools_json).unwrap_or_default(),
+        allowed_roots: serde_json::from_str(&roots_json).unwrap_or_default(),
+        memory_grants: serde_json::from_str::<Vec<MemoryGrant>>(&grants_json).unwrap_or_default(),
+        pinned: r.get::<_, i64>(11)? != 0,
+        hidden: r.get::<_, i64>(12)? != 0,
+        builtin: r.get::<_, i64>(13)? != 0,
+        created_at: parse_dt(&r.get::<_, String>(14)?),
+        updated_at: parse_dt(&r.get::<_, String>(15)?),
+    })
+}
+
+pub fn list_bots(conn: &Connection) -> Result<Vec<BotProfile>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, emoji, color, role_summary, provider_id, model, approval_mode,
+                allowed_tools_json, allowed_roots_json, memory_grants_json,
+                pinned, hidden, builtin, created_at, updated_at
+         FROM bots ORDER BY pinned DESC, builtin DESC, created_at ASC",
+    )?;
+    let rows = stmt.query_map([], map_bot_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_bot(conn: &Connection, id: &str) -> Result<Option<BotProfile>> {
+    conn.query_row(
+        "SELECT id, name, emoji, color, role_summary, provider_id, model, approval_mode,
+                allowed_tools_json, allowed_roots_json, memory_grants_json,
+                pinned, hidden, builtin, created_at, updated_at
+         FROM bots WHERE id = ?1",
+        params![id],
+        map_bot_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
+    conn.execute(
+        "INSERT INTO bots
+            (id, name, emoji, color, role_summary, provider_id, model, approval_mode,
+             allowed_tools_json, allowed_roots_json, memory_grants_json,
+             pinned, hidden, builtin, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            emoji = excluded.emoji,
+            color = excluded.color,
+            role_summary = excluded.role_summary,
+            provider_id = excluded.provider_id,
+            model = excluded.model,
+            approval_mode = excluded.approval_mode,
+            allowed_tools_json = excluded.allowed_tools_json,
+            allowed_roots_json = excluded.allowed_roots_json,
+            memory_grants_json = excluded.memory_grants_json,
+            pinned = excluded.pinned,
+            hidden = excluded.hidden,
+            updated_at = excluded.updated_at",
+        params![
+            bot.id,
+            bot.name,
+            bot.emoji,
+            bot.color,
+            bot.role_summary,
+            bot.provider_id,
+            bot.model,
+            bot.approval_mode.as_str(),
+            serde_json::to_string(&bot.allowed_tools)?,
+            serde_json::to_string(&bot.allowed_roots)?,
+            serde_json::to_string(&bot.memory_grants)?,
+            if bot.pinned { 1 } else { 0 },
+            if bot.hidden { 1 } else { 0 },
+            if bot.builtin { 1 } else { 0 },
+            bot.created_at.to_rfc3339(),
+            bot.updated_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn delete_bot(conn: &Connection, id: &str) -> Result<bool> {
+    let Some(bot) = get_bot(conn, id)? else {
+        return Ok(false);
+    };
+    if bot.builtin {
+        bail!("内置角色不可删除，可选择隐藏");
+    }
+    let n = conn.execute("DELETE FROM bots WHERE id = ?1", params![id])?;
+    Ok(n > 0)
+}
+
+// --- Rooms ---
+
+pub fn list_rooms(conn: &Connection) -> Result<Vec<Room>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at
+         FROM rooms ORDER BY created_at ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(Room {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            description: r.get(2)?,
+            lead_bot_id: r.get(3)?,
+            routing_mode: RoutingMode::from_str_lossy(&r.get::<_, String>(4)?),
+            member_bot_ids: Vec::new(),
+            thread_id: r.get(5)?,
+            created_at: parse_dt(&r.get::<_, String>(6)?),
+            updated_at: parse_dt(&r.get::<_, String>(7)?),
+        })
+    })?;
+    let mut rooms = Vec::new();
+    for r in rows {
+        let mut room = r?;
+        let mut mstmt = conn.prepare("SELECT bot_id FROM room_members WHERE room_id = ?1 ORDER BY bot_id ASC")?;
+        let mrows = mstmt.query_map(params![room.id], |mr| mr.get::<_, String>(0))?;
+        for m in mrows {
+            room.member_bot_ids.push(m?);
+        }
+        rooms.push(room);
+    }
+    Ok(rooms)
+}
+
+pub fn get_room(conn: &Connection, id: &str) -> Result<Option<Room>> {
+    Ok(list_rooms(conn)?.into_iter().find(|r| r.id == id))
+}
+
+pub fn upsert_room(conn: &Connection, room: &Room) -> Result<()> {
+    if room.member_bot_ids.is_empty() {
+        bail!("群聊室至少需要包含 1 名成员");
+    }
+    if !room.member_bot_ids.iter().any(|m| m == &room.lead_bot_id) {
+        bail!("主管 Bot 必须在群聊成员列表内");
+    }
+    conn.execute(
+        "INSERT INTO rooms (id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            description = excluded.description,
+            lead_bot_id = excluded.lead_bot_id,
+            routing_mode = excluded.routing_mode,
+            updated_at = excluded.updated_at",
+        params![
+            room.id,
+            room.name,
+            room.description,
+            room.lead_bot_id,
+            room.routing_mode.as_str(),
+            room.thread_id,
+            room.created_at.to_rfc3339(),
+            room.updated_at.to_rfc3339(),
+        ],
+    )?;
+    conn.execute("DELETE FROM room_members WHERE room_id = ?1", params![room.id])?;
+    for bot_id in &room.member_bot_ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO room_members (room_id, bot_id) VALUES (?1, ?2)",
+            params![room.id, bot_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn delete_room(conn: &Connection, id: &str) -> Result<bool> {
+    if id == "family-hub" {
+        bail!("默认 #家庭中枢 群聊室不可删除");
+    }
+    let n = conn.execute("DELETE FROM rooms WHERE id = ?1", params![id])?;
+    Ok(n > 0)
+}
+
+// --- Threads ---
+
+fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
+    let kind_str: String = r.get(1)?;
+    let approval_opt: Option<String> = r.get(10)?;
+    Ok(Thread {
+        id: r.get(0)?,
+        kind: match kind_str.as_str() {
+            "room" => ThreadKind::Room,
+            _ => ThreadKind::Direct,
+        },
+        bot_id: r.get(2)?,
+        room_id: r.get(3)?,
+        title: r.get(4)?,
+        is_main: r.get::<_, i64>(5)? != 0,
+        pinned: r.get::<_, i64>(6)? != 0,
+        archived: r.get::<_, i64>(7)? != 0,
+        provider_override: r.get(8)?,
+        model_override: r.get(9)?,
+        approval_override: approval_opt.as_deref().map(ApprovalMode::from_str_lossy),
+        created_at: parse_dt(&r.get::<_, String>(11)?),
+        updated_at: parse_dt(&r.get::<_, String>(12)?),
+    })
+}
+
+pub fn list_threads(conn: &Connection) -> Result<Vec<Thread>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, bot_id, room_id, title, is_main, pinned, archived,
+                provider_override, model_override, approval_override, created_at, updated_at
+         FROM threads ORDER BY pinned DESC, updated_at DESC",
+    )?;
+    let rows = stmt.query_map([], map_thread_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_thread(conn: &Connection, id: &str) -> Result<Option<Thread>> {
+    conn.query_row(
+        "SELECT id, kind, bot_id, room_id, title, is_main, pinned, archived,
+                provider_override, model_override, approval_override, created_at, updated_at
+         FROM threads WHERE id = ?1",
+        params![id],
+        map_thread_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn upsert_thread(conn: &Connection, thread: &Thread) -> Result<()> {
+    let kind_str = match thread.kind {
+        ThreadKind::Direct => "direct",
+        ThreadKind::Room => "room",
+    };
+    conn.execute(
+        "INSERT INTO threads
+            (id, kind, bot_id, room_id, title, is_main, pinned, archived,
+             provider_override, model_override, approval_override, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            pinned = excluded.pinned,
+            archived = excluded.archived,
+            provider_override = excluded.provider_override,
+            model_override = excluded.model_override,
+            approval_override = excluded.approval_override,
+            updated_at = excluded.updated_at",
+        params![
+            thread.id,
+            kind_str,
+            thread.bot_id,
+            thread.room_id,
+            thread.title,
+            if thread.is_main { 1 } else { 0 },
+            if thread.pinned { 1 } else { 0 },
+            if thread.archived { 1 } else { 0 },
+            thread.provider_override,
+            thread.model_override,
+            thread.approval_override.map(|m| m.as_str().to_string()),
+            thread.created_at.to_rfc3339(),
+            thread.updated_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn touch_thread(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
+        params![id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+pub fn delete_thread(conn: &Connection, id: &str) -> Result<bool> {
+    let Some(t) = get_thread(conn, id)? else {
+        return Ok(false);
+    };
+    if t.is_main {
+        bail!("主会话线程不可删除");
+    }
+    let n = conn.execute("DELETE FROM threads WHERE id = ?1", params![id])?;
+    Ok(n > 0)
+}
+
+// --- Assignments ---
+
+pub fn upsert_assignment(conn: &Connection, a: &Assignment) -> Result<()> {
+    conn.execute(
+        "INSERT INTO assignments
+            (id, thread_id, bot_id, status, prompt, question_json, evidence_json, error, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            question_json = excluded.question_json,
+            evidence_json = excluded.evidence_json,
+            error = excluded.error,
+            updated_at = excluded.updated_at",
+        params![
+            a.id,
+            a.thread_id,
+            a.bot_id,
+            a.status.as_str(),
+            a.prompt,
+            a.question_json.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
+            serde_json::to_string(&a.evidence)?,
+            a.error,
+            a.created_at.to_rfc3339(),
+            a.updated_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_unfinished_assignments(conn: &Connection) -> Result<Vec<Assignment>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, bot_id, status, prompt, question_json, evidence_json, error, created_at, updated_at
+         FROM assignments WHERE status NOT IN ('completed', 'failed', 'cancelled') ORDER BY created_at ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let q_opt: Option<String> = r.get(5)?;
+        let ev_str: String = r.get(6)?;
+        Ok(Assignment {
+            id: r.get(0)?,
+            thread_id: r.get(1)?,
+            bot_id: r.get(2)?,
+            status: AssignmentStatus::from_str_lossy(&r.get::<_, String>(3)?),
+            prompt: r.get(4)?,
+            question_json: q_opt.and_then(|s| serde_json::from_str(&s).ok()),
+            evidence: serde_json::from_str::<TurnEvidence>(&ev_str).unwrap_or_default(),
+            error: r.get(7)?,
+            created_at: parse_dt(&r.get::<_, String>(8)?),
+            updated_at: parse_dt(&r.get::<_, String>(9)?),
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+// --- Hash-Chained Audit Log ---
+
+pub fn append_audit(
+    conn: &Connection,
+    actor: &str,
+    action: &str,
+    target: &str,
+    outcome: &str,
+    detail: &str,
+) -> Result<AuditEntry> {
+    let prev_hash: String = conn
+        .query_row(
+            "SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| "GENESIS".to_string());
+
+    let id = Uuid::now_v7().to_string();
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(b"|");
+    hasher.update(id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(actor.as_bytes());
+    hasher.update(b"|");
+    hasher.update(action.as_bytes());
+    hasher.update(b"|");
+    hasher.update(target.as_bytes());
+    hasher.update(b"|");
+    hasher.update(outcome.as_bytes());
+    hasher.update(b"|");
+    hasher.update(detail.as_bytes());
+    hasher.update(b"|");
+    hasher.update(now_str.as_bytes());
+    let hash = hex::encode(hasher.finalize());
+
+    conn.execute(
+        "INSERT INTO audit_log (id, actor, action, target, outcome, detail, prev_hash, hash, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![id, actor, action, target, outcome, detail, prev_hash, hash, now_str],
+    )?;
+    let seq = conn.last_insert_rowid();
+
+    Ok(AuditEntry {
+        seq,
+        id,
+        actor: actor.to_string(),
+        action: action.to_string(),
+        target: target.to_string(),
+        outcome: outcome.to_string(),
+        detail: detail.to_string(),
+        prev_hash,
+        hash,
+        created_at: now,
+    })
+}
+
+pub fn list_audit(conn: &Connection, limit: usize) -> Result<Vec<AuditEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, id, actor, action, target, outcome, detail, prev_hash, hash, created_at
+         FROM audit_log ORDER BY seq DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |r| {
+        Ok(AuditEntry {
+            seq: r.get(0)?,
+            id: r.get(1)?,
+            actor: r.get(2)?,
+            action: r.get(3)?,
+            target: r.get(4)?,
+            outcome: r.get(5)?,
+            detail: r.get(6)?,
+            prev_hash: r.get(7)?,
+            hash: r.get(8)?,
+            created_at: parse_dt(&r.get::<_, String>(9)?),
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn verify_audit_chain(conn: &Connection) -> Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT id, actor, action, target, outcome, detail, prev_hash, hash, created_at
+         FROM audit_log ORDER BY seq ASC",
+    )?;
+    let mut expected_prev = "GENESIS".to_string();
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, actor, action, target, outcome, detail, prev_hash, hash, created_at) = row?;
+        if prev_hash != expected_prev {
+            return Ok(false);
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(prev_hash.as_bytes());
+        hasher.update(b"|");
+        hasher.update(id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(actor.as_bytes());
+        hasher.update(b"|");
+        hasher.update(action.as_bytes());
+        hasher.update(b"|");
+        hasher.update(target.as_bytes());
+        hasher.update(b"|");
+        hasher.update(outcome.as_bytes());
+        hasher.update(b"|");
+        hasher.update(detail.as_bytes());
+        hasher.update(b"|");
+        hasher.update(created_at.as_bytes());
+        let computed = hex::encode(hasher.finalize());
+        if computed != hash {
+            return Ok(false);
+        }
+        expected_prev = hash;
+    }
+    Ok(true)
+}
+
+// --- Undo Ledger ---
+
+pub fn insert_undo(conn: &Connection, entry: &UndoEntry) -> Result<()> {
+    conn.execute(
+        "INSERT INTO undo_ledger (id, thread_id, bot_id, summary, action_json, reverted, reverted_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            entry.id,
+            entry.thread_id,
+            entry.bot_id,
+            entry.summary,
+            serde_json::to_string(&entry.action)?,
+            if entry.reverted { 1 } else { 0 },
+            entry.reverted_at.map(|t| t.to_rfc3339()),
+            entry.created_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_undo(conn: &Connection, limit: usize) -> Result<Vec<UndoEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, bot_id, summary, action_json, reverted, reverted_at, created_at
+         FROM undo_ledger ORDER BY created_at DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |r| {
+        let action_json: String = r.get(4)?;
+        let action: UndoAction = serde_json::from_str(&action_json)
+            .unwrap_or(UndoAction::BotPatch {
+                bot_id: String::new(),
+                before_json: Value::Null,
+            });
+        let rev_at: Option<String> = r.get(6)?;
+        Ok(UndoEntry {
+            id: r.get(0)?,
+            thread_id: r.get(1)?,
+            bot_id: r.get(2)?,
+            summary: r.get(3)?,
+            action,
+            reverted: r.get::<_, i64>(5)? != 0,
+            reverted_at: rev_at.as_deref().map(parse_dt),
+            created_at: parse_dt(&r.get::<_, String>(7)?),
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_undo(conn: &Connection, id: &str) -> Result<Option<UndoEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, bot_id, summary, action_json, reverted, reverted_at, created_at
+         FROM undo_ledger WHERE id = ?1",
+    )?;
+    let entry = stmt
+        .query_row(params![id], |r| {
+            let action_json: String = r.get(4)?;
+            let action: UndoAction = serde_json::from_str(&action_json)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let rev_at: Option<String> = r.get(6)?;
+            Ok(UndoEntry {
+                id: r.get(0)?,
+                thread_id: r.get(1)?,
+                bot_id: r.get(2)?,
+                summary: r.get(3)?,
+                action,
+                reverted: r.get::<_, i64>(5)? != 0,
+                reverted_at: rev_at.as_deref().map(parse_dt),
+                created_at: parse_dt(&r.get::<_, String>(7)?),
+            })
+        })
+        .optional()
+        .context("fetch undo entry")?;
+    Ok(entry)
+}
+
+pub fn mark_undo_reverted(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE undo_ledger SET reverted = 1, reverted_at = ?2 WHERE id = ?1",
+        params![id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}

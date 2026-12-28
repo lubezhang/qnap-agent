@@ -1,0 +1,1078 @@
+//! Store-only Turn & Assignment Runtime Engine:
+//! - Concurrency gated by `Semaphore(3)` + Low-Memory Pressure guard (`503`)
+//! - `sendId` idempotency + mid-turn `steer` (`asides[]`) + cascading interrupt
+//! - 5-step safety pipeline (`Authority` -> Whitelist/SafetyFloor -> `ApprovalBroker` -> Execute/Outward -> Audit/Undo)
+//! - Loop circuit-breakers (`NO_PROGRESS_STRIKES = 2`, `SAME_ERROR_STRIKES = 3`, `MAX_STEPS = 15`)
+//! - Startup reconciliation (`reconcile_on_startup`) recovering pending cards & flagging interrupted turns
+
+use crate::adapters::llm::{LlmGateway, LlmMessage, LlmRequest, LlmRole, LlmStreamDelta, LlmToolCall};
+use crate::adapters::security::SandboxVault;
+use crate::config::AppConfig;
+use crate::contracts::{
+    ApprovalMode, Assignment, AssignmentStatus, Authority, BotProfile, MessageRecord, MessageRole,
+    PendingRequest, ProviderRecord, QuestionOption, RequestKind, Thread, ThreadKind, ToolRisk,
+    TurnEvidence,
+};
+use crate::orchestrator::broker::ApprovalBroker;
+use crate::orchestrator::bus::EventBus;
+use crate::orchestrator::memory_layers::MemoryLayers;
+use crate::orchestrator::pressure::PressureMonitor;
+use crate::orchestrator::prompt_split::build_prompt_split;
+use crate::orchestrator::provenance::tag_provenance;
+use crate::orchestrator::router::{RouteDecision, route_room_message};
+use crate::orchestrator::undo::UndoManager;
+use crate::storage::{Storage, core_repo, messages_repo};
+use crate::tools::{ToolContext, ToolRegistry};
+use anyhow::{Result, bail};
+use chrono::Utc;
+use dashmap::DashMap;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::{Semaphore, mpsc};
+use uuid::Uuid;
+
+pub const MAX_CONCURRENT_TURNS: usize = 3;
+pub const MAX_STEPS: usize = 15;
+pub const NO_PROGRESS_STRIKES: usize = 2;
+pub const SAME_ERROR_STRIKES: usize = 3;
+
+#[derive(Debug)]
+pub enum SubmitError {
+    LowMemory(String),
+    NotFound(String),
+    BadRequest(String),
+    Internal(String),
+}
+
+struct ActiveThreadHandle {
+    cancelled: Arc<AtomicBool>,
+    asides: std::sync::Mutex<Vec<String>>,
+}
+
+pub struct RuntimeEngine {
+    cfg: AppConfig,
+    storage: Arc<Storage>,
+    vault: Arc<dyn SandboxVault>,
+    llm: Arc<dyn LlmGateway>,
+    memory: Arc<MemoryLayers>,
+    tools: Arc<ToolRegistry>,
+    broker: Arc<ApprovalBroker>,
+    undo: Arc<UndoManager>,
+    bus: Arc<EventBus>,
+    pressure: Arc<PressureMonitor>,
+    slots: Arc<Semaphore>,
+    active_threads: DashMap<String, Arc<ActiveThreadHandle>>,
+}
+
+impl RuntimeEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: AppConfig,
+        storage: Arc<Storage>,
+        vault: Arc<dyn SandboxVault>,
+        llm: Arc<dyn LlmGateway>,
+        memory: Arc<MemoryLayers>,
+        tools: Arc<ToolRegistry>,
+        broker: Arc<ApprovalBroker>,
+        undo: Arc<UndoManager>,
+        bus: Arc<EventBus>,
+        pressure: Arc<PressureMonitor>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            cfg,
+            storage,
+            vault,
+            llm,
+            memory,
+            tools,
+            broker,
+            undo,
+            bus,
+            pressure,
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
+            active_threads: DashMap::new(),
+        })
+    }
+
+    /// Startup reconciliation (FR-03.5 base):
+    /// - Restores `needs_input` pending approval/question cards so UI displays them cleanly
+    /// - Marks interrupted `running` turns as `failed` (with explicit outward-action notice if applicable)
+    pub fn reconcile_on_startup(&self) -> Result<usize> {
+        let unfinished = self
+            .storage
+            .with_core_read(core_repo::list_unfinished_assignments)?;
+        let mut count = 0usize;
+
+        for mut a in unfinished {
+            count += 1;
+            match a.status {
+                AssignmentStatus::NeedsInput => {
+                    if let Some(qval) = a.question_json.clone()
+                        && let Ok(req) = serde_json::from_value::<PendingRequest>(qval)
+                    {
+                        self.broker.restore_pending(req);
+                    }
+                }
+                AssignmentStatus::Running | AssignmentStatus::Queued | AssignmentStatus::Waiting => {
+                    let has_outward = !a.evidence.outward.is_empty();
+                    let note = if has_outward {
+                        format!(
+                            "服务在执行外部操作（{}）后中断重启，为防止重复执行副作用已终止本轮，请核查结果后再决定是否继续。",
+                            a.evidence.outward.join(", ")
+                        )
+                    } else {
+                        "服务重启导致上一轮对话中断，未产生外部写副作用，请重新发送消息继续。".to_string()
+                    };
+                    a.status = AssignmentStatus::Failed;
+                    a.error = Some(note.clone());
+                    a.updated_at = Utc::now();
+                    let _ = self.storage.with_core_write(|c| core_repo::upsert_assignment(c, &a));
+
+                    let sys_msg = MessageRecord {
+                        id: Uuid::now_v7().to_string(),
+                        thread_id: a.thread_id.clone(),
+                        role: MessageRole::System,
+                        bot_id: Some(a.bot_id.clone()),
+                        content: note,
+                        reasoning: None,
+                        metadata: json!({ "reconciled": true, "had_outward": has_outward }),
+                        pending_req_id: None,
+                        created_at: Utc::now(),
+                    };
+                    let _ = self
+                        .storage
+                        .with_messages_write(|c| messages_repo::insert_message(c, &sys_msg));
+                }
+                _ => {}
+            }
+        }
+        Ok(count)
+    }
+
+    /// Submits a user message to a thread (direct or room):
+    /// - Deduplicates by `send_id`
+    /// - If thread is already running, enqueues into `asides[]` (`steer`) instead of starting a racing turn
+    /// - Rejects new turns with `LowMemory` (`503`) when `MemAvailable < 220 MB`
+    pub async fn submit_turn(
+        self: &Arc<Self>,
+        thread_id: &str,
+        content: &str,
+        send_id: Option<&str>,
+    ) -> std::result::Result<Value, SubmitError> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(SubmitError::BadRequest("消息内容不能为空".into()));
+        }
+
+        // 1. Idempotency check via `command_receipts`
+        if let Some(sid) = send_id.filter(|s| !s.is_empty()) {
+            if let Ok(Some(prev)) = self
+                .storage
+                .with_messages_read(|c| messages_repo::get_command_receipt(c, sid))
+            {
+                return Ok(prev);
+            }
+        }
+
+        let thread = self
+            .storage
+            .with_core_read(|c| core_repo::get_thread(c, thread_id))
+            .map_err(|e| SubmitError::Internal(e.to_string()))?
+            .ok_or_else(|| SubmitError::NotFound(format!("未找到会话线程: {thread_id}")))?;
+
+        // 2. If thread is currently running, treat as `steer` (aside injection)
+        if let Some(handle) = self.active_threads.get(thread_id) {
+            let user_msg = self.persist_user_message(thread_id, trimmed, true)?;
+            handle
+                .asides
+                .lock()
+                .expect("asides lock poisoned")
+                .push(trimmed.to_string());
+            let resp = json!({
+                "mode": "steered",
+                "thread_id": thread_id,
+                "message": user_msg,
+            });
+            self.record_receipt(send_id, thread_id, &resp);
+            return Ok(resp);
+        }
+
+        // 3. Low-memory pressure gate (FR-01.5: < 220 MB rejects non-urgent new turns with 503)
+        if self.pressure.is_low_memory() {
+            let p = self.pressure.current();
+            return Err(SubmitError::LowMemory(format!(
+                "NAS 可用内存偏低（{} MB < {} MB），已触发低压保护，暂停新建并发轮次",
+                p.mem_available_mb, p.threshold_mb
+            )));
+        }
+
+        let user_msg = self.persist_user_message(thread_id, trimmed, false)?;
+        let _ = self
+            .storage
+            .with_core_write(|c| core_repo::touch_thread(c, thread_id));
+
+        // 4. Determine target bot(s)
+        let target_bots: Vec<String> = match thread.kind {
+            ThreadKind::Direct => {
+                let bid = thread
+                    .bot_id
+                    .clone()
+                    .ok_or_else(|| SubmitError::Internal("单聊线程缺少 bot_id".into()))?;
+                vec![bid]
+            }
+            ThreadKind::Room => {
+                let room_id = thread
+                    .room_id
+                    .clone()
+                    .ok_or_else(|| SubmitError::Internal("群聊线程缺少 room_id".into()))?;
+                let room = self
+                    .storage
+                    .with_core_read(|c| core_repo::get_room(c, &room_id))
+                    .map_err(|e| SubmitError::Internal(e.to_string()))?
+                    .ok_or_else(|| SubmitError::NotFound(format!("未找到群聊室: {room_id}")))?;
+                let all_bots = self
+                    .storage
+                    .with_core_read(core_repo::list_bots)
+                    .map_err(|e| SubmitError::Internal(e.to_string()))?;
+                let members: Vec<BotProfile> = all_bots
+                    .into_iter()
+                    .filter(|b| room.member_bot_ids.iter().any(|m| m == &b.id))
+                    .collect();
+
+                match route_room_message(&room, &members, trimmed) {
+                    RouteDecision::Dispatch(ids) => ids,
+                    RouteDecision::MentionRequired => {
+                        let sys_msg = MessageRecord {
+                            id: Uuid::now_v7().to_string(),
+                            thread_id: thread_id.to_string(),
+                            role: MessageRole::System,
+                            bot_id: None,
+                            content: "当前群聊处于「仅 @ 响应」模式，请使用 @角色名 指定要回复的成员。".into(),
+                            reasoning: None,
+                            metadata: json!({}),
+                            pending_req_id: None,
+                            created_at: Utc::now(),
+                        };
+                        let _ = self
+                            .storage
+                            .with_messages_write(|c| messages_repo::insert_message(c, &sys_msg));
+                        self.bus.emit(
+                            "turn.completed",
+                            Some(thread_id.to_string()),
+                            None,
+                            json!({ "message": sys_msg }),
+                        );
+                        let resp = json!({
+                            "mode": "mention_required",
+                            "thread_id": thread_id,
+                            "message": user_msg,
+                        });
+                        self.record_receipt(send_id, thread_id, &resp);
+                        return Ok(resp);
+                    }
+                    RouteDecision::Disambiguate {
+                        raw_token,
+                        candidates,
+                    } => {
+                        // Spawn disambiguation question card task -> then dispatch chosen bot(s)
+                        let rt = Arc::clone(self);
+                        let tid = thread_id.to_string();
+                        let prompt_text = trimmed.to_string();
+                        let lead_id = room.lead_bot_id.clone();
+                        tokio::spawn(async move {
+                            rt.run_room_disambiguation(tid, lead_id, raw_token, candidates, prompt_text)
+                                .await;
+                        });
+                        let resp = json!({
+                            "mode": "disambiguating",
+                            "thread_id": thread_id,
+                            "message": user_msg,
+                        });
+                        self.record_receipt(send_id, thread_id, &resp);
+                        return Ok(resp);
+                    }
+                }
+            }
+        };
+
+        let active_handle = Arc::new(ActiveThreadHandle {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            asides: std::sync::Mutex::new(Vec::new()),
+        });
+        self.active_threads
+            .insert(thread_id.to_string(), Arc::clone(&active_handle));
+
+        let rt = Arc::clone(self);
+        let tid = thread_id.to_string();
+        let prompt = trimmed.to_string();
+        let bots_copy = target_bots.clone();
+        tokio::spawn(async move {
+            let mut handles = Vec::new();
+            for bot_id in bots_copy {
+                let r = Arc::clone(&rt);
+                let t = thread.clone();
+                let p = prompt.clone();
+                let ah = Arc::clone(&active_handle);
+                handles.push(tokio::spawn(async move {
+                    r.execute_bot_turn(t, bot_id, p, Authority::Owner, ah).await;
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+            rt.active_threads.remove(&tid);
+        });
+
+        let resp = json!({
+            "mode": "started",
+            "thread_id": thread_id,
+            "target_bots": target_bots,
+            "message": user_msg,
+        });
+        self.record_receipt(send_id, thread_id, &resp);
+        Ok(resp)
+    }
+
+    pub fn interrupt_thread(&self, thread_id: &str) -> bool {
+        let mut interrupted = false;
+        if let Some(handle) = self.active_threads.get(thread_id) {
+            handle.cancelled.store(true, Ordering::Release);
+            interrupted = true;
+        }
+        self.broker.cancel_thread(thread_id);
+        self.bus.flush_deltas();
+        self.bus.emit(
+            "turn.completed",
+            Some(thread_id.to_string()),
+            None,
+            json!({ "interrupted": true }),
+        );
+        interrupted
+    }
+
+    /// Executes a single tool call through the 5-step safety pipeline (also directly callable in security tests).
+    pub async fn execute_tool_guarded(
+        &self,
+        ctx: &ToolContext,
+        approval_mode: ApprovalMode,
+        call: &LlmToolCall,
+        evidence: &mut TurnEvidence,
+    ) -> Result<String> {
+        let Some(tool) = self.tools.get(&call.name) else {
+            bail!("未知工具: {}", call.name);
+        };
+        let spec = tool.spec();
+
+        // Step 1: Authority check (`InfoOnly` context MUST NOT invoke write/delete tools)
+        if !ctx.authority.allows_mutation() && spec.risk != ToolRisk::ReadOnly {
+            let reason = format!(
+                "安全拦截：当前上下文权限为 `{}`，禁止调用写/删工具 `{}`",
+                ctx.authority.as_label(),
+                spec.name
+            );
+            let _ = self.storage.with_core_write(|c| {
+                core_repo::append_audit(c, &ctx.bot.id, "safety.info_only_block", &spec.name, "blocked", &reason)?;
+                Ok(())
+            });
+            bail!("{reason}");
+        }
+
+        // Step 2: Bot tool allowlist check
+        if !ctx.bot.allowed_tools.iter().any(|t| t == &spec.name) {
+            let reason = format!("403: 角色 `{}` 无权调用工具 `{}`", ctx.bot.name, spec.name);
+            let _ = self.storage.with_core_write(|c| {
+                core_repo::append_audit(c, &ctx.bot.id, "safety.tool_not_allowed", &spec.name, "blocked", &reason)?;
+                Ok(())
+            });
+            bail!("{reason}");
+        }
+
+        // Step 3: ApprovalBroker gate
+        // - PhysicalDelete ALWAYS prompts regardless of Full / Ask mode
+        // - Ask mode prompts for ReversibleWrite as well
+        let needs_approval = matches!(spec.risk, ToolRisk::PhysicalDelete)
+            || (approval_mode == ApprovalMode::Ask && matches!(spec.risk, ToolRisk::ReversibleWrite));
+
+        if needs_approval {
+            let title = if matches!(spec.risk, ToolRisk::PhysicalDelete) {
+                format!("高危确认：允许 {} 执行物理删除 `{}`？", ctx.bot.name, spec.name)
+            } else {
+                format!("操作确认：允许 {} 执行 `{}`？", ctx.bot.name, spec.name)
+            };
+            let detail = format!(
+                "参数摘要：{}",
+                self.vault.redact_text(&call.arguments.to_string())
+            );
+            let req = PendingRequest {
+                req_id: Uuid::now_v7().to_string(),
+                thread_id: ctx.thread_id.clone(),
+                bot_id: ctx.bot.id.clone(),
+                assignment_id: ctx.assignment_id.clone(),
+                kind: RequestKind::Approval,
+                title,
+                detail,
+                tool_name: Some(spec.name.clone()),
+                tool_args: Some(call.arguments.clone()),
+                options: vec![
+                    QuestionOption {
+                        id: "allow".into(),
+                        label: "允许一次".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        id: "deny".into(),
+                        label: "拒绝".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: false,
+                created_at: Utc::now(),
+                expires_at: Utc::now(),
+            };
+
+            let outcome = self.broker.request_and_wait(req).await?;
+            if !outcome.approved {
+                let reason = format!(
+                    "审批未通过（{}），已拒绝执行 `{}`",
+                    outcome.decision, spec.name
+                );
+                let _ = self.storage.with_core_write(|c| {
+                    core_repo::append_audit(c, &ctx.bot.id, &format!("tool.{}", spec.name), &ctx.thread_id, "denied", &reason)?;
+                    Ok(())
+                });
+                bail!("{reason}");
+            }
+        }
+
+        // Step 4: Execute tool & record outward side-effect evidence
+        let started = std::time::Instant::now();
+        self.bus.flush_deltas();
+        self.bus.emit(
+            "item.started",
+            Some(ctx.thread_id.clone()),
+            Some(ctx.bot.id.clone()),
+            json!({
+                "call_id": call.id,
+                "tool": spec.name,
+                "args": call.arguments,
+            }),
+        );
+
+        let result = tool.execute(ctx, call.arguments.clone()).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        // Step 5: Redact, audit, and emit `item.completed`
+        match result {
+            Ok(out) => {
+                evidence.tool_calls += 1;
+                if let Some(tag) = out.outward_tag {
+                    evidence.outward.push(tag);
+                }
+                let redacted = self.vault.redact_text(&out.content);
+                let _ = self.storage.with_core_write(|c| {
+                    core_repo::append_audit(
+                        c,
+                        &ctx.bot.id,
+                        &format!("tool.{}", spec.name),
+                        &ctx.thread_id,
+                        "ok",
+                        &format!("elapsed={}ms", elapsed_ms),
+                    )?;
+                    Ok(())
+                });
+
+                let activity_msg = MessageRecord {
+                    id: Uuid::now_v7().to_string(),
+                    thread_id: ctx.thread_id.clone(),
+                    role: MessageRole::Activity,
+                    bot_id: Some(ctx.bot.id.clone()),
+                    content: format!("调用 `{}` 完成（{}ms）", spec.name, elapsed_ms),
+                    reasoning: None,
+                    metadata: json!({
+                        "call_id": call.id,
+                        "tool": spec.name,
+                        "ok": true,
+                        "elapsed_ms": elapsed_ms,
+                        "undo_id": out.undo_id,
+                        "summary": redacted.chars().take(320).collect::<String>(),
+                    }),
+                    pending_req_id: None,
+                    created_at: Utc::now(),
+                };
+                let _ = self
+                    .storage
+                    .with_messages_write(|c| messages_repo::insert_message(c, &activity_msg));
+
+                self.bus.emit(
+                    "item.completed",
+                    Some(ctx.thread_id.clone()),
+                    Some(ctx.bot.id.clone()),
+                    json!({
+                        "call_id": call.id,
+                        "tool": spec.name,
+                        "ok": true,
+                        "elapsed_ms": elapsed_ms,
+                        "undo_id": out.undo_id,
+                        "message": activity_msg,
+                    }),
+                );
+
+                Ok(tag_provenance(
+                    &format!("tool:{}", spec.name),
+                    "tool_output",
+                    Authority::InfoOnly,
+                    &redacted,
+                ))
+            }
+            Err(err) => {
+                let err_str = self.vault.redact_text(&err.to_string());
+                let _ = self.storage.with_core_write(|c| {
+                    core_repo::append_audit(
+                        c,
+                        &ctx.bot.id,
+                        &format!("tool.{}", spec.name),
+                        &ctx.thread_id,
+                        "error",
+                        &err_str,
+                    )?;
+                    Ok(())
+                });
+                self.bus.emit(
+                    "item.completed",
+                    Some(ctx.thread_id.clone()),
+                    Some(ctx.bot.id.clone()),
+                    json!({
+                        "call_id": call.id,
+                        "tool": spec.name,
+                        "ok": false,
+                        "elapsed_ms": elapsed_ms,
+                        "error": err_str,
+                    }),
+                );
+                Err(anyhow::anyhow!(err_str))
+            }
+        }
+    }
+
+    async fn run_room_disambiguation(
+        self: &Arc<Self>,
+        thread_id: String,
+        lead_bot_id: String,
+        raw_token: String,
+        candidates: Vec<BotProfile>,
+        prompt: String,
+    ) {
+        let options: Vec<QuestionOption> = candidates
+            .iter()
+            .map(|b| QuestionOption {
+                id: b.id.clone(),
+                label: format!("{} {}", b.emoji, b.name),
+                description: Some(b.role_summary.clone()),
+            })
+            .collect();
+
+        let req = PendingRequest {
+            req_id: Uuid::now_v7().to_string(),
+            thread_id: thread_id.clone(),
+            bot_id: lead_bot_id,
+            assignment_id: Uuid::now_v7().to_string(),
+            kind: RequestKind::Question,
+            title: format!("未能唯一确定 `@{raw_token}` 指代哪位成员，请选择："),
+            detail: "为避免误派发，系统不会猜测模糊或重名 @ 对象。".into(),
+            tool_name: Some("room_router".into()),
+            tool_args: None,
+            options,
+            multi_select: true,
+            created_at: Utc::now(),
+            expires_at: Utc::now(),
+        };
+
+        if let Ok(outcome) = self.broker.request_and_wait(req).await
+            && outcome.approved
+            && !outcome.selected.is_empty()
+        {
+            if let Ok(Some(thread)) = self
+                .storage
+                .with_core_read(|c| core_repo::get_thread(c, &thread_id))
+            {
+                let ah = Arc::new(ActiveThreadHandle {
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    asides: std::sync::Mutex::new(Vec::new()),
+                });
+                self.active_threads.insert(thread_id.clone(), Arc::clone(&ah));
+                let mut handles = Vec::new();
+                for bid in outcome.selected {
+                    let r = Arc::clone(self);
+                    let t = thread.clone();
+                    let p = prompt.clone();
+                    let a = Arc::clone(&ah);
+                    handles.push(tokio::spawn(async move {
+                        r.execute_bot_turn(t, bid, p, Authority::Owner, a).await;
+                    }));
+                }
+                for h in handles {
+                    let _ = h.await;
+                }
+                self.active_threads.remove(&thread_id);
+            }
+        }
+    }
+
+    async fn execute_bot_turn(
+        self: &Arc<Self>,
+        thread: Thread,
+        bot_id: String,
+        prompt: String,
+        authority: Authority,
+        active: Arc<ActiveThreadHandle>,
+    ) {
+        let Ok(_permit) = self.slots.acquire().await else {
+            return;
+        };
+
+        let Ok(Some(bot)) = self.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) else {
+            return;
+        };
+        let approval_mode = thread.approval_override.unwrap_or(bot.approval_mode);
+        let assignment_id = Uuid::now_v7().to_string();
+        let mut assignment = Assignment {
+            id: assignment_id.clone(),
+            thread_id: thread.id.clone(),
+            bot_id: bot.id.clone(),
+            status: AssignmentStatus::Running,
+            prompt: prompt.clone(),
+            question_json: None,
+            evidence: TurnEvidence::default(),
+            error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let _ = self
+            .storage
+            .with_core_write(|c| core_repo::upsert_assignment(c, &assignment));
+
+        self.bus.emit(
+            "turn.started",
+            Some(thread.id.clone()),
+            Some(bot.id.clone()),
+            json!({ "assignment_id": assignment_id }),
+        );
+
+        // Resolve provider & model
+        let resolved_provider = self.resolve_provider_and_model(&bot, &thread);
+        let (provider, model, api_key) = match resolved_provider {
+            Ok(v) => v,
+            Err(e) => {
+                let err_msg = e.to_string();
+                self.finish_with_error(&thread, &bot, &mut assignment, &err_msg);
+                return;
+            }
+        };
+
+        // Build PromptSplit & memory context
+        let soul = self.memory.read_soul(&bot.id).unwrap_or_default();
+        let tool_specs = self.tools.specs_for_bot(&bot);
+        let roster = self.storage.with_core_read(core_repo::list_bots).unwrap_or_default();
+        let mem_ctx = self.memory.assemble_memory_context(&bot, &thread, &prompt).await;
+        let split = build_prompt_split(&self.cfg, &bot, &soul, &tool_specs, &roster, &mem_ctx);
+
+        // Load recent thread history
+        let history = self
+            .storage
+            .with_messages_read(|c| messages_repo::list_messages(c, &thread.id, 30))
+            .unwrap_or_default();
+
+        let mut llm_messages: Vec<LlmMessage> = Vec::new();
+        for m in history {
+            match m.role {
+                MessageRole::User => llm_messages.push(LlmMessage {
+                    role: LlmRole::User,
+                    content: m.content,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                }),
+                MessageRole::Assistant => llm_messages.push(LlmMessage {
+                    role: LlmRole::Assistant,
+                    content: m.content,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: m.bot_id,
+                }),
+                _ => {}
+            }
+        }
+        if llm_messages.is_empty() {
+            llm_messages.push(LlmMessage {
+                role: LlmRole::User,
+                content: prompt.clone(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            });
+        }
+
+        let mut no_progress_strikes = 0usize;
+        let mut same_error_strikes = 0usize;
+        let mut last_error_text = String::new();
+        let mut final_assistant_text = String::new();
+        let mut final_reasoning_text = String::new();
+        let assistant_msg_id = Uuid::now_v7().to_string();
+
+        for step in 0..MAX_STEPS {
+            if active.cancelled.load(Ordering::Acquire) {
+                assignment.status = AssignmentStatus::Cancelled;
+                assignment.updated_at = Utc::now();
+                let _ = self
+                    .storage
+                    .with_core_write(|c| core_repo::upsert_assignment(c, &assignment));
+                self.bus.flush_deltas();
+                self.bus.emit(
+                    "turn.completed",
+                    Some(thread.id.clone()),
+                    Some(bot.id.clone()),
+                    json!({ "assignment_id": assignment.id, "cancelled": true }),
+                );
+                return;
+            }
+
+            assignment.evidence.steps = step + 1;
+
+            // Drain any mid-turn `steer` messages into conversation before calling LLM
+            let pending_asides: Vec<String> = {
+                let mut g = active.asides.lock().expect("asides lock poisoned");
+                std::mem::take(&mut *g)
+            };
+            for aside in pending_asides {
+                llm_messages.push(LlmMessage {
+                    role: LlmRole::User,
+                    content: format!("[主人插话补充] {aside}"),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                });
+            }
+
+            let req = LlmRequest {
+                provider: provider.clone(),
+                api_key: api_key.clone(),
+                model: model.clone(),
+                system_stable: split.system_stable.clone(),
+                system_volatile: split.system_volatile.clone(),
+                messages: llm_messages.clone(),
+                tools: tool_specs.clone(),
+                max_tokens: 4096,
+            };
+
+            let (tx, mut rx) = mpsc::channel::<LlmStreamDelta>(64);
+            let gateway = Arc::clone(&self.llm);
+            let stream_task = tokio::spawn(async move { gateway.stream_chat(req, tx).await });
+
+            let mut step_text = String::new();
+            let mut step_reasoning = String::new();
+            let mut step_calls: Vec<LlmToolCall> = Vec::new();
+
+            while let Some(delta) = rx.recv().await {
+                if active.cancelled.load(Ordering::Acquire) {
+                    stream_task.abort();
+                    break;
+                }
+                match delta {
+                    LlmStreamDelta::Text(t) => {
+                        step_text.push_str(&t);
+                        self.bus.push_delta(&thread.id, &bot.id, &assistant_msg_id, "assistant_text", &t);
+                    }
+                    LlmStreamDelta::Reasoning(r) => {
+                        step_reasoning.push_str(&r);
+                        self.bus.push_delta(&thread.id, &bot.id, &assistant_msg_id, "reasoning_text", &r);
+                    }
+                    LlmStreamDelta::ToolCall(tc) => {
+                        step_calls.push(tc);
+                    }
+                    LlmStreamDelta::Done { .. } => {}
+                }
+            }
+
+            self.bus.flush_deltas();
+            match stream_task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    self.finish_with_error(&thread, &bot, &mut assignment, &e.to_string());
+                    return;
+                }
+                Err(_) => {
+                    if active.cancelled.load(Ordering::Acquire) {
+                        assignment.status = AssignmentStatus::Cancelled;
+                        let _ = self.storage.with_core_write(|c| core_repo::upsert_assignment(c, &assignment));
+                        return;
+                    }
+                    self.finish_with_error(&thread, &bot, &mut assignment, "模型流式任务异常中止");
+                    return;
+                }
+            }
+
+            if !step_reasoning.is_empty() {
+                if !final_reasoning_text.is_empty() {
+                    final_reasoning_text.push('\n');
+                }
+                final_reasoning_text.push_str(&step_reasoning);
+            }
+            if !step_text.is_empty() {
+                final_assistant_text.push_str(&step_text);
+            }
+
+            if step_calls.is_empty() {
+                break;
+            }
+
+            llm_messages.push(LlmMessage {
+                role: LlmRole::Assistant,
+                content: step_text,
+                tool_calls: step_calls.clone(),
+                tool_call_id: None,
+                name: Some(bot.id.clone()),
+            });
+
+            let mut step_success_count = 0usize;
+            for tc in &step_calls {
+                if active.cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                let tctx = ToolContext {
+                    cfg: self.cfg.clone(),
+                    storage: Arc::clone(&self.storage),
+                    vault: Arc::clone(&self.vault),
+                    memory: Arc::clone(&self.memory),
+                    broker: Arc::clone(&self.broker),
+                    undo: Arc::clone(&self.undo),
+                    bus: Arc::clone(&self.bus),
+                    bot: bot.clone(),
+                    thread_id: thread.id.clone(),
+                    assignment_id: assignment.id.clone(),
+                    authority,
+                };
+
+                match self
+                    .execute_tool_guarded(&tctx, approval_mode, tc, &mut assignment.evidence)
+                    .await
+                {
+                    Ok(tool_out) => {
+                        step_success_count += 1;
+                        same_error_strikes = 0;
+                        last_error_text.clear();
+                        llm_messages.push(LlmMessage {
+                            role: LlmRole::Tool,
+                            content: tool_out,
+                            tool_calls: Vec::new(),
+                            tool_call_id: Some(tc.id.clone()),
+                            name: Some(tc.name.clone()),
+                        });
+                    }
+                    Err(e) => {
+                        let err_text = e.to_string();
+                        if err_text == last_error_text {
+                            same_error_strikes += 1;
+                        } else {
+                            same_error_strikes = 1;
+                            last_error_text = err_text.clone();
+                        }
+                        llm_messages.push(LlmMessage {
+                            role: LlmRole::Tool,
+                            content: format!("[工具执行失败] {err_text}"),
+                            tool_calls: Vec::new(),
+                            tool_call_id: Some(tc.id.clone()),
+                            name: Some(tc.name.clone()),
+                        });
+                    }
+                }
+                let _ = self
+                    .storage
+                    .with_core_write(|c| core_repo::upsert_assignment(c, &assignment));
+            }
+
+            if step_success_count == 0 {
+                no_progress_strikes += 1;
+            } else {
+                no_progress_strikes = 0;
+            }
+
+            if same_error_strikes >= SAME_ERROR_STRIKES || no_progress_strikes >= NO_PROGRESS_STRIKES {
+                let reason = format!(
+                    "触发循环熔断保护（连续无进展={no_progress_strikes}, 重复错误={same_error_strikes}），已自动停止本轮工具循环。"
+                );
+                if final_assistant_text.is_empty() {
+                    final_assistant_text = reason.clone();
+                } else {
+                    final_assistant_text.push_str(&format!("\n\n> {reason}"));
+                }
+                break;
+            }
+        }
+
+        let redacted_content = self.vault.redact_text(&final_assistant_text);
+        let redacted_reasoning = if final_reasoning_text.is_empty() {
+            None
+        } else {
+            Some(self.vault.redact_text(&final_reasoning_text))
+        };
+
+        let msg = MessageRecord {
+            id: assistant_msg_id,
+            thread_id: thread.id.clone(),
+            role: MessageRole::Assistant,
+            bot_id: Some(bot.id.clone()),
+            content: redacted_content.clone(),
+            reasoning: redacted_reasoning,
+            metadata: json!({
+                "assignment_id": assignment.id,
+                "model": model,
+                "steps": assignment.evidence.steps,
+                "tool_calls": assignment.evidence.tool_calls,
+            }),
+            pending_req_id: None,
+            created_at: Utc::now(),
+        };
+
+        let _ = self
+            .storage
+            .with_messages_write(|c| messages_repo::insert_message(c, &msg));
+        let _ = self
+            .storage
+            .with_core_write(|c| core_repo::touch_thread(c, &thread.id));
+
+        assignment.status = AssignmentStatus::Completed;
+        assignment.updated_at = Utc::now();
+        let _ = self
+            .storage
+            .with_core_write(|c| core_repo::upsert_assignment(c, &assignment));
+
+        if !redacted_content.is_empty() {
+            self.memory
+                .record_daily_log(&bot.id, &thread.title, &redacted_content);
+        }
+
+        self.bus.flush_deltas();
+        self.bus.emit(
+            "turn.completed",
+            Some(thread.id.clone()),
+            Some(bot.id.clone()),
+            json!({
+                "assignment_id": assignment.id,
+                "message": msg,
+            }),
+        );
+    }
+
+    fn resolve_provider_and_model(
+        &self,
+        bot: &BotProfile,
+        thread: &Thread,
+    ) -> Result<(ProviderRecord, String, Option<String>)> {
+        let providers = self.storage.with_core_read(core_repo::list_providers)?;
+        let preferred_pid = thread
+            .provider_override
+            .as_deref()
+            .or(bot.provider_id.as_deref());
+
+        let provider = if let Some(pid) = preferred_pid {
+            providers
+                .into_iter()
+                .find(|p| p.id == pid && p.enabled)
+                .ok_or_else(|| anyhow::anyhow!("指定的模型服务商不存在或未启用: {pid}"))?
+        } else {
+            providers
+                .into_iter()
+                .find(|p| p.enabled)
+                .ok_or_else(|| anyhow::anyhow!("尚未配置任何可用模型服务商，请先在「设置 → 模型服务商」中配置 API"))?
+        };
+
+        let model = thread
+            .model_override
+            .clone()
+            .or_else(|| bot.model.clone())
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| provider.default_model.clone());
+
+        let api_key = self
+            .vault
+            .get_secret(&provider.cred_alias)?
+            .map(|z| z.as_str().to_string());
+
+        Ok((provider, model, api_key))
+    }
+
+    fn finish_with_error(
+        &self,
+        thread: &Thread,
+        bot: &BotProfile,
+        assignment: &mut Assignment,
+        err_text: &str,
+    ) {
+        let redacted = self.vault.redact_text(err_text);
+        assignment.status = AssignmentStatus::Failed;
+        assignment.error = Some(redacted.clone());
+        assignment.updated_at = Utc::now();
+        let _ = self
+            .storage
+            .with_core_write(|c| core_repo::upsert_assignment(c, assignment));
+
+        let msg = MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            thread_id: thread.id.clone(),
+            role: MessageRole::System,
+            bot_id: Some(bot.id.clone()),
+            content: format!("执行失败：{redacted}"),
+            reasoning: None,
+            metadata: json!({ "error": true, "assignment_id": assignment.id }),
+            pending_req_id: None,
+            created_at: Utc::now(),
+        };
+        let _ = self
+            .storage
+            .with_messages_write(|c| messages_repo::insert_message(c, &msg));
+
+        self.bus.flush_deltas();
+        self.bus.emit(
+            "runtime.error",
+            Some(thread.id.clone()),
+            Some(bot.id.clone()),
+            json!({
+                "assignment_id": assignment.id,
+                "error": redacted,
+                "message": msg,
+            }),
+        );
+    }
+
+    fn persist_user_message(
+        &self,
+        thread_id: &str,
+        content: &str,
+        steered: bool,
+    ) -> std::result::Result<MessageRecord, SubmitError> {
+        let msg = MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            thread_id: thread_id.to_string(),
+            role: MessageRole::User,
+            bot_id: None,
+            content: content.to_string(),
+            reasoning: None,
+            metadata: json!({ "steered": steered }),
+            pending_req_id: None,
+            created_at: Utc::now(),
+        };
+        self.storage
+            .with_messages_write(|c| messages_repo::insert_message(c, &msg))
+            .map_err(|e| SubmitError::Internal(e.to_string()))?;
+        Ok(msg)
+    }
+
+    fn record_receipt(&self, send_id: Option<&str>, thread_id: &str, resp: &Value) {
+        if let Some(sid) = send_id.filter(|s| !s.is_empty()) {
+            let _ = self
+                .storage
+                .with_messages_write(|c| messages_repo::insert_command_receipt(c, sid, thread_id, resp));
+        }
+    }
+}

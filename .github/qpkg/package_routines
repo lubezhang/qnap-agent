@@ -1,0 +1,37 @@
+# QDK2 package_routines for QnapAgent
+# POSIX sh compatible (BusyBox sh on QTS 4.3.6+)
+# CRITICAL: Never delete ${QPKG_DIR}/data during upgrade or reinstall.
+
+pkg_pre_install() {
+    # Stop existing service if upgrading
+    if [ -n "${SYS_QPKG_DIR:-}" ] && [ -x "${SYS_QPKG_DIR}/QnapAgent.sh" ]; then
+        "${SYS_QPKG_DIR}/QnapAgent.sh" stop >/dev/null 2>&1 || true
+    fi
+}
+
+pkg_install() {
+    :
+}
+
+pkg_post_install() {
+    if [ -n "${SYS_QPKG_DIR:-}" ]; then
+        chmod 755 "${SYS_QPKG_DIR}/QnapAgent.sh" 2>/dev/null || true
+        chmod 755 "${SYS_QPKG_DIR}/qnap-agent" 2>/dev/null || true
+        mkdir -p "${SYS_QPKG_DIR}/data/tmp" "${SYS_QPKG_DIR}/data/logs"
+        chmod 700 "${SYS_QPKG_DIR}/data" 2>/dev/null || true
+    fi
+}
+
+pkg_pre_remove() {
+    if [ -n "${SYS_QPKG_DIR:-}" ] && [ -x "${SYS_QPKG_DIR}/QnapAgent.sh" ]; then
+        "${SYS_QPKG_DIR}/QnapAgent.sh" stop >/dev/null 2>&1 || true
+    fi
+}
+
+pkg_remove() {
+    :
+}
+
+pkg_post_remove() {
+    :
+}

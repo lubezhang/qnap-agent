@@ -1,0 +1,346 @@
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{Connection, params};
+
+pub fn configure_sqlite(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 3000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -4096;
+         PRAGMA journal_size_limit = 16777216;
+         PRAGMA wal_autocheckpoint = 0;
+         PRAGMA foreign_keys = ON;",
+    )
+    .context("configure sqlite pragmas")?;
+    Ok(())
+}
+
+pub fn migrate_core(conn: &Connection) -> Result<()> {
+    configure_sqlite(conn)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );",
+    )?;
+
+    let current: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    if current < 1 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS admin_auth (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                password_hash TEXT NOT NULL DEFAULT '',
+                pairing_code_hash TEXT NOT NULL DEFAULT '',
+                initialized INTEGER NOT NULL DEFAULT 0,
+                failed_attempts INTEGER NOT NULL DEFAULT 0,
+                locked_until TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS providers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                default_model TEXT NOT NULL,
+                models_json TEXT NOT NULL,
+                cred_alias TEXT NOT NULL,
+                has_api_key INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bots (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                emoji TEXT NOT NULL,
+                color TEXT NOT NULL,
+                role_summary TEXT NOT NULL,
+                provider_id TEXT,
+                model TEXT,
+                approval_mode TEXT NOT NULL DEFAULT 'full',
+                allowed_tools_json TEXT NOT NULL,
+                allowed_roots_json TEXT NOT NULL,
+                memory_grants_json TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                hidden INTEGER NOT NULL DEFAULT 0,
+                builtin INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rooms (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                lead_bot_id TEXT NOT NULL,
+                routing_mode TEXT NOT NULL DEFAULT 'lead',
+                thread_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS room_members (
+                room_id TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                PRIMARY KEY (room_id, bot_id),
+                FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS threads (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                bot_id TEXT,
+                room_id TEXT,
+                title TEXT NOT NULL,
+                is_main INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                provider_override TEXT,
+                model_override TEXT,
+                approval_override TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS assignments (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                question_json TEXT,
+                evidence_json TEXT NOT NULL,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_assignments_active
+                ON assignments(thread_id, updated_at)
+                WHERE status NOT IN ('completed', 'failed', 'cancelled');
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS undo_ledger (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                bot_id TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                action_json TEXT NOT NULL,
+                reverted INTEGER NOT NULL DEFAULT 0,
+                reverted_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_undo_created ON undo_ledger(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS device_registry (
+                id TEXT PRIMARY KEY,
+                alias TEXT NOT NULL UNIQUE,
+                ip TEXT NOT NULL,
+                mac TEXT,
+                ssh_port INTEGER NOT NULL DEFAULT 22,
+                cred_alias TEXT,
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .context("apply core.db schema v1")?;
+
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            params![now],
+        )?;
+    }
+
+    seed_defaults(conn)?;
+    Ok(())
+}
+
+fn seed_defaults(conn: &Connection) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+
+    // Seed global settings if absent
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('allowed_roots', '[]', ?1)",
+        params![now],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('theme', '\"midnight\"', ?1)",
+        params![now],
+    )?;
+
+    // Seed builtin bots: 🧭 小智, 🛠️ 小维, 📂 小知
+    let builtin_bots = [
+        (
+            "xiaozhi",
+            "小智",
+            "🧭",
+            "#38BDF8",
+            "日常私人助理与家庭群总协调（Chief of Staff），擅长通用问答、任务规划与偏好记录。",
+            r#"["list_bots","memory_update","session_search","ask_user"]"#,
+            r#"[]"#,
+            r#"[{"peer_bot_id":"xiaowei","categories":["hardware","storage","system"]},{"peer_bot_id":"xiaozhi_fs","categories":["files","storage"]}]"#,
+        ),
+        (
+            "xiaowei",
+            "小维",
+            "🛠️",
+            "#F59E0B",
+            "QNAP NAS 运维巡检专员，负责 CPU/负载/内存/卷空间、硬盘温度 SMART 与已装 QPKG 诊断。",
+            r#"["nas_health","qpkg_inspect","memory_update","session_search","ask_user"]"#,
+            r#"[]"#,
+            r#"[]"#,
+        ),
+        (
+            "xiaozhi_fs",
+            "小知",
+            "📂",
+            "#10B981",
+            "白名单共享目录治理专员，负责目录检索、安全脱敏预览、可逆批量重命名归档、重复文件报告与审批删除。",
+            r#"["fs_list_search","fs_read_preview","fs_organize_move","fs_dedup_scan","fs_delete","memory_update","session_search","ask_user"]"#,
+            r#"[]"#,
+            r#"[{"peer_bot_id":"xiaowei","categories":["storage"]}]"#,
+        ),
+    ];
+
+    for (id, name, emoji, color, summary, tools, roots, grants) in builtin_bots {
+        conn.execute(
+            "INSERT OR IGNORE INTO bots
+                (id, name, emoji, color, role_summary, provider_id, model, approval_mode,
+                 allowed_tools_json, allowed_roots_json, memory_grants_json,
+                 pinned, hidden, builtin, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, 'full', ?6, ?7, ?8, 1, 0, 1, ?9, ?9)",
+            params![id, name, emoji, color, summary, tools, roots, grants, now],
+        )?;
+
+        let main_thread_id = format!("thread-main-{id}");
+        conn.execute(
+            "INSERT OR IGNORE INTO threads
+                (id, kind, bot_id, room_id, title, is_main, pinned, archived,
+                 provider_override, model_override, approval_override, created_at, updated_at)
+             VALUES (?1, 'direct', ?2, NULL, ?3, 1, 1, 0, NULL, NULL, NULL, ?4, ?4)",
+            params![main_thread_id, id, format!("与{name}的主会话"), now],
+        )?;
+    }
+
+    // Seed default room: #家庭中枢
+    let hub_thread_id = "thread-room-family-hub";
+    conn.execute(
+        "INSERT OR IGNORE INTO threads
+            (id, kind, bot_id, room_id, title, is_main, pinned, archived,
+             provider_override, model_override, approval_override, created_at, updated_at)
+         VALUES (?1, 'room', NULL, 'family-hub', '#家庭中枢', 1, 1, 0, NULL, NULL, NULL, ?2, ?2)",
+        params![hub_thread_id, now],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO rooms
+            (id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at)
+         VALUES ('family-hub', '家庭中枢', '默认多角色协作群聊，可 @小智 @小维 @小知 并行处理任务', 'xiaozhi', 'lead', ?1, ?2, ?2)",
+        params![hub_thread_id, now],
+    )?;
+    for member in ["xiaozhi", "xiaowei", "xiaozhi_fs"] {
+        conn.execute(
+            "INSERT OR IGNORE INTO room_members (room_id, bot_id) VALUES ('family-hub', ?1)",
+            params![member],
+        )?;
+    }
+
+    Ok(())
+}
+
+pub fn migrate_messages(conn: &Connection) -> Result<()> {
+    configure_sqlite(conn)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );",
+    )?;
+
+    let current: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    if current < 1 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS messages (
+                thread_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                bot_id TEXT,
+                content TEXT NOT NULL,
+                reasoning TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                pending_req_id TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (thread_id, id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_thread_at ON messages(thread_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_messages_pending
+                ON messages(pending_req_id) WHERE pending_req_id IS NOT NULL;
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                thread_id UNINDEXED,
+                msg_id UNINDEXED,
+                bot_id UNINDEXED,
+                cjk_text
+            );
+
+            CREATE TABLE IF NOT EXISTS command_receipts (
+                send_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .context("apply messages.db schema v1")?;
+
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            params![now],
+        )?;
+    }
+    Ok(())
+}

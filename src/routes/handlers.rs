@@ -1,0 +1,1181 @@
+use crate::contracts::{
+    ApprovalMode, BotProfile, MemoryGrant, ProviderRecord, RequestResponseInput, Room, RoutingMode,
+    Thread, ThreadKind, UndoAction, UpsertProviderInput,
+};
+use crate::orchestrator::bus::ReplayOutcome;
+use crate::orchestrator::memory_layers::MemoryError;
+use crate::orchestrator::runtime::SubmitError;
+use crate::orchestrator::safety_floor::{validate_outbound_url, validate_whitelist_root};
+use crate::routes::{AppState, SESSION_COOKIE_NAME, extract_token};
+use crate::storage::{auth, core_repo, messages_repo};
+use crate::tools::nas_sys;
+use axum::Json;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use chrono::Utc;
+use futures_util::stream::Stream;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+use uuid::Uuid;
+
+fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+fn build_session_cookie(token: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+fn clear_session_cookie() -> HeaderValue {
+    HeaderValue::from_static("qnap_agent_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+}
+
+// --- Health & Auth ---
+
+pub async fn health() -> impl IntoResponse {
+    Json(json!({ "ok": true, "service": "qnap-agent", "version": crate::APP_VERSION }))
+}
+
+pub async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let status = match state.storage.with_core_read(auth::get_auth_status) {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let authenticated = if status.initialized {
+        extract_token(&headers)
+            .and_then(|t| state.storage.with_core_read(|c| auth::verify_session(c, &t)).ok())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    Json(json!({
+        "initialized": status.initialized,
+        "authenticated": authenticated,
+        "locked_until": status.locked_until,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PairInput {
+    pub pairing_code: String,
+    pub password: String,
+}
+
+pub async fn auth_pair(State(state): State<AppState>, Json(body): Json<PairInput>) -> Response {
+    match state
+        .storage
+        .with_core_write(|c| auth::complete_pairing(c, &body.pairing_code, &body.password))
+    {
+        Ok(token) => {
+            let _ = state.storage.with_core_write(|c| {
+                core_repo::append_audit(c, "owner", "auth.pair", "admin", "ok", "initial pairing completed")?;
+                Ok(())
+            });
+            let mut resp = Json(json!({ "ok": true, "token": token })).into_response();
+            resp.headers_mut()
+                .insert(header::SET_COOKIE, build_session_cookie(&token));
+            resp
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LoginInput {
+    pub password: String,
+    pub label: Option<String>,
+}
+
+pub async fn auth_login(State(state): State<AppState>, Json(body): Json<LoginInput>) -> Response {
+    let label = body.label.as_deref().unwrap_or("web-session");
+    let res = state
+        .storage
+        .with_core_write(|c| Ok(auth::login_with_password(c, &body.password, label)));
+
+    match res {
+        Ok(Ok(token)) => {
+            let _ = state.storage.with_core_write(|c| {
+                core_repo::append_audit(c, "owner", "auth.login", "admin", "ok", label)?;
+                Ok(())
+            });
+            let mut resp = Json(json!({ "ok": true, "token": token })).into_response();
+            resp.headers_mut()
+                .insert(header::SET_COOKIE, build_session_cookie(&token));
+            resp
+        }
+        Ok(Err(auth::LoginError::NotInitialized)) => {
+            json_err(StatusCode::BAD_REQUEST, "系统尚未配对初始化")
+        }
+        Ok(Err(auth::LoginError::InvalidCredentials)) => {
+            json_err(StatusCode::UNAUTHORIZED, "管理员密码错误")
+        }
+        Ok(Err(auth::LoginError::Locked { retry_after_secs })) => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": format!("连续密码错误次数过多，请在 {retry_after_secs} 秒后重试"),
+                    "retry_after_secs": retry_after_secs,
+                })),
+            )
+                .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+            resp
+        }
+        Ok(Err(auth::LoginError::Internal(e))) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(tok) = extract_token(&headers) {
+        let _ = state.storage.with_core_write(|c| auth::revoke_session(c, &tok));
+    }
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, clear_session_cookie());
+    resp
+}
+
+// --- Bootstrap, SSE, Audit, NAS Overview ---
+
+pub async fn bootstrap(State(state): State<AppState>) -> Response {
+    let data = state.storage.with_core_read(|c| {
+        let providers = core_repo::list_providers(c)?;
+        let bots = core_repo::list_bots(c)?;
+        let rooms = core_repo::list_rooms(c)?;
+        let threads = core_repo::list_threads(c)?;
+        let allowed_roots = core_repo::get_allowed_roots(c)?;
+        let theme = core_repo::get_setting(c, "theme")?
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "midnight".to_string());
+        Ok(json!({
+            "providers": providers,
+            "bots": bots,
+            "rooms": rooms,
+            "threads": threads,
+            "allowed_roots": allowed_roots,
+            "theme": theme,
+        }))
+    });
+
+    match data {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("version".into(), json!(crate::APP_VERSION));
+                obj.insert(
+                    "pending_requests".into(),
+                    serde_json::to_value(state.broker.list_pending()).unwrap_or(json!([])),
+                );
+                obj.insert(
+                    "pressure".into(),
+                    serde_json::to_value(state.pressure.current()).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "tools".into(),
+                    serde_json::to_value(state.tools.all_specs()).unwrap_or(json!([])),
+                );
+                obj.insert("latest_seq".into(), json!(state.bus.latest_seq()));
+            }
+            Json(val).into_response()
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SseQuery {
+    pub last_event_id: Option<u64>,
+}
+
+pub async fn sse_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SseQuery>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let cursor = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or(q.last_event_id)
+        .unwrap_or(0);
+
+    let rx = state.bus.subscribe();
+    let replay = if cursor > 0 {
+        Some(state.bus.replay_since(cursor))
+    } else {
+        None
+    };
+
+    let stream = async_stream_events(replay, rx);
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(20))
+            .text("keep-alive"),
+    )
+}
+
+fn async_stream_events(
+    replay: Option<ReplayOutcome>,
+    rx: tokio::sync::broadcast::Receiver<crate::contracts::RuntimeEvent>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    let mut initial_events: Vec<Event> = Vec::new();
+    match replay {
+        Some(ReplayOutcome::Events(evs)) => {
+            for ev in evs {
+                if let Ok(data) = serde_json::to_string(&ev) {
+                    initial_events.push(
+                        Event::default()
+                            .id(ev.seq.to_string())
+                            .event(ev.event_type)
+                            .data(data),
+                    );
+                }
+            }
+        }
+        Some(ReplayOutcome::ResyncRequired {
+            oldest_seq,
+            latest_seq,
+        }) => {
+            initial_events.push(
+                Event::default().event("resync_required").data(
+                    json!({
+                        "reason": "cursor_expired",
+                        "oldest_seq": oldest_seq,
+                        "latest_seq": latest_seq,
+                    })
+                    .to_string(),
+                ),
+            );
+        }
+        None => {}
+    }
+
+    let init_stream = futures_util::stream::iter(initial_events.into_iter().map(Ok));
+    let live_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                    let sse_ev = Event::default()
+                        .id(ev.seq.to_string())
+                        .event(ev.event_type)
+                        .data(data);
+                    return Some((Ok(sse_ev), rx));
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    let sse_ev = Event::default().event("resync_required").data(
+                        json!({ "reason": "lagged", "skipped": skipped }).to_string(),
+                    );
+                    return Some((Ok(sse_ev), rx));
+                }
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    futures_util::StreamExt::chain(init_stream, live_stream)
+}
+
+#[derive(Deserialize)]
+pub struct LimitQuery {
+    pub limit: Option<usize>,
+}
+
+pub async fn list_audit(State(state): State<AppState>, Query(q): Query<LimitQuery>) -> Response {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    match state.storage.with_core_read(|c| {
+        let entries = core_repo::list_audit(c, limit)?;
+        let chain_valid = core_repo::verify_audit_chain(c)?;
+        Ok(json!({ "entries": entries, "chain_valid": chain_valid }))
+    }) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn nas_overview() -> Response {
+    match tokio::task::spawn_blocking(|| nas_sys::collect_nas_overview(None)).await {
+        Ok(ov) => Json(ov).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// --- Settings: Providers, Roots, Theme ---
+
+pub async fn upsert_provider(
+    State(state): State<AppState>,
+    Json(input): Json<UpsertProviderInput>,
+) -> Response {
+    if input.name.trim().is_empty() || input.base_url.trim().is_empty() || input.default_model.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "服务商名称、Base URL 与默认模型均不能为空");
+    }
+    if let Err(e) = validate_outbound_url(&input.base_url) {
+        return json_err(StatusCode::FORBIDDEN, e.to_string());
+    }
+
+    let id = input
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("prov-{}", &Uuid::now_v7().to_string()[..8]));
+    let cred_alias = format!("provider/{id}");
+
+    // Write-only API key storage in ChaCha20-Poly1305 vault.bin
+    if let Some(ref key) = input.api_key
+        && !key.trim().is_empty()
+    {
+        if let Err(e) = state.vault.set_secret(&cred_alias, key.trim()) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+
+    let has_api_key = state.vault.has_secret(&cred_alias);
+    let mut models = input.models;
+    if !models.iter().any(|m| m == &input.default_model) {
+        models.insert(0, input.default_model.clone());
+    }
+
+    let rec = ProviderRecord {
+        id: id.clone(),
+        name: input.name.trim().to_string(),
+        kind: input.kind,
+        base_url: input.base_url.trim().to_string(),
+        default_model: input.default_model.trim().to_string(),
+        models,
+        cred_alias,
+        has_api_key,
+        enabled: input.enabled,
+        updated_at: Utc::now(),
+    };
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::upsert_provider(c, &rec)?;
+        core_repo::append_audit(c, "owner", "settings.provider_upsert", &rec.id, "ok", &rec.name)?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    Json(rec).into_response()
+}
+
+pub async fn delete_provider(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let _ = state.vault.delete_secret(&format!("provider/{id}"));
+    match state.storage.with_core_write(|c| core_repo::delete_provider(c, &id)) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn probe_provider(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let provider = match state.storage.with_core_read(|c| core_repo::get_provider(c, &id)) {
+        Ok(Some(p)) => p,
+        Ok(None) => return json_err(StatusCode::NOT_FOUND, "未找到该模型服务商"),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let key = state
+        .vault
+        .get_secret(&provider.cred_alias)
+        .ok()
+        .flatten()
+        .map(|z| z.as_str().to_string());
+    let result = state.llm.probe(&provider, key.as_deref()).await;
+    Json(result).into_response()
+}
+
+pub async fn get_roots(State(state): State<AppState>) -> Response {
+    match state.storage.with_core_read(core_repo::get_allowed_roots) {
+        Ok(roots) => Json(json!({ "roots": roots })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PutRootsInput {
+    pub roots: Vec<String>,
+}
+
+pub async fn put_roots(
+    State(state): State<AppState>,
+    Json(body): Json<PutRootsInput>,
+) -> Response {
+    let mut validated: Vec<String> = Vec::new();
+    for raw in &body.roots {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match validate_whitelist_root(&PathBuf::from(trimmed), &state.cfg.data_dir) {
+            Ok(norm) => {
+                let s = norm.display().to_string();
+                if !validated.contains(&s) {
+                    validated.push(s);
+                }
+            }
+            Err(e) => return json_err(StatusCode::FORBIDDEN, e.to_string()),
+        }
+    }
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_allowed_roots(c, &validated)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "settings.roots_update",
+            "allowed_roots",
+            "ok",
+            &format!("count={}", validated.len()),
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    Json(json!({ "roots": validated })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PutThemeInput {
+    pub theme: String,
+}
+
+pub async fn put_theme(
+    State(state): State<AppState>,
+    Json(body): Json<PutThemeInput>,
+) -> Response {
+    let theme = match body.theme.as_str() {
+        "daylight" => "daylight",
+        _ => "midnight",
+    };
+    if let Err(e) = state
+        .storage
+        .with_core_write(|c| core_repo::set_setting(c, "theme", &json!(theme)))
+    {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    Json(json!({ "theme": theme })).into_response()
+}
+
+// --- Bots ---
+
+pub async fn list_bots(State(state): State<AppState>) -> Response {
+    match state.storage.with_core_read(core_repo::list_bots) {
+        Ok(bots) => Json(bots).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateBotInput {
+    pub name: String,
+    pub emoji: Option<String>,
+    pub color: Option<String>,
+    pub role_summary: Option<String>,
+    pub soul_md: Option<String>,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub approval_mode: Option<ApprovalMode>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub allowed_roots: Vec<String>,
+    #[serde(default)]
+    pub memory_grants: Vec<MemoryGrant>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+pub async fn create_bot(
+    State(state): State<AppState>,
+    Json(input): Json<CreateBotInput>,
+) -> Response {
+    if input.name.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "角色名称不能为空");
+    }
+
+    // Validate bot allowed_roots must be subset of global allowed_roots
+    let global_roots = state
+        .storage
+        .with_core_read(core_repo::get_allowed_roots)
+        .unwrap_or_default();
+    for r in &input.allowed_roots {
+        if !global_roots.contains(r) {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                format!("目录 `{r}` 不在全局白名单共享目录中"),
+            );
+        }
+    }
+
+    let id = format!("bot-{}", &Uuid::now_v7().to_string()[..8]);
+    let now = Utc::now();
+    let bot = BotProfile {
+        id: id.clone(),
+        name: input.name.trim().to_string(),
+        emoji: input.emoji.unwrap_or_else(|| "🤖".into()),
+        color: input.color.unwrap_or_else(|| "#818CF8".into()),
+        role_summary: input.role_summary.unwrap_or_else(|| "自定义家庭助理角色".into()),
+        provider_id: input.provider_id,
+        model: input.model,
+        approval_mode: input.approval_mode.unwrap_or(ApprovalMode::Full),
+        allowed_tools: if input.allowed_tools.is_empty() {
+            vec![
+                "memory_update".into(),
+                "session_search".into(),
+                "ask_user".into(),
+                "list_bots".into(),
+            ]
+        } else {
+            input.allowed_tools
+        },
+        allowed_roots: input.allowed_roots,
+        memory_grants: input.memory_grants,
+        pinned: input.pinned,
+        hidden: false,
+        builtin: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let main_thread = Thread {
+        id: format!("thread-main-{id}"),
+        kind: ThreadKind::Direct,
+        bot_id: Some(id.clone()),
+        room_id: None,
+        title: format!("与{}的主会话", bot.name),
+        is_main: true,
+        pinned: true,
+        archived: false,
+        provider_override: None,
+        model_override: None,
+        approval_override: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    if let Err(e) = state
+        .memory
+        .ensure_bot_workspace(&id, input.soul_md.as_deref())
+    {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::upsert_bot(c, &bot)?;
+        core_repo::upsert_thread(c, &main_thread)?;
+        core_repo::append_audit(c, "owner", "bot.create", &bot.id, "ok", &bot.name)?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    (StatusCode::CREATED, Json(json!({ "bot": bot, "main_thread": main_thread }))).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PatchBotInput {
+    pub name: Option<String>,
+    pub emoji: Option<String>,
+    pub color: Option<String>,
+    pub role_summary: Option<String>,
+    pub provider_id: Option<Option<String>>,
+    pub model: Option<Option<String>>,
+    pub approval_mode: Option<ApprovalMode>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub allowed_roots: Option<Vec<String>>,
+    pub memory_grants: Option<Vec<MemoryGrant>>,
+    pub pinned: Option<bool>,
+    pub hidden: Option<bool>,
+}
+
+pub async fn patch_bot(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+    Json(patch): Json<PatchBotInput>,
+) -> Response {
+    let mut bot = match state.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) {
+        Ok(Some(b)) => b,
+        Ok(None) => return json_err(StatusCode::NOT_FOUND, "未找到该角色"),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let before_json = serde_json::to_value(&bot).unwrap_or(Value::Null);
+
+    if let Some(ref roots) = patch.allowed_roots {
+        let global_roots = state
+            .storage
+            .with_core_read(core_repo::get_allowed_roots)
+            .unwrap_or_default();
+        for r in roots {
+            if !global_roots.contains(r) {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    format!("目录 `{r}` 未在全局白名单共享目录中授权"),
+                );
+            }
+        }
+        bot.allowed_roots = roots.clone();
+    }
+
+    if let Some(v) = patch.name {
+        bot.name = v;
+    }
+    if let Some(v) = patch.emoji {
+        bot.emoji = v;
+    }
+    if let Some(v) = patch.color {
+        bot.color = v;
+    }
+    if let Some(v) = patch.role_summary {
+        bot.role_summary = v;
+    }
+    if let Some(v) = patch.provider_id {
+        bot.provider_id = v;
+    }
+    if let Some(v) = patch.model {
+        bot.model = v;
+    }
+    if let Some(v) = patch.approval_mode {
+        bot.approval_mode = v;
+    }
+    if let Some(v) = patch.allowed_tools {
+        bot.allowed_tools = v;
+    }
+    if let Some(v) = patch.memory_grants {
+        bot.memory_grants = v;
+    }
+    if let Some(v) = patch.pinned {
+        bot.pinned = v;
+    }
+    if let Some(v) = patch.hidden {
+        bot.hidden = v;
+    }
+    bot.updated_at = Utc::now();
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::upsert_bot(c, &bot)?;
+        core_repo::append_audit(c, "owner", "bot.patch", &bot.id, "ok", &bot.name)?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let _ = state.undo.record(
+        None,
+        &bot.id,
+        &format!("修改角色配置：{}", bot.name),
+        UndoAction::BotPatch {
+            bot_id: bot.id.clone(),
+            before_json,
+        },
+    );
+
+    Json(bot).into_response()
+}
+
+pub async fn delete_bot(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+) -> Response {
+    match state.storage.with_core_write(|c| core_repo::delete_bot(c, &bot_id)) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+// --- Rooms ---
+
+pub async fn list_rooms(State(state): State<AppState>) -> Response {
+    match state.storage.with_core_read(core_repo::list_rooms) {
+        Ok(rooms) => Json(rooms).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateRoomInput {
+    pub name: String,
+    pub description: Option<String>,
+    pub lead_bot_id: String,
+    pub routing_mode: Option<RoutingMode>,
+    pub member_bot_ids: Vec<String>,
+}
+
+pub async fn create_room(
+    State(state): State<AppState>,
+    Json(input): Json<CreateRoomInput>,
+) -> Response {
+    if input.name.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "群聊名称不能为空");
+    }
+    if input.member_bot_ids.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "群聊室至少需要 1 名成员");
+    }
+    if !input.member_bot_ids.iter().any(|m| m == &input.lead_bot_id) {
+        return json_err(StatusCode::BAD_REQUEST, "主管 Bot 必须在成员列表内");
+    }
+
+    let id = format!("room-{}", &Uuid::now_v7().to_string()[..8]);
+    let thread_id = format!("thread-{id}");
+    let now = Utc::now();
+    let room = Room {
+        id: id.clone(),
+        name: input.name.trim().to_string(),
+        description: input.description.unwrap_or_default(),
+        lead_bot_id: input.lead_bot_id,
+        routing_mode: input.routing_mode.unwrap_or(RoutingMode::Lead),
+        member_bot_ids: input.member_bot_ids,
+        thread_id: thread_id.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+    let thread = Thread {
+        id: thread_id,
+        kind: ThreadKind::Room,
+        bot_id: None,
+        room_id: Some(id.clone()),
+        title: format!("#{}", room.name),
+        is_main: true,
+        pinned: false,
+        archived: false,
+        provider_override: None,
+        model_override: None,
+        approval_override: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::upsert_thread(c, &thread)?;
+        core_repo::upsert_room(c, &room)?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+
+    (StatusCode::CREATED, Json(json!({ "room": room, "thread": thread }))).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PatchRoomInput {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub lead_bot_id: Option<String>,
+    pub routing_mode: Option<RoutingMode>,
+    pub member_bot_ids: Option<Vec<String>>,
+}
+
+pub async fn patch_room(
+    State(state): State<AppState>,
+    AxumPath(room_id): AxumPath<String>,
+    Json(patch): Json<PatchRoomInput>,
+) -> Response {
+    let mut room = match state.storage.with_core_read(|c| core_repo::get_room(c, &room_id)) {
+        Ok(Some(r)) => r,
+        Ok(None) => return json_err(StatusCode::NOT_FOUND, "未找到该群聊室"),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    if let Some(v) = patch.name {
+        room.name = v;
+    }
+    if let Some(v) = patch.description {
+        room.description = v;
+    }
+    if let Some(v) = patch.lead_bot_id {
+        room.lead_bot_id = v;
+    }
+    if let Some(v) = patch.routing_mode {
+        room.routing_mode = v;
+    }
+    if let Some(v) = patch.member_bot_ids {
+        room.member_bot_ids = v;
+    }
+    room.updated_at = Utc::now();
+
+    if let Err(e) = state.storage.with_core_write(|c| core_repo::upsert_room(c, &room)) {
+        return json_err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    Json(room).into_response()
+}
+
+pub async fn delete_room(
+    State(state): State<AppState>,
+    AxumPath(room_id): AxumPath<String>,
+) -> Response {
+    match state.storage.with_core_write(|c| core_repo::delete_room(c, &room_id)) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+// --- Threads & Turns ---
+
+#[derive(Deserialize)]
+pub struct CreateThreadInput {
+    pub title: Option<String>,
+}
+
+pub async fn create_bot_thread(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+    Json(body): Json<CreateThreadInput>,
+) -> Response {
+    let bot = match state.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) {
+        Ok(Some(b)) => b,
+        Ok(None) => return json_err(StatusCode::NOT_FOUND, "未找到该角色"),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let now = Utc::now();
+    let thread = Thread {
+        id: format!("thread-{}", Uuid::now_v7()),
+        kind: ThreadKind::Direct,
+        bot_id: Some(bot.id),
+        room_id: None,
+        title: body
+            .title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("与{}的新对话", bot.name)),
+        is_main: false,
+        pinned: false,
+        archived: false,
+        provider_override: None,
+        model_override: None,
+        approval_override: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    if let Err(e) = state.storage.with_core_write(|c| core_repo::upsert_thread(c, &thread)) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    (StatusCode::CREATED, Json(thread)).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PatchThreadInput {
+    pub title: Option<String>,
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
+    pub provider_override: Option<Option<String>>,
+    pub model_override: Option<Option<String>>,
+    pub approval_override: Option<Option<ApprovalMode>>,
+}
+
+pub async fn patch_thread(
+    State(state): State<AppState>,
+    AxumPath(thread_id): AxumPath<String>,
+    Json(patch): Json<PatchThreadInput>,
+) -> Response {
+    let mut thread = match state
+        .storage
+        .with_core_read(|c| core_repo::get_thread(c, &thread_id))
+    {
+        Ok(Some(t)) => t,
+        Ok(None) => return json_err(StatusCode::NOT_FOUND, "未找到该会话线程"),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    if let Some(v) = patch.title {
+        thread.title = v;
+    }
+    if let Some(v) = patch.pinned {
+        thread.pinned = v;
+    }
+    if let Some(v) = patch.archived {
+        thread.archived = v;
+    }
+    if let Some(v) = patch.provider_override {
+        thread.provider_override = v;
+    }
+    if let Some(v) = patch.model_override {
+        thread.model_override = v;
+    }
+    if let Some(v) = patch.approval_override {
+        thread.approval_override = v;
+    }
+    thread.updated_at = Utc::now();
+
+    if let Err(e) = state.storage.with_core_write(|c| core_repo::upsert_thread(c, &thread)) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    Json(thread).into_response()
+}
+
+pub async fn delete_thread(
+    State(state): State<AppState>,
+    AxumPath(thread_id): AxumPath<String>,
+) -> Response {
+    match state
+        .storage
+        .with_core_write(|c| core_repo::delete_thread(c, &thread_id))
+    {
+        Ok(deleted) => {
+            if deleted {
+                let _ = state
+                    .storage
+                    .with_messages_write(|c| messages_repo::delete_thread_messages(c, &thread_id));
+            }
+            Json(json!({ "deleted": deleted })).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn list_messages(
+    State(state): State<AppState>,
+    AxumPath(thread_id): AxumPath<String>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    match state
+        .storage
+        .with_messages_read(|c| messages_repo::list_messages(c, &thread_id, limit))
+    {
+        Ok(msgs) => Json(json!({ "messages": msgs })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SubmitTurnInput {
+    pub content: String,
+    #[serde(alias = "sendId")]
+    pub send_id: Option<String>,
+}
+
+pub async fn submit_turn(
+    State(state): State<AppState>,
+    AxumPath(thread_id): AxumPath<String>,
+    Json(body): Json<SubmitTurnInput>,
+) -> Response {
+    match state
+        .runtime
+        .submit_turn(&thread_id, &body.content, body.send_id.as_deref())
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(SubmitError::LowMemory(msg)) => json_err(StatusCode::SERVICE_UNAVAILABLE, msg),
+        Err(SubmitError::NotFound(msg)) => json_err(StatusCode::NOT_FOUND, msg),
+        Err(SubmitError::BadRequest(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
+        Err(SubmitError::Internal(msg)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+pub async fn interrupt_turn(
+    State(state): State<AppState>,
+    AxumPath(thread_id): AxumPath<String>,
+) -> Response {
+    let interrupted = state.runtime.interrupt_thread(&thread_id);
+    Json(json!({ "interrupted": interrupted })).into_response()
+}
+
+// --- Memory & Journal ---
+
+#[derive(Deserialize)]
+pub struct MemoryFileQuery {
+    pub path: Option<String>,
+}
+
+pub async fn get_bot_memory_file(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+    Query(q): Query<MemoryFileQuery>,
+) -> Response {
+    let path = q.path.as_deref().unwrap_or("MEMORY.md");
+    match state.memory.read_bot_file(&bot_id, path) {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PutMemoryFileInput {
+    pub content: String,
+    #[serde(alias = "expectedHash")]
+    pub expected_hash: Option<String>,
+}
+
+pub async fn put_bot_memory_file(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+    Query(q): Query<MemoryFileQuery>,
+    Json(body): Json<PutMemoryFileInput>,
+) -> Response {
+    let path = q.path.as_deref().unwrap_or("MEMORY.md");
+    match state
+        .memory
+        .write_bot_file(&bot_id, path, &body.content, body.expected_hash.as_deref(), "manual_edit")
+    {
+        Ok(view) => {
+            state.bus.emit(
+                "memory.updated",
+                None,
+                Some(bot_id.clone()),
+                json!({ "bot_id": bot_id, "path": path, "hash": view.hash }),
+            );
+            Json(view).into_response()
+        }
+        Err(MemoryError::Conflict {
+            current_hash,
+            current_text,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "记忆文件已被其他操作更新，请对比后决定是否覆盖",
+                "currentHash": current_hash,
+                "currentText": current_text,
+            })),
+        )
+            .into_response(),
+        Err(MemoryError::Rejected(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
+        Err(MemoryError::Other(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn tidy_bot_memory(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+) -> Response {
+    if state.pressure.is_low_memory() {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "低压保护期间暂停记忆整理");
+    }
+    match state.memory.tidy_bot_memory(&bot_id) {
+        Ok(report) => {
+            state.bus.emit(
+                "memory.updated",
+                None,
+                Some(bot_id.clone()),
+                json!({ "bot_id": bot_id, "tidy": report }),
+            );
+            Json(report).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn get_bot_memory_journal(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    match state.memory.list_journal(&bot_id, limit) {
+        Ok(entries) => Json(json!({ "entries": entries })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RevertJournalInput {
+    pub entry_id: String,
+}
+
+pub async fn revert_bot_memory_journal(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+    Json(body): Json<RevertJournalInput>,
+) -> Response {
+    match state.memory.revert_journal(&bot_id, &body.entry_id) {
+        Ok(view) => {
+            state.bus.emit(
+                "memory.updated",
+                None,
+                Some(bot_id.clone()),
+                json!({ "bot_id": bot_id, "reverted": body.entry_id, "hash": view.hash }),
+            );
+            Json(view).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn get_shared_memory(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    match state.memory.read_shared_file(&name) {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn put_shared_memory(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<PutMemoryFileInput>,
+) -> Response {
+    match state
+        .memory
+        .write_shared_file(&name, &body.content, body.expected_hash.as_deref())
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(MemoryError::Conflict {
+            current_hash,
+            current_text,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "共享记忆已被并发修改",
+                "currentHash": current_hash,
+                "currentText": current_text,
+            })),
+        )
+            .into_response(),
+        Err(MemoryError::Rejected(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
+        Err(MemoryError::Other(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// --- Requests & Undo ---
+
+pub async fn respond_request(
+    State(state): State<AppState>,
+    AxumPath(req_id): AxumPath<String>,
+    Json(input): Json<RequestResponseInput>,
+) -> Response {
+    match state.broker.respond(&req_id, input) {
+        Ok(out) => Json(json!({
+            "ok": true,
+            "approved": out.approved,
+            "decision": out.decision,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+pub async fn list_undo(State(state): State<AppState>, Query(q): Query<LimitQuery>) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    match state.undo.list(limit) {
+        Ok(entries) => Json(json!({ "entries": entries })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn revert_undo(
+    State(state): State<AppState>,
+    AxumPath(undo_id): AxumPath<String>,
+) -> Response {
+    match state.undo.revert(&undo_id, "owner") {
+        Ok(entry) => Json(entry).into_response(),
+        Err(e) => json_err(StatusCode::CONFLICT, e.to_string()),
+    }
+}

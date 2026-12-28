@@ -1,0 +1,95 @@
+//! Three-segment PromptSplit for prefix-cache optimization:
+//! 1. `system_stable`: SOUL.md + fixed tool contract + PROVENANCE_PROMPT (byte-stable)
+//! 2. `system_roster`: team directory summary
+//! 3. `system_volatile`: 4-layer memory + 48h Recent-work brief + FTS5 recall
+
+use crate::config::AppConfig;
+use crate::contracts::{BotProfile, ToolSpec};
+use crate::orchestrator::provenance::PROVENANCE_PROMPT;
+use chrono::Utc;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PromptSplitBundle {
+    pub system_stable: String,
+    pub system_roster: String,
+    pub system_volatile: String,
+    pub stable_hash: String,
+    pub roster_hash: String,
+    pub volatile_hash: String,
+}
+
+fn sha256_hex(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    hex::encode(h.finalize())
+}
+
+pub fn build_prompt_split(
+    cfg: &AppConfig,
+    bot: &BotProfile,
+    soul_md: &str,
+    tools: &[ToolSpec],
+    roster: &[BotProfile],
+    memory_block: &str,
+) -> PromptSplitBundle {
+    // 1. Byte-stable segment: no timestamps, no volatile memory
+    let mut stable = String::new();
+    stable.push_str(soul_md.trim());
+    stable.push_str("\n\n");
+    stable.push_str(PROVENANCE_PROMPT);
+    if !tools.is_empty() {
+        stable.push_str("\n\n[可用工具清单]\n");
+        for t in tools {
+            stable.push_str(&format!("- `{}` ({:?}): {}\n", t.name, t.risk, t.description));
+        }
+    }
+
+    // 2. Roster segment
+    let mut roster_text = String::from("<system-reminder>\n[家庭团队花名册]\n");
+    for member in roster.iter().filter(|b| !b.hidden) {
+        let mark = if member.id == bot.id { "（当前角色）" } else { "" };
+        roster_text.push_str(&format!(
+            "- {} {}{} (`{}`): {}\n",
+            member.emoji, member.name, mark, member.id, member.role_summary
+        ));
+    }
+    roster_text.push_str("</system-reminder>");
+
+    // 3. Volatile segment (memory + 48h brief + recall)
+    let mut volatile = String::new();
+    volatile.push_str(&roster_text);
+    if !memory_block.trim().is_empty() {
+        volatile.push_str("\n\n");
+        volatile.push_str(memory_block.trim());
+    }
+
+    let stable_hash = sha256_hex(&stable);
+    let roster_hash = sha256_hex(&roster_text);
+    let volatile_hash = sha256_hex(&volatile);
+
+    let bundle = PromptSplitBundle {
+        system_stable: stable,
+        system_roster: roster_text,
+        system_volatile: volatile,
+        stable_hash: stable_hash.clone(),
+        roster_hash,
+        volatile_hash,
+    };
+
+    // Persist compact fingerprint receipt under data/prompt-split/<hash>.json
+    let receipt_path = cfg.prompt_split_dir().join(format!("{}.json", &stable_hash[..16]));
+    if !receipt_path.exists() {
+        let receipt = serde_json::json!({
+            "bot_id": bot.id,
+            "stable_hash": bundle.stable_hash,
+            "roster_hash": bundle.roster_hash,
+            "stable_bytes": bundle.system_stable.len(),
+            "created_at": Utc::now().to_rfc3339(),
+        });
+        let _ = std::fs::write(receipt_path, serde_json::to_string_pretty(&receipt).unwrap_or_default());
+    }
+
+    bundle
+}

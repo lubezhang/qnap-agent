@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+
+# Local runtime data, databases, secrets & logs (NEVER commit)
+/data/
+*.db
+*.db-wal
+*.db-shm
+vault.bin
+*.qpkg
+SHA256SUMS.txt
+
+# Environment & credentials
+.env
+.env.*
+*.pem
+*.key
+
+# Frontend
+/web/node_modules/
+/web/dist/
+/web/.vite/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

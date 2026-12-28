@@ -1,0 +1,319 @@
+import { computed, signal } from '@preact/signals';
+import { api, onUnauthorized } from '../api/client';
+import type {
+  BotProfile,
+  MessageRecord,
+  PendingRequest,
+  ProviderRecord,
+  Room,
+  SystemPressure,
+  Thread,
+  ToolSpec,
+  UndoEntry,
+} from '../types';
+
+export const authState = signal<{
+  checked: boolean;
+  initialized: boolean;
+  authenticated: boolean;
+}>({ checked: false, initialized: false, authenticated: false });
+
+export const appVersion = signal<string>('0.1.0');
+export const providers = signal<ProviderRecord[]>([]);
+export const bots = signal<BotProfile[]>([]);
+export const rooms = signal<Room[]>([]);
+export const threads = signal<Thread[]>([]);
+export const allowedRoots = signal<string[]>([]);
+export const theme = signal<'midnight' | 'daylight'>('midnight');
+export const pressure = signal<SystemPressure | null>(null);
+export const allTools = signal<ToolSpec[]>([]);
+export const pendingRequests = signal<PendingRequest[]>([]);
+export const undoEntries = signal<UndoEntry[]>([]);
+
+export const activeThreadId = signal<string | null>(null);
+export const messagesByThread = signal<Record<string, MessageRecord[]>>({});
+export const runningThreads = signal<Record<string, boolean>>({});
+export const streamingDrafts = signal<
+  Record<string, { message_id: string; bot_id: string; text: string; reasoning: string }>
+>({});
+export const memoryRevision = signal<number>(0);
+export const toastMessage = signal<{ text: string; kind: 'info' | 'error' | 'warn' } | null>(null);
+
+// UI overlays
+export const showSettings = signal<boolean>(false);
+export const showUndoDrawer = signal<boolean>(false);
+export const mobileLeftOpen = signal<boolean>(false);
+export const mobileRightOpen = signal<boolean>(false);
+
+let sseSource: EventSource | null = null;
+let lastEventSeq = 0;
+
+export const activeThread = computed(() =>
+  threads.value.find((t) => t.id === activeThreadId.value) ?? null,
+);
+
+export const activeBot = computed(() => {
+  const th = activeThread.value;
+  if (!th) return bots.value[0] ?? null;
+  if (th.kind === 'direct' && th.bot_id) {
+    return bots.value.find((b) => b.id === th.bot_id) ?? null;
+  }
+  if (th.kind === 'room' && th.room_id) {
+    const r = rooms.value.find((rm) => rm.id === th.room_id);
+    if (r) return bots.value.find((b) => b.id === r.lead_bot_id) ?? null;
+  }
+  return bots.value[0] ?? null;
+});
+
+export const activeRoom = computed(() => {
+  const th = activeThread.value;
+  if (!th || th.kind !== 'room' || !th.room_id) return null;
+  return rooms.value.find((r) => r.id === th.room_id) ?? null;
+});
+
+export function showToast(text: string, kind: 'info' | 'error' | 'warn' = 'info') {
+  toastMessage.value = { text, kind };
+  setTimeout(() => {
+    if (toastMessage.value?.text === text) {
+      toastMessage.value = null;
+    }
+  }, 4200);
+}
+
+export function applyTheme(t: 'midnight' | 'daylight') {
+  theme.value = t;
+  document.documentElement.setAttribute('data-theme', t);
+}
+
+onUnauthorized(() => {
+  disconnectSse();
+  authState.value = { checked: true, initialized: true, authenticated: false };
+});
+
+export async function checkAuthAndBoot() {
+  try {
+    const st = await api.authStatus();
+    authState.value = {
+      checked: true,
+      initialized: st.initialized,
+      authenticated: st.authenticated,
+    };
+    if (st.initialized && st.authenticated) {
+      await loadBootstrap();
+      connectSse();
+    }
+  } catch (e: any) {
+    authState.value = { checked: true, initialized: false, authenticated: false };
+    showToast(e?.message || '连接服务失败', 'error');
+  }
+}
+
+export async function loadBootstrap() {
+  const data = await api.bootstrap();
+  if (data.version) appVersion.value = data.version;
+  providers.value = data.providers;
+  bots.value = data.bots;
+  rooms.value = data.rooms;
+  threads.value = data.threads;
+  allowedRoots.value = data.allowed_roots;
+  pressure.value = data.pressure;
+  allTools.value = data.tools;
+  pendingRequests.value = data.pending_requests;
+  lastEventSeq = Math.max(lastEventSeq, data.latest_seq || 0);
+  applyTheme(data.theme || 'midnight');
+
+  if (!activeThreadId.value || !data.threads.some((t) => t.id === activeThreadId.value)) {
+    const defaultThread =
+      data.threads.find((t) => t.id === 'thread-main-xiaozhi') || data.threads[0] || null;
+    if (defaultThread) {
+      await selectThread(defaultThread.id);
+    }
+  } else {
+    await loadThreadMessages(activeThreadId.value);
+  }
+
+  try {
+    const undo = await api.listUndo();
+    undoEntries.value = undo.entries;
+  } catch {
+    // ignore
+  }
+}
+
+export async function selectThread(threadId: string) {
+  activeThreadId.value = threadId;
+  mobileLeftOpen.value = false;
+  await loadThreadMessages(threadId);
+}
+
+export async function loadThreadMessages(threadId: string) {
+  const res = await api.listMessages(threadId);
+  messagesByThread.value = {
+    ...messagesByThread.value,
+    [threadId]: res.messages,
+  };
+}
+
+export function appendLocalMessage(threadId: string, msg: MessageRecord) {
+  const current = messagesByThread.value[threadId] || [];
+  if (current.some((m) => m.id === msg.id)) return;
+  messagesByThread.value = {
+    ...messagesByThread.value,
+    [threadId]: [...current, msg],
+  };
+}
+
+export function disconnectSse() {
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
+}
+
+export function connectSse() {
+  disconnectSse();
+  const url = lastEventSeq > 0 ? `/api/events?last_event_id=${lastEventSeq}` : '/api/events';
+  const es = new EventSource(url, { withCredentials: true });
+  sseSource = es;
+
+  const eventTypes = [
+    'turn.started',
+    'turn.completed',
+    'runtime.error',
+    'content.delta',
+    'item.started',
+    'item.completed',
+    'request.opened',
+    'request.resolved',
+    'undo.recorded',
+    'memory.updated',
+    'resync_required',
+  ];
+
+  for (const type of eventTypes) {
+    es.addEventListener(type, (raw: Event) => {
+      const me = raw as MessageEvent;
+      if (me.lastEventId) {
+        const parsedSeq = Number(me.lastEventId);
+        if (!Number.isNaN(parsedSeq) && parsedSeq > lastEventSeq) {
+          lastEventSeq = parsedSeq;
+        }
+      }
+      let data: any = null;
+      try {
+        data = JSON.parse(me.data);
+      } catch {
+        return;
+      }
+      reduceRuntimeEvent(type, data);
+    });
+  }
+
+  es.onerror = () => {
+    // Native EventSource auto-reconnects carrying Last-Event-ID
+  };
+}
+
+function reduceRuntimeEvent(type: string, ev: any) {
+  if (type === 'resync_required') {
+    void loadBootstrap();
+    return;
+  }
+
+  const threadId: string | undefined = ev.thread_id || undefined;
+  const botId: string | undefined = ev.bot_id || undefined;
+  const payload = ev.payload || {};
+
+  switch (type) {
+    case 'turn.started': {
+      if (threadId) {
+        runningThreads.value = { ...runningThreads.value, [threadId]: true };
+      }
+      break;
+    }
+    case 'content.delta': {
+      if (!threadId || !botId) break;
+      const msgId: string = payload.message_id || 'stream';
+      const key = `${threadId}:${msgId}`;
+      const prev = streamingDrafts.value[key] || {
+        message_id: msgId,
+        bot_id: botId,
+        text: '',
+        reasoning: '',
+      };
+      const next = { ...prev };
+      if (payload.channel === 'reasoning_text') {
+        next.reasoning += payload.delta || '';
+      } else {
+        next.text += payload.delta || '';
+      }
+      streamingDrafts.value = { ...streamingDrafts.value, [key]: next };
+      break;
+    }
+    case 'item.completed': {
+      if (threadId && payload.message) {
+        appendLocalMessage(threadId, payload.message);
+      }
+      break;
+    }
+    case 'turn.completed':
+    case 'runtime.error': {
+      if (threadId) {
+        runningThreads.value = { ...runningThreads.value, [threadId]: false };
+        if (payload.message) {
+          const msg: MessageRecord = payload.message;
+          const draftKey = `${threadId}:${msg.id}`;
+          if (streamingDrafts.value[draftKey]) {
+            const copy = { ...streamingDrafts.value };
+            delete copy[draftKey];
+            streamingDrafts.value = copy;
+          }
+          appendLocalMessage(threadId, msg);
+        } else if (payload.interrupted) {
+          // Clear any leftover streaming drafts on interrupt
+          const copy = { ...streamingDrafts.value };
+          for (const k of Object.keys(copy)) {
+            if (k.startsWith(`${threadId}:`)) delete copy[k];
+          }
+          streamingDrafts.value = copy;
+        }
+      }
+      break;
+    }
+    case 'request.opened': {
+      const req = payload as PendingRequest;
+      if (req?.req_id && !pendingRequests.value.some((r) => r.req_id === req.req_id)) {
+        pendingRequests.value = [...pendingRequests.value, req];
+      }
+      if (threadId) {
+        void loadThreadMessages(threadId);
+      }
+      break;
+    }
+    case 'request.resolved': {
+      const reqId = payload?.req_id;
+      if (reqId) {
+        pendingRequests.value = pendingRequests.value.filter((r) => r.req_id !== reqId);
+      }
+      if (threadId) {
+        void loadThreadMessages(threadId);
+      }
+      break;
+    }
+    case 'undo.recorded': {
+      const entry = payload as UndoEntry;
+      if (entry?.id) {
+        const rest = undoEntries.value.filter((u) => u.id !== entry.id);
+        undoEntries.value = [entry, ...rest];
+      }
+      if (threadId) {
+        void loadThreadMessages(threadId);
+      }
+      break;
+    }
+    case 'memory.updated': {
+      memoryRevision.value = memoryRevision.value + 1;
+      break;
+    }
+  }
+}

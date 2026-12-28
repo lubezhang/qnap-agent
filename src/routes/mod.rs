@@ -1,0 +1,187 @@
+pub mod handlers;
+
+use crate::adapters::llm::LlmGateway;
+use crate::adapters::security::SandboxVault;
+use crate::config::AppConfig;
+use crate::orchestrator::broker::ApprovalBroker;
+use crate::orchestrator::bus::EventBus;
+use crate::orchestrator::memory_layers::MemoryLayers;
+use crate::orchestrator::pressure::PressureMonitor;
+use crate::orchestrator::runtime::RuntimeEngine;
+use crate::orchestrator::undo::UndoManager;
+use crate::storage::{Storage, auth};
+use crate::tools::ToolRegistry;
+use crate::web;
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use serde_json::json;
+use std::sync::Arc;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::CorsLayer;
+
+pub const SESSION_COOKIE_NAME: &str = "qnap_agent_session";
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: AppConfig,
+    pub storage: Arc<Storage>,
+    pub vault: Arc<dyn SandboxVault>,
+    pub llm: Arc<dyn LlmGateway>,
+    pub memory: Arc<MemoryLayers>,
+    pub tools: Arc<ToolRegistry>,
+    pub broker: Arc<ApprovalBroker>,
+    pub undo: Arc<UndoManager>,
+    pub bus: Arc<EventBus>,
+    pub pressure: Arc<PressureMonitor>,
+    pub runtime: Arc<RuntimeEngine>,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    // Public auth & health routes
+    let public_api = Router::new()
+        .route("/health", get(handlers::health))
+        .route("/api/auth/status", get(handlers::auth_status))
+        .route("/api/auth/pair", post(handlers::auth_pair))
+        .route("/api/auth/login", post(handlers::auth_login))
+        .route("/api/auth/logout", post(handlers::auth_logout));
+
+    // Protected REST routes (gzip compression enabled)
+    let protected_rest = Router::new()
+        .route("/api/bootstrap", get(handlers::bootstrap))
+        .route("/api/audit", get(handlers::list_audit))
+        .route("/api/nas/overview", get(handlers::nas_overview))
+        // Settings
+        .route("/api/settings/providers", put(handlers::upsert_provider))
+        .route("/api/settings/providers/{id}", delete(handlers::delete_provider))
+        .route("/api/settings/providers/{id}/probe", post(handlers::probe_provider))
+        .route("/api/settings/roots", get(handlers::get_roots).put(handlers::put_roots))
+        .route("/api/settings/theme", put(handlers::put_theme))
+        // Bots
+        .route("/api/bots", get(handlers::list_bots).post(handlers::create_bot))
+        .route("/api/bots/{bot_id}", patch(handlers::patch_bot).delete(handlers::delete_bot))
+        .route("/api/bots/{bot_id}/threads", post(handlers::create_bot_thread))
+        // Rooms
+        .route("/api/rooms", get(handlers::list_rooms).post(handlers::create_room))
+        .route("/api/rooms/{room_id}", patch(handlers::patch_room).delete(handlers::delete_room))
+        // Threads & Turns
+        .route("/api/threads/{thread_id}", patch(handlers::patch_thread).delete(handlers::delete_thread))
+        .route("/api/threads/{thread_id}/messages", get(handlers::list_messages))
+        .route("/api/threads/{thread_id}/turns", post(handlers::submit_turn))
+        .route("/api/threads/{thread_id}/interrupt", post(handlers::interrupt_turn))
+        // Memory & Journal
+        .route(
+            "/api/bots/{bot_id}/memory/file",
+            get(handlers::get_bot_memory_file).put(handlers::put_bot_memory_file),
+        )
+        .route("/api/bots/{bot_id}/memory/tidy", post(handlers::tidy_bot_memory))
+        .route("/api/bots/{bot_id}/memory/journal", get(handlers::get_bot_memory_journal))
+        .route("/api/bots/{bot_id}/memory/journal/revert", post(handlers::revert_bot_memory_journal))
+        .route(
+            "/api/shared-memory/{name}",
+            get(handlers::get_shared_memory).put(handlers::put_shared_memory),
+        )
+        // Approval / Question Requests & Undo
+        .route("/api/requests/{req_id}/respond", post(handlers::respond_request))
+        .route("/api/undo", get(handlers::list_undo))
+        .route("/api/undo/{undo_id}/revert", post(handlers::revert_undo))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    // SSE route MUST be excluded from gzip compression (dev-guide rule 1 & 4)
+    let sse_route = Router::new()
+        .route("/api/events", get(handlers::sse_events))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    let compressed = Router::new()
+        .merge(public_api)
+        .merge(protected_rest)
+        .fallback(web::serve_static)
+        .layer(CompressionLayer::new());
+
+    Router::new()
+        .merge(sse_route)
+        .merge(compressed)
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+pub fn extract_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth_hdr.strip_prefix("Bearer ")
+    {
+        let t = bearer.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for pair in cookie_hdr.split(';') {
+            if let Some((k, v)) = pair.trim().split_once('=')
+                && k.trim() == SESSION_COOKIE_NAME
+            {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn require_auth(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let status = match state.storage.with_core_read(auth::get_auth_status) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if !status.initialized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({
+                "error": "系统尚未完成首次配对初始化",
+                "code": "not_initialized"
+            })),
+        )
+            .into_response();
+    }
+
+    let Some(token) = extract_token(req.headers()) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({
+                "error": "未登录或会话已失效",
+                "code": "unauthorized"
+            })),
+        )
+            .into_response();
+    };
+
+    match state
+        .storage
+        .with_core_read(|c| auth::verify_session(c, &token))
+    {
+        Ok(true) => next.run(req).await,
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({
+                "error": "登录凭据无效或已过期",
+                "code": "unauthorized"
+            })),
+        )
+            .into_response(),
+    }
+}

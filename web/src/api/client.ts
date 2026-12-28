@@ -1,0 +1,226 @@
+import type {
+  BootstrapData,
+  BotProfile,
+  JournalEntry,
+  MemoryFileView,
+  MessageRecord,
+  NasOverview,
+  ProviderKind,
+  ProviderRecord,
+  Room,
+  RoutingMode,
+  Thread,
+  UndoEntry,
+} from '../types';
+
+export class ApiError extends Error {
+  status: number;
+  body: any;
+  constructor(status: number, message: string, body: any) {
+    super(message);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+export function onUnauthorized(cb: () => void) {
+  unauthorizedHandler = cb;
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, {
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+    ...init,
+  });
+
+  const text = await resp.text();
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { raw: text };
+  }
+
+  if (!resp.ok) {
+    if (resp.status === 401 && unauthorizedHandler && !url.startsWith('/api/auth/')) {
+      unauthorizedHandler();
+    }
+    const msg =
+      resp.status === 503
+        ? data?.error || 'NAS 处于低压保护中，请稍后再试'
+        : data?.error || `请求失败 (HTTP ${resp.status})`;
+    throw new ApiError(resp.status, msg, data);
+  }
+  return data as T;
+}
+
+export function newSendId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `send-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export const api = {
+  authStatus: () =>
+    request<{ initialized: boolean; authenticated: boolean; locked_until?: string | null }>('/api/auth/status'),
+  pair: (pairing_code: string, password: string) =>
+    request<{ ok: boolean; token: string }>('/api/auth/pair', {
+      method: 'POST',
+      body: JSON.stringify({ pairing_code, password }),
+    }),
+  login: (password: string) =>
+    request<{ ok: boolean; token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  bootstrap: () => request<BootstrapData>('/api/bootstrap'),
+  nasOverview: () => request<NasOverview>('/api/nas/overview'),
+  listAudit: (limit = 80) =>
+    request<{ entries: any[]; chain_valid: boolean }>(`/api/audit?limit=${limit}`),
+
+  upsertProvider: (input: {
+    id?: string;
+    name: string;
+    kind: ProviderKind;
+    base_url: string;
+    default_model: string;
+    models?: string[];
+    api_key?: string;
+    enabled?: boolean;
+  }) =>
+    request<ProviderRecord>('/api/settings/providers', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  deleteProvider: (id: string) =>
+    request<{ deleted: boolean }>(`/api/settings/providers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  probeProvider: (id: string) =>
+    request<{ ok: boolean; latency_ms: number; message: string; models: string[] }>(
+      `/api/settings/providers/${encodeURIComponent(id)}/probe`,
+      { method: 'POST' },
+    ),
+
+  putRoots: (roots: string[]) =>
+    request<{ roots: string[] }>('/api/settings/roots', {
+      method: 'PUT',
+      body: JSON.stringify({ roots }),
+    }),
+  putTheme: (theme: 'midnight' | 'daylight') =>
+    request<{ theme: 'midnight' | 'daylight' }>('/api/settings/theme', {
+      method: 'PUT',
+      body: JSON.stringify({ theme }),
+    }),
+
+  createBot: (input: Partial<BotProfile> & { name: string; soul_md?: string }) =>
+    request<{ bot: BotProfile; main_thread: Thread }>('/api/bots', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  patchBot: (botId: string, patch: Record<string, any>) =>
+    request<BotProfile>(`/api/bots/${encodeURIComponent(botId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteBot: (botId: string) =>
+    request<{ deleted: boolean }>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
+
+  createRoom: (input: {
+    name: string;
+    description?: string;
+    lead_bot_id: string;
+    routing_mode: RoutingMode;
+    member_bot_ids: string[];
+  }) =>
+    request<{ room: Room; thread: Thread }>('/api/rooms', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  patchRoom: (roomId: string, patch: Record<string, any>) =>
+    request<Room>(`/api/rooms/${encodeURIComponent(roomId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteRoom: (roomId: string) =>
+    request<{ deleted: boolean }>(`/api/rooms/${encodeURIComponent(roomId)}`, { method: 'DELETE' }),
+
+  createThread: (botId: string, title?: string) =>
+    request<Thread>(`/api/bots/${encodeURIComponent(botId)}/threads`, {
+      method: 'POST',
+      body: JSON.stringify({ title }),
+    }),
+  patchThread: (threadId: string, patch: Record<string, any>) =>
+    request<Thread>(`/api/threads/${encodeURIComponent(threadId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteThread: (threadId: string) =>
+    request<{ deleted: boolean }>(`/api/threads/${encodeURIComponent(threadId)}`, {
+      method: 'DELETE',
+    }),
+  listMessages: (threadId: string) =>
+    request<{ messages: MessageRecord[] }>(`/api/threads/${encodeURIComponent(threadId)}/messages`),
+  submitTurn: (threadId: string, content: string, sendId = newSendId()) =>
+    request<any>(`/api/threads/${encodeURIComponent(threadId)}/turns`, {
+      method: 'POST',
+      body: JSON.stringify({ content, sendId }),
+    }),
+  interruptTurn: (threadId: string) =>
+    request<{ interrupted: boolean }>(`/api/threads/${encodeURIComponent(threadId)}/interrupt`, {
+      method: 'POST',
+    }),
+
+  getBotMemory: (botId: string, path = 'MEMORY.md') =>
+    request<MemoryFileView>(
+      `/api/bots/${encodeURIComponent(botId)}/memory/file?path=${encodeURIComponent(path)}`,
+    ),
+  putBotMemory: (botId: string, path: string, content: string, expectedHash?: string) =>
+    request<MemoryFileView>(
+      `/api/bots/${encodeURIComponent(botId)}/memory/file?path=${encodeURIComponent(path)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ content, expectedHash }),
+      },
+    ),
+  tidyBotMemory: (botId: string) =>
+    request<any>(`/api/bots/${encodeURIComponent(botId)}/memory/tidy`, { method: 'POST' }),
+  getBotJournal: (botId: string) =>
+    request<{ entries: JournalEntry[] }>(`/api/bots/${encodeURIComponent(botId)}/memory/journal`),
+  revertBotJournal: (botId: string, entry_id: string) =>
+    request<MemoryFileView>(`/api/bots/${encodeURIComponent(botId)}/memory/journal/revert`, {
+      method: 'POST',
+      body: JSON.stringify({ entry_id }),
+    }),
+  getSharedMemory: (name: string) =>
+    request<MemoryFileView>(`/api/shared-memory/${encodeURIComponent(name)}`),
+  putSharedMemory: (name: string, content: string, expectedHash?: string) =>
+    request<MemoryFileView>(`/api/shared-memory/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ content, expectedHash }),
+    }),
+
+  respondRequest: (
+    reqId: string,
+    payload: { decision: string; selected?: string[]; free_text?: string },
+  ) =>
+    request<{ ok: boolean; approved: boolean; decision: string }>(
+      `/api/requests/${encodeURIComponent(reqId)}/respond`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  listUndo: () => request<{ entries: UndoEntry[] }>('/api/undo'),
+  revertUndo: (undoId: string) =>
+    request<UndoEntry>(`/api/undo/${encodeURIComponent(undoId)}/revert`, { method: 'POST' }),
+};
