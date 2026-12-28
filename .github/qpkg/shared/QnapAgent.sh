@@ -55,7 +55,8 @@ start_service() {
         exit 1
     fi
 
-    nohup "$BIN" --data-dir "$DATA_DIR" --port "$PORT" >> "${LOG_DIR}/service.log" 2>&1 &
+    # QTS 4.3.6 BusyBox sh lacks nohup; use POSIX trap + exec + stdio detach so $! is the exact binary PID
+    (trap '' HUP; exec "$BIN" --data-dir "$DATA_DIR" --port "$PORT") </dev/null >> "${LOG_DIR}/service.log" 2>&1 &
     NEW_PID=$!
     echo "$NEW_PID" > "$PID_FILE"
     echo "$QPKG_NAME started (PID $NEW_PID, port $PORT)."
