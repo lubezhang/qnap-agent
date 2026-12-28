@@ -179,6 +179,80 @@ export interface NasOverview {
   qpkg_source_available: boolean;
 }
 
+export type UpdateStage =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'restarting'
+  | 'downloaded'
+  | 'failed';
+
+export interface ReleaseInfo {
+  version: string;
+  tag_name: string;
+  name: string;
+  body: string;
+  html_url: string;
+  published_at: string | null;
+  prerelease: boolean;
+  asset_name: string;
+  asset_url: string;
+  asset_size: number;
+  checksum_url: string | null;
+}
+
+export interface LastInstallOutcome {
+  status: 'succeeded' | 'rolled_back' | 'failed' | string;
+  from_version: string;
+  to_version: string;
+  finished_at: string;
+  message: string;
+}
+
+export interface UpdaterConfigView {
+  enabled: boolean;
+  auto_install: boolean;
+  repo: string;
+  check_interval_hours: number;
+  include_prerelease: boolean;
+  mirror_prefix: string | null;
+  http_proxy: string | null;
+  api_base_url: string;
+  has_github_token: boolean;
+}
+
+export interface UpdateConfigInput {
+  enabled?: boolean;
+  auto_install?: boolean;
+  repo?: string;
+  check_interval_hours?: number;
+  include_prerelease?: boolean;
+  mirror_prefix?: string;
+  http_proxy?: string;
+  github_token?: string;
+  clear_github_token?: boolean;
+}
+
+export interface UpdateStatus {
+  current_version: string;
+  stage: UpdateStage;
+  update_available: boolean;
+  latest: ReleaseInfo | null;
+  download_bytes: number;
+  total_bytes: number;
+  progress_pct: number;
+  last_checked_at: string | null;
+  next_check_at: string | null;
+  error: string | null;
+  can_self_install: boolean;
+  qpkg_root: string | null;
+  downloaded_path: string | null;
+  last_install: LastInstallOutcome | null;
+  config: UpdaterConfigView;
+}
+
 export interface BootstrapData {
   version?: string;
   providers: ProviderRecord[];
@@ -190,5 +264,6 @@ export interface BootstrapData {
   theme: 'midnight' | 'daylight';
   pressure: SystemPressure;
   tools: ToolSpec[];
+  update_status?: UpdateStatus | null;
   latest_seq: number;
 }

@@ -1,0 +1,1699 @@
+//! GitHub Releases auto-updater for QNAP native `.qpkg` deployment.
+//!
+//! Design invariants:
+//! - Strictly uses `reqwest` with `rustls + ring` (zero OpenSSL).
+//! - Stores all downloads, backups, and helper scripts under `${DATA_DIR}/updates/` (zero `/tmp` writes).
+//! - Protects NAS HDD sleep: routine background checks keep state in memory and only write SQLite
+//!   on config changes, install/rollback events, or newly discovered releases.
+//! - Verifies both `SHA256SUMS.txt` digest (when published in the release) and the `QNAPQPKG`
+//!   package footer magic before executing an upgrade.
+//! - On QTS hosts, launches a detached BusyBox POSIX `sh` helper that backs up the running binary,
+//!   installs the `.qpkg` natively (updating `/etc/config/qpkg.conf`), verifies health, and
+//!   automatically rolls back if the new binary fails to start.
+
+use crate::adapters::security::SandboxVault;
+use crate::config::AppConfig;
+use crate::orchestrator::bus::EventBus;
+use crate::orchestrator::pressure::PressureMonitor;
+use crate::orchestrator::safety_floor::validate_outbound_url;
+use crate::storage::{Storage, core_repo};
+use crate::tools::nas_sys;
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
+
+pub const UPDATER_SETTINGS_KEY: &str = "updater_config";
+pub const UPDATER_TOKEN_ALIAS: &str = "updater/github_token";
+pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+const MAX_QPKG_BYTES: u64 = 80 * 1024 * 1024; // 80 MB upper safety cap
+const MAX_RELEASE_BODY_CHARS: usize = 12_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Vec<String>,
+}
+
+impl SemVer {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+        if trimmed.is_empty() {
+            bail!("版本号为空");
+        }
+        // Drop build metadata (+...)
+        let no_build = trimmed.split('+').next().unwrap_or(trimmed);
+        let (core, pre_str) = match no_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (no_build, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() != 3 {
+            bail!("版本号必须是标准三段式 x.y.z，收到: {raw}");
+        }
+        let major = parts[0]
+            .parse::<u64>()
+            .with_context(|| format!("无效主版本号: {raw}"))?;
+        let minor = parts[1]
+            .parse::<u64>()
+            .with_context(|| format!("无效次版本号: {raw}"))?;
+        let patch = parts[2]
+            .parse::<u64>()
+            .with_context(|| format!("无效修订号: {raw}"))?;
+        let pre = match pre_str {
+            Some(p) if !p.is_empty() => p.split('.').map(String::from).collect(),
+            _ => Vec::new(),
+        };
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+
+    pub fn normalized(&self) -> String {
+        if self.pre.is_empty() {
+            format!("{}.{}.{}", self.major, self.minor, self.patch)
+        } else {
+            format!(
+                "{}.{}.{}-{}",
+                self.major,
+                self.minor,
+                self.patch,
+                self.pre.join(".")
+            )
+        }
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater, // stable > prerelease
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(other.pre.iter()) {
+                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => a.cmp(b),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdaterConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_install: bool,
+    #[serde(default = "default_repo")]
+    pub repo: String,
+    #[serde(default = "default_interval_hours")]
+    pub check_interval_hours: u32,
+    #[serde(default)]
+    pub include_prerelease: bool,
+    #[serde(default)]
+    pub mirror_prefix: Option<String>,
+    #[serde(default)]
+    pub http_proxy: Option<String>,
+    #[serde(default = "default_api_base")]
+    pub api_base_url: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_repo() -> String {
+    crate::APP_GITHUB_REPO.to_string()
+}
+
+fn default_interval_hours() -> u32 {
+    6
+}
+
+fn default_api_base() -> String {
+    DEFAULT_GITHUB_API_BASE.to_string()
+}
+
+impl Default for UpdaterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_install: false,
+            repo: default_repo(),
+            check_interval_hours: default_interval_hours(),
+            include_prerelease: false,
+            mirror_prefix: None,
+            http_proxy: None,
+            api_base_url: default_api_base(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdaterConfigView {
+    pub enabled: bool,
+    pub auto_install: bool,
+    pub repo: String,
+    pub check_interval_hours: u32,
+    pub include_prerelease: bool,
+    pub mirror_prefix: Option<String>,
+    pub http_proxy: Option<String>,
+    pub api_base_url: String,
+    pub has_github_token: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateConfigInput {
+    pub enabled: Option<bool>,
+    pub auto_install: Option<bool>,
+    pub repo: Option<String>,
+    pub check_interval_hours: Option<u32>,
+    pub include_prerelease: Option<bool>,
+    /// Empty string clears mirror_prefix; omitted preserves existing value.
+    pub mirror_prefix: Option<String>,
+    /// Empty string clears http_proxy; omitted preserves existing value.
+    pub http_proxy: Option<String>,
+    /// Optional override for GitHub API base URL (empty resets to default).
+    pub api_base_url: Option<String>,
+    /// Write-only GitHub PAT; omitted or empty preserves existing token unless `clear_github_token = true`.
+    pub github_token: Option<String>,
+    #[serde(default)]
+    pub clear_github_token: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStage {
+    Idle,
+    Checking,
+    Downloading,
+    Verifying,
+    Installing,
+    Restarting,
+    Downloaded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseInfo {
+    pub version: String,
+    pub tag_name: String,
+    pub name: String,
+    pub body: String,
+    pub html_url: String,
+    pub published_at: Option<String>,
+    pub prerelease: bool,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub asset_size: u64,
+    pub checksum_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastInstallOutcome {
+    pub status: String, // "succeeded" | "rolled_back" | "failed"
+    pub from_version: String,
+    pub to_version: String,
+    pub finished_at: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    pub current_version: String,
+    pub stage: UpdateStage,
+    pub update_available: bool,
+    pub latest: Option<ReleaseInfo>,
+    pub download_bytes: u64,
+    pub total_bytes: u64,
+    pub progress_pct: u8,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub next_check_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
+    pub can_self_install: bool,
+    pub qpkg_root: Option<String>,
+    pub downloaded_path: Option<String>,
+    pub last_install: Option<LastInstallOutcome>,
+    pub config: UpdaterConfigView,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    name: Option<String>,
+    body: Option<String>,
+    html_url: String,
+    published_at: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+pub struct UpdaterService {
+    cfg: AppConfig,
+    storage: Arc<Storage>,
+    vault: Arc<dyn SandboxVault>,
+    bus: Arc<EventBus>,
+    pressure: Arc<PressureMonitor>,
+    current_version: String,
+    qpkg_root: Option<PathBuf>,
+    state: RwLock<UpdateStatus>,
+    op_lock: tokio::sync::Mutex<()>,
+    wakeup: Notify,
+    last_auto_failed_version: Mutex<Option<String>>,
+}
+
+impl UpdaterService {
+    pub fn new(
+        cfg: AppConfig,
+        storage: Arc<Storage>,
+        vault: Arc<dyn SandboxVault>,
+        bus: Arc<EventBus>,
+        pressure: Arc<PressureMonitor>,
+    ) -> Arc<Self> {
+        let qpkg_root = detect_qpkg_root(None);
+        Self::new_with_overrides(
+            cfg,
+            storage,
+            vault,
+            bus,
+            pressure,
+            crate::APP_VERSION.to_string(),
+            qpkg_root,
+        )
+    }
+
+    pub fn new_with_overrides(
+        cfg: AppConfig,
+        storage: Arc<Storage>,
+        vault: Arc<dyn SandboxVault>,
+        bus: Arc<EventBus>,
+        pressure: Arc<PressureMonitor>,
+        current_version: String,
+        qpkg_root: Option<PathBuf>,
+    ) -> Arc<Self> {
+        let updater_cfg = load_updater_config(&storage);
+        let config_view = to_config_view(&updater_cfg, vault.as_ref());
+        let last_install = read_last_install_outcome(&cfg.updates_dir());
+
+        let initial = UpdateStatus {
+            current_version: current_version.clone(),
+            stage: UpdateStage::Idle,
+            update_available: false,
+            latest: None,
+            download_bytes: 0,
+            total_bytes: 0,
+            progress_pct: 0,
+            last_checked_at: None,
+            next_check_at: if updater_cfg.enabled {
+                Some(Utc::now() + ChronoDuration::seconds(30))
+            } else {
+                None
+            },
+            error: None,
+            can_self_install: qpkg_root.is_some(),
+            qpkg_root: qpkg_root.as_ref().map(|p| p.to_string_lossy().to_string()),
+            downloaded_path: None,
+            last_install,
+            config: config_view,
+        };
+
+        Arc::new(Self {
+            cfg,
+            storage,
+            vault,
+            bus,
+            pressure,
+            current_version,
+            qpkg_root,
+            state: RwLock::new(initial),
+            op_lock: tokio::sync::Mutex::new(()),
+            wakeup: Notify::new(),
+            last_auto_failed_version: Mutex::new(None),
+        })
+    }
+
+    pub fn status(&self) -> UpdateStatus {
+        let mut st = self.state.read().expect("updater state lock poisoned").clone();
+        st.config.has_github_token = self.vault.has_secret(UPDATER_TOKEN_ALIAS);
+        st
+    }
+
+    /// Updates and persists updater configuration (`settings` + optional encrypted GitHub token).
+    pub fn update_config(&self, input: UpdateConfigInput) -> Result<UpdateStatus> {
+        let mut current = load_updater_config(&self.storage);
+
+        if let Some(enabled) = input.enabled {
+            current.enabled = enabled;
+        }
+        if let Some(auto_install) = input.auto_install {
+            current.auto_install = auto_install;
+        }
+        if let Some(repo) = input.repo {
+            let trimmed = repo.trim().to_string();
+            validate_repo_slug(&trimmed)?;
+            current.repo = trimmed;
+        }
+        if let Some(hours) = input.check_interval_hours {
+            current.check_interval_hours = hours.clamp(1, 168);
+        }
+        if let Some(pre) = input.include_prerelease {
+            current.include_prerelease = pre;
+        }
+        if let Some(mirror) = input.mirror_prefix {
+            let trimmed = mirror.trim();
+            if trimmed.is_empty() {
+                current.mirror_prefix = None;
+            } else {
+                validate_outbound_url(trimmed)?;
+                let normalized = if trimmed.ends_with('/') {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}/")
+                };
+                current.mirror_prefix = Some(normalized);
+            }
+        }
+        if let Some(proxy) = input.http_proxy {
+            let trimmed = proxy.trim();
+            if trimmed.is_empty() {
+                current.http_proxy = None;
+            } else {
+                validate_proxy_url(trimmed)?;
+                current.http_proxy = Some(trimmed.to_string());
+            }
+        }
+        if let Some(api_base) = input.api_base_url {
+            let trimmed = api_base.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                current.api_base_url = default_api_base();
+            } else {
+                validate_outbound_url(trimmed)?;
+                current.api_base_url = trimmed.to_string();
+            }
+        }
+
+        if input.clear_github_token {
+            self.vault.delete_secret(UPDATER_TOKEN_ALIAS)?;
+        } else if let Some(tok) = input.github_token {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                self.vault.set_secret(UPDATER_TOKEN_ALIAS, trimmed)?;
+            }
+        }
+
+        self.storage.with_core_write(|c| {
+            core_repo::set_setting(c, UPDATER_SETTINGS_KEY, &serde_json::to_value(&current)?)?;
+            core_repo::append_audit(
+                c,
+                "owner",
+                "updater.config",
+                &current.repo,
+                "ok",
+                &format!(
+                    "enabled={} auto_install={} interval={}h prerelease={}",
+                    current.enabled,
+                    current.auto_install,
+                    current.check_interval_hours,
+                    current.include_prerelease
+                ),
+            )?;
+            Ok(())
+        })?;
+
+        let view = to_config_view(&current, self.vault.as_ref());
+        let snapshot = {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.config = view;
+            st.next_check_at = if current.enabled {
+                Some(Utc::now() + ChronoDuration::hours(current.check_interval_hours as i64))
+            } else {
+                None
+            };
+            st.clone()
+        };
+        self.emit_status(&snapshot);
+        self.wakeup.notify_one();
+        Ok(snapshot)
+    }
+
+    /// Queries GitHub Releases API to check whether a newer QPKG release exists.
+    pub async fn check_now(&self, manual: bool) -> Result<UpdateStatus> {
+        let _guard = self.op_lock.lock().await;
+        self.check_locked(manual).await
+    }
+
+    async fn check_locked(&self, manual: bool) -> Result<UpdateStatus> {
+        let cfg = load_updater_config(&self.storage);
+        validate_repo_slug(&cfg.repo)?;
+
+        {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.stage = UpdateStage::Checking;
+            st.error = None;
+            st.config = to_config_view(&cfg, self.vault.as_ref());
+            let snap = st.clone();
+            drop(st);
+            self.emit_status(&snap);
+        }
+
+        let client = build_http_client(cfg.http_proxy.as_deref(), Duration::from_secs(20))?;
+        let token = self.vault.get_secret(UPDATER_TOKEN_ALIAS)?;
+        let result = fetch_latest_release(&client, &cfg, token.as_deref().map(|s| s.as_str())).await;
+
+        let now = Utc::now();
+        let next_check = if cfg.enabled {
+            Some(now + ChronoDuration::hours(cfg.check_interval_hours as i64))
+        } else {
+            None
+        };
+
+        match result {
+            Ok(latest_opt) => {
+                let prev_ver = self
+                    .state
+                    .read()
+                    .expect("updater state lock poisoned")
+                    .latest
+                    .as_ref()
+                    .map(|r| r.version.clone());
+
+                let available = latest_opt
+                    .as_ref()
+                    .map(|rel| is_newer_version(&self.current_version, &rel.version))
+                    .unwrap_or(false);
+
+                let snapshot = {
+                    let mut st = self.state.write().expect("updater state lock poisoned");
+                    st.stage = UpdateStage::Idle;
+                    st.last_checked_at = Some(now);
+                    st.next_check_at = next_check;
+                    st.error = None;
+                    st.update_available = available;
+                    st.latest = latest_opt.clone();
+                    st.config = to_config_view(&cfg, self.vault.as_ref());
+                    st.clone()
+                };
+
+                // Preserve NAS HDD sleep: only write audit_log on manual checks or when a brand-new release appears
+                let newly_found = available
+                    && latest_opt
+                        .as_ref()
+                        .map(|r| prev_ver.as_deref() != Some(r.version.as_str()))
+                        .unwrap_or(false);
+                if manual || newly_found {
+                    let detail = match &latest_opt {
+                        Some(rel) => format!(
+                            "current={} latest={} available={}",
+                            self.current_version, rel.version, available
+                        ),
+                        None => format!("current={} no_matching_release", self.current_version),
+                    };
+                    let actor = if manual { "owner" } else { "updater" };
+                    let _ = self.storage.with_core_write(|c| {
+                        core_repo::append_audit(c, actor, "updater.check", &cfg.repo, "ok", &detail)?;
+                        Ok(())
+                    });
+                }
+
+                self.emit_status(&snapshot);
+                Ok(snapshot)
+            }
+            Err(err) => {
+                let msg = self.vault.redact_text(&err.to_string());
+                let snapshot = {
+                    let mut st = self.state.write().expect("updater state lock poisoned");
+                    st.stage = UpdateStage::Failed;
+                    st.last_checked_at = Some(now);
+                    st.next_check_at = next_check;
+                    st.error = Some(msg.clone());
+                    st.config = to_config_view(&cfg, self.vault.as_ref());
+                    st.clone()
+                };
+                if manual {
+                    let _ = self.storage.with_core_write(|c| {
+                        core_repo::append_audit(c, "owner", "updater.check", &cfg.repo, "error", &msg)?;
+                        Ok(())
+                    });
+                }
+                self.emit_status(&snapshot);
+                Err(anyhow!(msg))
+            }
+        }
+    }
+
+    /// Downloads, verifies (SHA-256 + QNAPQPKG footer), and installs the latest release.
+    /// On QTS hosts this spawns a detached upgrade helper with automatic rollback;
+    /// on non-QTS hosts it leaves the verified `.qpkg` under `${DATA_DIR}/updates/`.
+    pub async fn install_now(&self, force: bool, actor: &str) -> Result<UpdateStatus> {
+        let _guard = self.op_lock.lock().await;
+
+        // Refresh release metadata if never checked yet
+        let need_check = self
+            .state
+            .read()
+            .expect("updater state lock poisoned")
+            .latest
+            .is_none();
+        if need_check {
+            self.check_locked(actor == "owner").await?;
+        }
+
+        let (release, available) = {
+            let st = self.state.read().expect("updater state lock poisoned");
+            (st.latest.clone(), st.update_available)
+        };
+
+        let Some(release) = release else {
+            bail!("未找到可安装的 GitHub Release 资产（*.qpkg）");
+        };
+        if !force && !available {
+            bail!(
+                "当前版本 v{} 已是最新（GitHub 最新版 v{}）",
+                self.current_version,
+                release.version
+            );
+        }
+
+        let cfg = load_updater_config(&self.storage);
+        let token = self.vault.get_secret(UPDATER_TOKEN_ALIAS)?;
+        let token_ref = token.as_deref().map(|s| s.as_str());
+
+        let updates_dir = self.cfg.updates_dir();
+        std::fs::create_dir_all(&updates_dir)
+            .with_context(|| format!("create updates dir {}", updates_dir.display()))?;
+
+        let safe_asset = sanitize_asset_filename(&release.asset_name)?;
+        let part_path = updates_dir.join(format!("{safe_asset}.part"));
+        let final_path = updates_dir.join(&safe_asset);
+        let _ = std::fs::remove_file(&part_path);
+
+        // Stage: Downloading
+        {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.stage = UpdateStage::Downloading;
+            st.error = None;
+            st.download_bytes = 0;
+            st.total_bytes = release.asset_size;
+            st.progress_pct = 0;
+            st.downloaded_path = None;
+            let snap = st.clone();
+            drop(st);
+            self.emit_status(&snap);
+        }
+
+        let download_client = build_http_client(cfg.http_proxy.as_deref(), Duration::from_secs(300))?;
+        let download_url = apply_mirror_prefix(&release.asset_url, cfg.mirror_prefix.as_deref());
+
+        let computed_sha = match self
+            .stream_download_with_sha256(
+                &download_client,
+                &download_url,
+                &release.asset_url,
+                token_ref,
+                &part_path,
+                release.asset_size,
+            )
+            .await
+        {
+            Ok(sha) => sha,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(self.fail_install(actor, &release.version, e));
+            }
+        };
+
+        // Stage: Verifying (SHA256SUMS.txt + QNAPQPKG footer)
+        {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.stage = UpdateStage::Verifying;
+            st.progress_pct = 100;
+            let snap = st.clone();
+            drop(st);
+            self.emit_status(&snap);
+        }
+
+        if let Err(e) = verify_qpkg_footer(&part_path) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(self.fail_install(actor, &release.version, e));
+        }
+
+        if let Some(checksum_url) = &release.checksum_url {
+            let expected = match fetch_expected_sha256(
+                &download_client,
+                checksum_url,
+                cfg.mirror_prefix.as_deref(),
+                token_ref,
+                &release.asset_name,
+            )
+            .await
+            {
+                Ok(exp) => exp,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(self.fail_install(actor, &release.version, e));
+                }
+            };
+            if !computed_sha.eq_ignore_ascii_case(&expected) {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(self.fail_install(
+                    actor,
+                    &release.version,
+                    anyhow!(
+                        "SHA-256 校验不匹配（期望 {expected}，实际 {computed_sha}），已丢弃安装包"
+                    ),
+                ));
+            }
+        }
+
+        if let Err(e) = std::fs::rename(&part_path, &final_path).context("finalize downloaded qpkg")
+        {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(self.fail_install(actor, &release.version, e));
+        }
+
+        // If not running inside a QTS QPKG root, stop after download & verification
+        let Some(qpkg_root) = &self.qpkg_root else {
+            let path_str = final_path.to_string_lossy().to_string();
+            let snapshot = {
+                let mut st = self.state.write().expect("updater state lock poisoned");
+                st.stage = UpdateStage::Downloaded;
+                st.downloaded_path = Some(path_str.clone());
+                st.error = None;
+                st.clone()
+            };
+            let _ = self.storage.with_core_write(|c| {
+                core_repo::append_audit(
+                    c,
+                    actor,
+                    "updater.download",
+                    &release.version,
+                    "ok",
+                    &format!("verified sha256={} path={}", &computed_sha[..12], path_str),
+                )?;
+                Ok(())
+            });
+            self.emit_status(&snapshot);
+            return Ok(snapshot);
+        };
+
+        // Stage: Installing on QTS host
+        {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.stage = UpdateStage::Installing;
+            st.downloaded_path = Some(final_path.to_string_lossy().to_string());
+            let snap = st.clone();
+            drop(st);
+            self.emit_status(&snap);
+        }
+
+        let helper_path = updates_dir.join("apply-update.sh");
+        let log_path = self.cfg.logs_dir().join("updater.log");
+        let result_path = updates_dir.join("last-result.json");
+        let script = render_apply_script(&ApplyScriptParams {
+            qpkg_root: qpkg_root.clone(),
+            data_dir: self.cfg.data_dir.clone(),
+            updates_dir: updates_dir.clone(),
+            qpkg_file: final_path.clone(),
+            log_file: log_path.clone(),
+            result_file: result_path,
+            from_version: self.current_version.clone(),
+            to_version: release.version.clone(),
+            port: self.cfg.port,
+        });
+
+        if let Err(e) = write_executable_script(&helper_path, &script) {
+            return Err(self.fail_install(actor, &release.version, e));
+        }
+
+        let _ = self.storage.with_core_write(|c| {
+            core_repo::append_audit(
+                c,
+                actor,
+                "updater.install",
+                &release.version,
+                "started",
+                &format!(
+                    "from={} to={} sha256={}",
+                    self.current_version,
+                    release.version,
+                    &computed_sha[..12]
+                ),
+            )?;
+            Ok(())
+        });
+        // Flush pending WAL cleanly before QPKG upgrade stops this process
+        let _ = self.storage.checkpoint_if_dirty();
+
+        if let Err(e) = spawn_detached_helper(&helper_path, &log_path) {
+            return Err(self.fail_install(actor, &release.version, e));
+        }
+
+        let snapshot = {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.stage = UpdateStage::Restarting;
+            st.error = None;
+            st.clone()
+        };
+        self.emit_status(&snapshot);
+        Ok(snapshot)
+    }
+
+    /// Spawns background worker for periodic checks and idle-window auto-installation.
+    pub fn spawn_worker(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let svc = Arc::clone(self);
+        tokio::spawn(async move {
+            // Audit any post-upgrade result file produced by the previous upgrade helper
+            svc.audit_last_install_if_new();
+
+            // Initial startup delay (30s) so boot & pairing stay instantaneous
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                _ = svc.wakeup.notified() => {}
+            }
+
+            loop {
+                let cfg = load_updater_config(&svc.storage);
+                if !cfg.enabled {
+                    svc.wakeup.notified().await;
+                    continue;
+                }
+
+                match svc.check_now(false).await {
+                    Ok(st) => {
+                        if cfg.auto_install && st.update_available && st.can_self_install {
+                            svc.maybe_auto_install(&st).await;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "scheduled GitHub update check failed");
+                    }
+                }
+
+                let wait_hours = load_updater_config(&svc.storage)
+                    .check_interval_hours
+                    .clamp(1, 168);
+                let sleep_dur = Duration::from_secs(wait_hours as u64 * 3600);
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                    _ = svc.wakeup.notified() => {}
+                }
+            }
+        })
+    }
+
+    async fn maybe_auto_install(&self, st: &UpdateStatus) {
+        let Some(latest) = &st.latest else { return };
+        if self.pressure.is_low_memory() {
+            tracing::info!(
+                target_version = %latest.version,
+                "skipping auto-install while NAS is under low-memory protection"
+            );
+            return;
+        }
+        {
+            let failed = self
+                .last_auto_failed_version
+                .lock()
+                .expect("auto fail lock poisoned");
+            if failed.as_deref() == Some(latest.version.as_str()) {
+                return;
+            }
+        }
+        let has_active_work = self
+            .storage
+            .with_core_read(core_repo::list_unfinished_assignments)
+            .map(|list| !list.is_empty())
+            .unwrap_or(true);
+        if has_active_work {
+            tracing::info!(
+                target_version = %latest.version,
+                "deferring auto-install until active bot turns finish"
+            );
+            return;
+        }
+
+        tracing::info!(
+            from = %self.current_version,
+            to = %latest.version,
+            "starting idle-window automatic QPKG update"
+        );
+        if let Err(e) = self.install_now(false, "auto-updater").await {
+            tracing::warn!(error = %e, version = %latest.version, "auto-install failed");
+            *self
+                .last_auto_failed_version
+                .lock()
+                .expect("auto fail lock poisoned") = Some(latest.version.clone());
+        }
+    }
+
+    fn audit_last_install_if_new(&self) {
+        let Some(outcome) = read_last_install_outcome(&self.cfg.updates_dir()) else {
+            return;
+        };
+        let marker_key = "updater_last_audited_at";
+        let already = self
+            .storage
+            .with_core_read(|c| core_repo::get_setting(c, marker_key))
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_str().map(String::from));
+        if already.as_deref() == Some(outcome.finished_at.as_str()) {
+            return;
+        }
+        let _ = self.storage.with_core_write(|c| {
+            core_repo::append_audit(
+                c,
+                "updater",
+                "updater.result",
+                &outcome.to_version,
+                &outcome.status,
+                &format!(
+                    "from={} to={} msg={}",
+                    outcome.from_version, outcome.to_version, outcome.message
+                ),
+            )?;
+            core_repo::set_setting(c, marker_key, &json!(outcome.finished_at))?;
+            Ok(())
+        });
+    }
+
+    async fn stream_download_with_sha256(
+        &self,
+        client: &reqwest::Client,
+        primary_url: &str,
+        fallback_url: &str,
+        token: Option<&str>,
+        dest_part: &Path,
+        hint_size: u64,
+    ) -> Result<String> {
+        let mut resp = send_download_request(client, primary_url, token).await;
+        if resp.is_err() && primary_url != fallback_url {
+            tracing::warn!("mirror download failed, falling back to direct GitHub URL");
+            resp = send_download_request(client, fallback_url, token).await;
+        }
+        let resp = resp?;
+        let total = resp.content_length().unwrap_or(hint_size);
+        if total > MAX_QPKG_BYTES {
+            bail!("安装包体积超过安全上限（{} > {} bytes）", total, MAX_QPKG_BYTES);
+        }
+
+        let mut file = tokio::fs::File::create(dest_part)
+            .await
+            .with_context(|| format!("create {}", dest_part.display()))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut last_pct: u8 = 0;
+        let mut last_emit = Instant::now();
+        let mut stream = resp.bytes_stream();
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.context("读取安装包数据流失败")?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_QPKG_BYTES {
+                bail!("下载数据流超过安全上限（{} MB）", MAX_QPKG_BYTES / (1024 * 1024));
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await.context("写入安装包临时文件失败")?;
+
+            let pct = if total > 0 {
+                ((downloaded.saturating_mul(100)) / total).min(100) as u8
+            } else {
+                0
+            };
+            if pct >= last_pct.saturating_add(5) || last_emit.elapsed() >= Duration::from_millis(400)
+            {
+                last_pct = pct;
+                last_emit = Instant::now();
+                let snap = {
+                    let mut st = self.state.write().expect("updater state lock poisoned");
+                    st.download_bytes = downloaded;
+                    st.total_bytes = total.max(downloaded);
+                    st.progress_pct = pct;
+                    st.clone()
+                };
+                self.emit_status(&snap);
+            }
+        }
+
+        file.flush().await.context("flush downloaded qpkg")?;
+        drop(file);
+
+        {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.download_bytes = downloaded;
+            st.total_bytes = total.max(downloaded);
+            st.progress_pct = 100;
+            let snap = st.clone();
+            drop(st);
+            self.emit_status(&snap);
+        }
+
+        Ok(hex::encode(hasher.finalize()))
+    }
+
+    fn fail_install(&self, actor: &str, version: &str, err: anyhow::Error) -> anyhow::Error {
+        let msg = self.vault.redact_text(&err.to_string());
+        let snapshot = {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.stage = UpdateStage::Failed;
+            st.error = Some(msg.clone());
+            st.clone()
+        };
+        let _ = self.storage.with_core_write(|c| {
+            core_repo::append_audit(c, actor, "updater.install", version, "error", &msg)?;
+            Ok(())
+        });
+        self.emit_status(&snapshot);
+        anyhow!(msg)
+    }
+
+    fn emit_status(&self, status: &UpdateStatus) {
+        if let Ok(payload) = serde_json::to_value(status) {
+            self.bus.emit("update.status", None, None, payload);
+        }
+    }
+}
+
+// --- Helpers & Pure Logic (Unit-testable) ---
+
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (SemVer::parse(current), SemVer::parse(candidate)) {
+        (Ok(cur), Ok(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+pub fn validate_repo_slug(repo: &str) -> Result<()> {
+    let Some((owner, name)) = repo.split_once('/') else {
+        bail!("GitHub 仓库格式必须为 owner/repo，例如 lubezhang/qnap-agent");
+    };
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        bail!("GitHub 仓库格式无效: {repo}");
+    }
+    let valid_part = |s: &str| {
+        !s.starts_with('.')
+            && !s.contains("..")
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !valid_part(owner) || !valid_part(name) {
+        bail!("GitHub 仓库名包含非法字符: {repo}");
+    }
+    Ok(())
+}
+
+pub fn validate_proxy_url(raw: &str) -> Result<()> {
+    let parsed = url::Url::parse(raw).map_err(|e| anyhow!("非法代理地址: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" | "socks5" | "socks5h" => {}
+        other => bail!("代理协议仅支持 http/https/socks5/socks5h，收到: {other}"),
+    }
+    let Some(host) = parsed.host_str() else {
+        bail!("代理地址缺少主机名");
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "metadata.google.internal" || lower == "169.254.169.254" {
+        bail!("403: SSRF 拦截云元数据地址: {host}");
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) if v4.is_link_local() || v4.is_unspecified() => {
+                bail!("403: SSRF 拦截非法代理地址: {v4}");
+            }
+            IpAddr::V6(v6) if v6.is_unspecified() => {
+                bail!("403: SSRF 拦截未指定 IPv6 地址: {v6}");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_mirror_prefix(url: &str, mirror_prefix: Option<&str>) -> String {
+    match mirror_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prefix) => {
+            if prefix.ends_with('/') {
+                format!("{prefix}{url}")
+            } else {
+                format!("{prefix}/{url}")
+            }
+        }
+        None => url.to_string(),
+    }
+}
+
+pub fn sanitize_asset_filename(name: &str) -> Result<String> {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if base.is_empty()
+        || base.contains("..")
+        || !base
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        bail!("非法发布资产文件名: {name}");
+    }
+    Ok(base.to_string())
+}
+
+pub fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {
+    let target_base = Path::new(asset_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(asset_name);
+
+    let mut single_hash: Option<String> = None;
+    let mut valid_lines = 0usize;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        valid_lines += 1;
+        let rest = parts.next().map(|s| s.trim_start_matches('*'));
+        if let Some(fname) = rest {
+            let fname_base = Path::new(fname)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(fname);
+            if fname_base == target_base {
+                return Some(hash.to_ascii_lowercase());
+            }
+        }
+        single_hash = Some(hash.to_ascii_lowercase());
+    }
+
+    // Support standalone `.sha256` file containing only the hash
+    if valid_lines == 1 && !content.contains(char::is_whitespace) {
+        return single_hash;
+    }
+    None
+}
+
+pub fn verify_qpkg_footer(path: &Path) -> Result<()> {
+    let meta = std::fs::metadata(path).context("stat downloaded qpkg")?;
+    if meta.len() < 64 {
+        bail!("下载文件过小（{} bytes），不是合法的 QPKG 安装包", meta.len());
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).context("open downloaded qpkg")?;
+    let tail_len = meta.len().min(128);
+    f.seek(SeekFrom::End(-(tail_len as i64)))?;
+    let mut buf = vec![0u8; tail_len as usize];
+    f.read_exact(&mut buf)?;
+    if !buf.windows(8).any(|w| w == b"QNAPQPKG") {
+        bail!("安装包缺少 QNAPQPKG 尾标魔数，可能下载不完整或被代理页面劫持");
+    }
+    Ok(())
+}
+
+pub fn detect_qpkg_root(qpkg_conf_override: Option<&Path>) -> Option<PathBuf> {
+    let conf_path = qpkg_conf_override.unwrap_or_else(|| Path::new("/etc/config/qpkg.conf"));
+    if let Ok(raw) = std::fs::read_to_string(conf_path) {
+        for entry in nas_sys::parse_qpkg_conf(&raw) {
+            if entry.name.eq_ignore_ascii_case("QnapAgent")
+                && let Some(install_path) = entry.install_path
+            {
+                let p = PathBuf::from(install_path);
+                if p.join("QnapAgent.sh").exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Ok(env_root) = std::env::var("QNAP_AGENT_QPKG_ROOT") {
+        let p = PathBuf::from(env_root);
+        if p.join("QnapAgent.sh").exists() && conf_path.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn load_updater_config(storage: &Storage) -> UpdaterConfig {
+    storage
+        .with_core_read(|c| core_repo::get_setting(c, UPDATER_SETTINGS_KEY))
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value::<UpdaterConfig>(v).ok())
+        .unwrap_or_default()
+}
+
+fn to_config_view(cfg: &UpdaterConfig, vault: &dyn SandboxVault) -> UpdaterConfigView {
+    UpdaterConfigView {
+        enabled: cfg.enabled,
+        auto_install: cfg.auto_install,
+        repo: cfg.repo.clone(),
+        check_interval_hours: cfg.check_interval_hours,
+        include_prerelease: cfg.include_prerelease,
+        mirror_prefix: cfg.mirror_prefix.clone(),
+        http_proxy: cfg.http_proxy.clone(),
+        api_base_url: cfg.api_base_url.clone(),
+        has_github_token: vault.has_secret(UPDATER_TOKEN_ALIAS),
+    }
+}
+
+fn read_last_install_outcome(updates_dir: &Path) -> Option<LastInstallOutcome> {
+    let raw = std::fs::read_to_string(updates_dir.join("last-result.json")).ok()?;
+    serde_json::from_str::<LastInstallOutcome>(&raw).ok()
+}
+
+fn build_http_client(http_proxy: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("QnapAgent/{}", crate::APP_VERSION))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout);
+    if let Some(proxy_str) = http_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy = reqwest::Proxy::all(proxy_str)
+            .with_context(|| format!("配置代理失败: {proxy_str}"))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().context("build updater HTTP client")
+}
+
+async fn fetch_latest_release(
+    client: &reqwest::Client,
+    cfg: &UpdaterConfig,
+    token: Option<&str>,
+) -> Result<Option<ReleaseInfo>> {
+    let base = cfg.api_base_url.trim_end_matches('/');
+    let url = if cfg.include_prerelease {
+        format!("{base}/repos/{}/releases?per_page=10", cfg.repo)
+    } else {
+        format!("{base}/repos/{}/releases/latest", cfg.repo)
+    };
+
+    let mut req = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+
+    let resp = req.send().await.context("连接 GitHub Releases API 失败")?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        let brief: String = err_body.chars().take(240).collect();
+        bail!("GitHub API 返回 HTTP {}: {}", status.as_u16(), brief);
+    }
+
+    if cfg.include_prerelease {
+        let list: Vec<GhRelease> = resp.json().await.context("解析 GitHub Releases 列表失败")?;
+        let mut best: Option<(SemVer, ReleaseInfo)> = None;
+        for rel in list {
+            if rel.draft {
+                continue;
+            }
+            if let Some((ver, info)) = convert_release(rel) {
+                let replace = best
+                    .as_ref()
+                    .map(|(cur_ver, _)| ver > *cur_ver)
+                    .unwrap_or(true);
+                if replace {
+                    best = Some((ver, info));
+                }
+            }
+        }
+        Ok(best.map(|(_, info)| info))
+    } else {
+        let rel: GhRelease = resp.json().await.context("解析 GitHub Latest Release 失败")?;
+        if rel.draft || rel.prerelease {
+            return Ok(None);
+        }
+        Ok(convert_release(rel).map(|(_, info)| info))
+    }
+}
+
+fn convert_release(rel: GhRelease) -> Option<(SemVer, ReleaseInfo)> {
+    let ver = SemVer::parse(&rel.tag_name).ok()?;
+    let qpkgs: Vec<&GhAsset> = rel
+        .assets
+        .iter()
+        .filter(|a| a.name.to_ascii_lowercase().ends_with(".qpkg"))
+        .collect();
+    if qpkgs.is_empty() {
+        return None;
+    }
+
+    // Prefer ARM64 QPKG asset explicitly; fallback when only one .qpkg is published
+    let chosen = qpkgs
+        .iter()
+        .copied()
+        .find(|a| {
+            let low = a.name.to_ascii_lowercase();
+            low.contains("arm_64") || low.contains("arm64") || low.contains("aarch64")
+        })
+        .or_else(|| if qpkgs.len() == 1 { Some(qpkgs[0]) } else { None })?;
+
+    let checksum_url = rel
+        .assets
+        .iter()
+        .find(|a| {
+            let low = a.name.to_ascii_lowercase();
+            low == "sha256sums.txt"
+                || low == format!("{}.sha256", chosen.name.to_ascii_lowercase())
+                || low.ends_with("sha256sums.txt")
+        })
+        .map(|a| a.browser_download_url.clone());
+
+    let body: String = rel
+        .body
+        .unwrap_or_default()
+        .chars()
+        .take(MAX_RELEASE_BODY_CHARS)
+        .collect();
+
+    let info = ReleaseInfo {
+        version: ver.normalized(),
+        tag_name: rel.tag_name.clone(),
+        name: rel.name.filter(|s| !s.trim().is_empty()).unwrap_or(rel.tag_name),
+        body,
+        html_url: rel.html_url,
+        published_at: rel.published_at,
+        prerelease: rel.prerelease,
+        asset_name: chosen.name.clone(),
+        asset_url: chosen.browser_download_url.clone(),
+        asset_size: chosen.size,
+        checksum_url,
+    };
+    Some((ver, info))
+}
+
+async fn send_download_request(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+) -> Result<reqwest::Response> {
+    let mut req = client.get(url);
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        // Only send GitHub token to direct github.com / api.github.com hosts (never leak to 3rd-party mirrors)
+        if let Ok(parsed) = url::Url::parse(url)
+            && let Some(host) = parsed.host_str()
+            && (host.eq_ignore_ascii_case("github.com")
+                || host.eq_ignore_ascii_case("api.github.com")
+                || host.eq_ignore_ascii_case("objects.githubusercontent.com"))
+        {
+            req = req.bearer_auth(tok);
+        }
+    }
+    let resp = req.send().await.with_context(|| format!("下载失败: {url}"))?;
+    if !resp.status().is_success() {
+        bail!("下载返回 HTTP {}", resp.status().as_u16());
+    }
+    Ok(resp)
+}
+
+async fn fetch_expected_sha256(
+    client: &reqwest::Client,
+    checksum_url: &str,
+    mirror_prefix: Option<&str>,
+    token: Option<&str>,
+    asset_name: &str,
+) -> Result<String> {
+    // Prefer direct official checksum URL to prevent mirror tampering; fall back to mirror only if unreachable
+    let resp = match send_download_request(client, checksum_url, token).await {
+        Ok(r) => r,
+        Err(direct_err) => {
+            let mirrored = apply_mirror_prefix(checksum_url, mirror_prefix);
+            if mirrored != checksum_url {
+                send_download_request(client, &mirrored, None)
+                    .await
+                    .map_err(|_| direct_err)?
+            } else {
+                return Err(direct_err);
+            }
+        }
+    };
+    let text = resp.text().await.context("读取 SHA256SUMS.txt 失败")?;
+    parse_sha256sums(&text, asset_name)
+        .ok_or_else(|| anyhow!("SHA256SUMS.txt 中未找到 {asset_name} 的校验值"))
+}
+
+pub struct ApplyScriptParams {
+    pub qpkg_root: PathBuf,
+    pub data_dir: PathBuf,
+    pub updates_dir: PathBuf,
+    pub qpkg_file: PathBuf,
+    pub log_file: PathBuf,
+    pub result_file: PathBuf,
+    pub from_version: String,
+    pub to_version: String,
+    pub port: u16,
+}
+
+fn sh_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn json_escape(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Renders a strictly BusyBox POSIX `sh` upgrade helper script with binary backup & auto-rollback.
+pub fn render_apply_script(p: &ApplyScriptParams) -> String {
+    let qpkg_root = sh_quote(&p.qpkg_root.to_string_lossy());
+    let data_dir = sh_quote(&p.data_dir.to_string_lossy());
+    let updates_dir = sh_quote(&p.updates_dir.to_string_lossy());
+    let qpkg_file = sh_quote(&p.qpkg_file.to_string_lossy());
+    let log_file = sh_quote(&p.log_file.to_string_lossy());
+    let result_file = sh_quote(&p.result_file.to_string_lossy());
+    let from_ver_json = sh_quote(&json_escape(&p.from_version));
+    let to_ver_json = sh_quote(&json_escape(&p.to_version));
+    let port = p.port;
+
+    format!(
+        r#"#!/bin/sh
+# QnapAgent detached QPKG self-update helper (BusyBox POSIX sh)
+set -u
+
+export PATH="/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin:${{PATH:-}}"
+
+QPKG_ROOT={qpkg_root}
+DATA_DIR={data_dir}
+UPDATES_DIR={updates_dir}
+QPKG_FILE={qpkg_file}
+LOG_FILE={log_file}
+RESULT_FILE={result_file}
+BACKUP_DIR="${{UPDATES_DIR}}/backup"
+SERVICE_SH="${{QPKG_ROOT}}/QnapAgent.sh"
+BIN_FILE="${{QPKG_ROOT}}/qnap-agent"
+FROM_VER_JSON={from_ver_json}
+TO_VER_JSON={to_ver_json}
+PORT={port}
+
+export HOME="$DATA_DIR"
+export TMPDIR="${{DATA_DIR}}/tmp"
+mkdir -p "$TMPDIR" "$BACKUP_DIR"
+
+log() {{
+    printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo now)" "$1" >> "$LOG_FILE"
+}}
+
+write_result() {{
+    STATUS="$1"
+    MSG="$2"
+    TS="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo '')"
+    SAFE_MSG="$(printf '%s' "$MSG" | tr '\r\n"' '   ')"
+    TMP_RES="${{RESULT_FILE}}.tmp"
+    printf '{{"status":"%s","from_version":%s,"to_version":%s,"finished_at":"%s","message":"%s"}}\n' \
+        "$STATUS" "$FROM_VER_JSON" "$TO_VER_JSON" "$TS" "$SAFE_MSG" > "$TMP_RES"
+    mv -f "$TMP_RES" "$RESULT_FILE"
+}}
+
+health_ok() {{
+    if [ -x "$SERVICE_SH" ] && ! "$SERVICE_SH" status >/dev/null 2>&1; then
+        return 1
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time 2 "http://127.0.0.1:${{PORT}}/health" >/dev/null 2>&1
+        return $?
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 2 -O /dev/null "http://127.0.0.1:${{PORT}}/health" >/dev/null 2>&1
+        return $?
+    fi
+    return 0
+}}
+
+rollback() {{
+    REASON="$1"
+    log "Rolling back QnapAgent due to: $REASON"
+    if [ -x "$SERVICE_SH" ]; then
+        "$SERVICE_SH" stop >> "$LOG_FILE" 2>&1 || true
+    fi
+    if [ -f "${{BACKUP_DIR}}/qnap-agent.prev" ]; then
+        cp -f "${{BACKUP_DIR}}/qnap-agent.prev" "$BIN_FILE"
+        chmod 755 "$BIN_FILE" 2>/dev/null || true
+    fi
+    if [ -f "${{BACKUP_DIR}}/QnapAgent.sh.prev" ]; then
+        cp -f "${{BACKUP_DIR}}/QnapAgent.sh.prev" "$SERVICE_SH"
+        chmod 755 "$SERVICE_SH" 2>/dev/null || true
+    fi
+    if [ -x "$SERVICE_SH" ]; then
+        "$SERVICE_SH" start >> "$LOG_FILE" 2>&1 || true
+    fi
+    write_result "rolled_back" "$REASON"
+    exit 1
+}}
+
+log "Starting QnapAgent QPKG update using $QPKG_FILE"
+# Give the HTTP server a moment to flush the API response to the browser
+sleep 1
+
+if [ ! -f "$QPKG_FILE" ]; then
+    write_result "failed" "QPKG file missing before install"
+    exit 1
+fi
+
+if [ -f "$BIN_FILE" ]; then
+    cp -f "$BIN_FILE" "${{BACKUP_DIR}}/qnap-agent.prev"
+fi
+if [ -f "$SERVICE_SH" ]; then
+    cp -f "$SERVICE_SH" "${{BACKUP_DIR}}/QnapAgent.sh.prev"
+fi
+
+cd "$UPDATES_DIR" || rollback "Failed to enter updates directory"
+
+if ! sh "$QPKG_FILE" >> "$LOG_FILE" 2>&1; then
+    rollback "QPKG installer exited with non-zero status"
+fi
+
+# Ensure service is running after QPKG installation
+sleep 2
+if [ -x "$SERVICE_SH" ] && ! "$SERVICE_SH" status >/dev/null 2>&1; then
+    log "Service not running after QPKG install; starting via QnapAgent.sh"
+    "$SERVICE_SH" start >> "$LOG_FILE" 2>&1 || true
+fi
+
+TRIES=0
+HEALTHY=0
+while [ "$TRIES" -lt 20 ]; do
+    if health_ok; then
+        HEALTHY=1
+        break
+    fi
+    sleep 1
+    TRIES=$((TRIES + 1))
+done
+
+if [ "$HEALTHY" -ne 1 ]; then
+    rollback "New version failed health check on port $PORT within 20s"
+fi
+
+rm -f "$QPKG_FILE" 2>/dev/null || true
+log "QnapAgent QPKG update verified healthy"
+write_result "succeeded" "Updated successfully and passed health check"
+exit 0
+"#
+    )
+}
+
+fn write_executable_script(path: &Path, content: &str) -> Result<()> {
+    std::fs::write(path, content).with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 700 {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn spawn_detached_helper(helper_path: &Path, log_path: &Path) -> Result<()> {
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .with_context(|| format!("open updater log {}", log_path.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .context("clone updater log handle")?;
+
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg(helper_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put helper into its own process group so QnapAgent.sh stop (SIGTERM to app PID) never touches it
+        cmd.process_group(0);
+    }
+
+    cmd.spawn()
+        .with_context(|| format!("spawn detached update helper {}", helper_path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_ordering_and_prefix() {
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        assert!(is_newer_version("0.2.0", "v0.10.0"));
+        assert!(is_newer_version("0.2.0-rc.1", "0.2.0"));
+        assert!(is_newer_version("0.2.0-rc.1", "0.2.0-rc.2"));
+        assert!(!is_newer_version("0.2.0", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert!(!is_newer_version("0.2.0", "0.2.0-rc.1"));
+        assert!(!is_newer_version("0.2.0", "invalid"));
+    }
+
+    #[test]
+    fn parses_sha256sums_formats() {
+        let digest = "a".repeat(64);
+        let text = format!(
+            "{digest}  QnapAgent_0.2.0_arm_64.qpkg\n{}  other.bin\n",
+            "b".repeat(64)
+        );
+        assert_eq!(
+            parse_sha256sums(&text, "QnapAgent_0.2.0_arm_64.qpkg").as_deref(),
+            Some(digest.as_str())
+        );
+
+        let with_star_and_path = format!("{digest} *./dist-qpkg/QnapAgent_0.2.0_arm_64.qpkg\n");
+        assert_eq!(
+            parse_sha256sums(&with_star_and_path, "QnapAgent_0.2.0_arm_64.qpkg").as_deref(),
+            Some(digest.as_str())
+        );
+        assert_eq!(parse_sha256sums(&text, "missing.qpkg"), None);
+    }
+
+    #[test]
+    fn repo_and_proxy_validation() {
+        assert!(validate_repo_slug("lubezhang/qnap-agent").is_ok());
+        assert!(validate_repo_slug("bad/repo/extra").is_err());
+        assert!(validate_repo_slug("../evil").is_err());
+        assert!(validate_repo_slug("onlyowner").is_err());
+
+        assert!(validate_proxy_url("http://192.168.1.2:7890").is_ok());
+        assert!(validate_proxy_url("socks5://192.168.1.2:1080").is_ok());
+        assert!(validate_proxy_url("ftp://192.168.1.2:21").is_err());
+        assert!(validate_proxy_url("http://169.254.169.254/latest").is_err());
+    }
+
+    #[test]
+    fn mirror_prefix_rewrite() {
+        assert_eq!(
+            apply_mirror_prefix("https://github.com/a/b/releases/download/v0.2.0/x.qpkg", Some("https://gh-proxy.com")),
+            "https://gh-proxy.com/https://github.com/a/b/releases/download/v0.2.0/x.qpkg"
+        );
+        assert_eq!(
+            apply_mirror_prefix("https://github.com/a/b/x.qpkg", None),
+            "https://github.com/a/b/x.qpkg"
+        );
+    }
+
+    #[test]
+    fn rendered_apply_script_passes_posix_sh_syntax_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = render_apply_script(&ApplyScriptParams {
+            qpkg_root: PathBuf::from("/share/CACHEDEV1_DATA/.qpkg/QnapAgent"),
+            data_dir: PathBuf::from("/share/CACHEDEV1_DATA/.qpkg/QnapAgent/data"),
+            updates_dir: PathBuf::from("/share/CACHEDEV1_DATA/.qpkg/QnapAgent/data/updates"),
+            qpkg_file: PathBuf::from("/share/CACHEDEV1_DATA/.qpkg/QnapAgent/data/updates/QnapAgent_0.2.0_arm_64.qpkg"),
+            log_file: PathBuf::from("/share/CACHEDEV1_DATA/.qpkg/QnapAgent/data/logs/updater.log"),
+            result_file: PathBuf::from("/share/CACHEDEV1_DATA/.qpkg/QnapAgent/data/updates/last-result.json"),
+            from_version: "0.1.0".into(),
+            to_version: "0.2.0".into(),
+            port: 8630,
+        });
+        let p = dir.path().join("apply-update.sh");
+        std::fs::write(&p, &script).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&p)
+            .output()
+            .expect("run sh -n");
+        assert!(
+            out.status.success(),
+            "sh -n failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn verifies_qpkg_footer_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.qpkg");
+        std::fs::write(&bad, vec![0u8; 128]).unwrap();
+        assert!(verify_qpkg_footer(&bad).is_err());
+
+        let good = dir.path().join("good.qpkg");
+        let mut bytes = vec![b'X'; 100];
+        bytes.extend_from_slice(b"QNAPQPKG  0.2.0");
+        std::fs::write(&good, bytes).unwrap();
+        assert!(verify_qpkg_footer(&good).is_ok());
+    }
+}

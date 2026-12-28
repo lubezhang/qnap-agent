@@ -59,6 +59,7 @@ impl AppConfig {
             self.prompt_split_dir(),
             self.logs_dir(),
             self.tmp_dir(),
+            self.updates_dir(),
         ];
         for dir in &subdirs {
             std::fs::create_dir_all(dir)
@@ -118,6 +119,10 @@ impl AppConfig {
 
     pub fn tmp_dir(&self) -> PathBuf {
         self.data_dir.join("tmp")
+    }
+
+    pub fn updates_dir(&self) -> PathBuf {
+        self.data_dir.join("updates")
     }
 }
 

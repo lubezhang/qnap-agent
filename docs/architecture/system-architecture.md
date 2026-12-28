@@ -355,6 +355,7 @@ stateDiagram-v2
 | `POST` | `/api/requests/{req_id}/respond` | 响应审批卡（`allow` / `deny`）或提问卡（`answer`） |
 | `GET/POST` | `/api/undo`、`/api/undo/{undo_id}/revert` | 查询可逆操作账本并一键回滚文件移动、硬链接或配置变更 |
 | `GET` | `/api/nas/overview` | 返回 TS-428 CPU/负载、可用内存、卷空间及已发现 QPKG 状态 |
+| `GET/PUT/POST` | `/api/update/{status,config,check,install}` | GitHub Releases 自动更新状态、策略配置（Token 加密存 Vault）、手动检查与原地安全升级 |
 
 ### 5.3 隔离 Webhook 与标准 `RuntimeEvent`
 
@@ -527,6 +528,7 @@ sequenceDiagram
       ├── memory-journal/<bot_id>.ndjson
       ├── events/<thread_id>.ndjson
       ├── logs/               # 自动按日/大小轮转
+      ├── updates/            # GitHub 自动更新下载缓存、升级助手与回滚备份（零 /tmp 写入）
       └── tmp/                # 彻底远离系统 /tmp RAM Disk
   ```
 

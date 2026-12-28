@@ -11,6 +11,8 @@ import type {
   RoutingMode,
   Thread,
   UndoEntry,
+  UpdateConfigInput,
+  UpdateStatus,
 } from '../types';
 
 export class ApiError extends Error {
@@ -223,4 +225,18 @@ export const api = {
   listUndo: () => request<{ entries: UndoEntry[] }>('/api/undo'),
   revertUndo: (undoId: string) =>
     request<UndoEntry>(`/api/undo/${encodeURIComponent(undoId)}/revert`, { method: 'POST' }),
+
+  health: () => request<{ ok: boolean; service: string; version: string }>('/health'),
+  getUpdateStatus: () => request<UpdateStatus>('/api/update/status'),
+  putUpdateConfig: (input: UpdateConfigInput) =>
+    request<UpdateStatus>('/api/update/config', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  checkUpdate: () => request<UpdateStatus>('/api/update/check', { method: 'POST' }),
+  installUpdate: (force = false) =>
+    request<UpdateStatus>('/api/update/install', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
 };

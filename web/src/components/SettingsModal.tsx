@@ -6,13 +6,44 @@ import {
   bots,
   loadBootstrap,
   providers,
+  settingsTab,
   showSettings,
   showToast,
   theme,
+  updateStatus,
+  watchForRestart,
 } from '../state/store';
-import type { NasOverview, ProviderKind } from '../types';
+import type { NasOverview, ProviderKind, UpdateStage } from '../types';
 
-type Tab = 'providers' | 'roots' | 'nas' | 'appearance' | 'audit';
+type Tab = 'providers' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit';
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function stageLabel(stage: UpdateStage): string {
+  switch (stage) {
+    case 'checking':
+      return '正在检查 GitHub Release...';
+    case 'downloading':
+      return '正在下载 QPKG 安装包...';
+    case 'verifying':
+      return '正在验证 SHA-256 与 QNAPQPKG 签名...';
+    case 'installing':
+      return '正在启动 QPKG 原地升级脚本...';
+    case 'restarting':
+      return '正在升级并重启服务（等待恢复）...';
+    case 'downloaded':
+      return '安装包已下载并校验通过';
+    case 'failed':
+      return '上次更新操作失败';
+    default:
+      return '空闲';
+  }
+}
 
 export function SettingsModal() {
   const [tab, setTab] = useState<Tab>('providers');
@@ -27,12 +58,46 @@ export function SettingsModal() {
   const [nas, setNas] = useState<NasOverview | null>(null);
   const [audit, setAudit] = useState<{ entries: any[]; chain_valid: boolean } | null>(null);
 
+  // Updater form state
+  const [updEnabled, setUpdEnabled] = useState(true);
+  const [updAutoInstall, setUpdAutoInstall] = useState(false);
+  const [updPrerelease, setUpdPrerelease] = useState(false);
+  const [updRepo, setUpdRepo] = useState('lubezhang/qnap-agent');
+  const [updInterval, setUpdInterval] = useState(6);
+  const [updMirror, setUpdMirror] = useState('');
+  const [updProxy, setUpdProxy] = useState('');
+  const [updToken, setUpdToken] = useState('');
+  const [updClearToken, setUpdClearToken] = useState(false);
+  const [updBusy, setUpdBusy] = useState(false);
+
+  useEffect(() => {
+    if (showSettings.value) {
+      setTab(settingsTab.value);
+    }
+  }, [showSettings.value, settingsTab.value]);
+
   useEffect(() => {
     if (!showSettings.value) return;
     if (tab === 'nas') {
       void api.nasOverview().then(setNas).catch(() => {});
     } else if (tab === 'audit') {
       void api.listAudit(50).then(setAudit).catch(() => {});
+    } else if (tab === 'update') {
+      void api
+        .getUpdateStatus()
+        .then((st) => {
+          updateStatus.value = st;
+          setUpdEnabled(st.config.enabled);
+          setUpdAutoInstall(st.config.auto_install);
+          setUpdPrerelease(st.config.include_prerelease);
+          setUpdRepo(st.config.repo);
+          setUpdInterval(st.config.check_interval_hours);
+          setUpdMirror(st.config.mirror_prefix || '');
+          setUpdProxy(st.config.http_proxy || '');
+          setUpdToken('');
+          setUpdClearToken(false);
+        })
+        .catch(() => {});
     }
   }, [showSettings.value, tab]);
 
@@ -133,6 +198,78 @@ export function SettingsModal() {
     window.location.reload();
   }
 
+  async function onCheckUpdate() {
+    setUpdBusy(true);
+    try {
+      const st = await api.checkUpdate();
+      updateStatus.value = st;
+      if (st.update_available && st.latest) {
+        showToast(`发现新版本 v${st.latest.version}`);
+      } else {
+        showToast(`当前 v${st.current_version} 已是最新版本`);
+      }
+    } catch (err: any) {
+      showToast(err?.message || '检查更新失败', 'error');
+    } finally {
+      setUpdBusy(false);
+    }
+  }
+
+  async function onInstallUpdate() {
+    const st = updateStatus.value;
+    if (!st?.latest) return;
+    setUpdBusy(true);
+    try {
+      const next = await api.installUpdate(false);
+      updateStatus.value = next;
+      if (next.stage === 'restarting') {
+        showToast(`正在安装 v${st.latest.version} 并重启服务，请稍候...`);
+        watchForRestart(next.current_version);
+      } else if (next.stage === 'downloaded') {
+        showToast('已完成下载与 SHA-256 校验（非 QTS 宿主机，请手动在 App Center 安装）');
+      }
+    } catch (err: any) {
+      showToast(err?.message || '触发更新失败', 'error');
+    } finally {
+      setUpdBusy(false);
+    }
+  }
+
+  async function onSaveUpdateConfig(e: Event) {
+    e.preventDefault();
+    setUpdBusy(true);
+    try {
+      const next = await api.putUpdateConfig({
+        enabled: updEnabled,
+        auto_install: updAutoInstall,
+        include_prerelease: updPrerelease,
+        repo: updRepo.trim(),
+        check_interval_hours: Number(updInterval) || 6,
+        mirror_prefix: updMirror.trim(),
+        http_proxy: updProxy.trim(),
+        github_token: updToken.trim() || undefined,
+        clear_github_token: updClearToken,
+      });
+      updateStatus.value = next;
+      setUpdToken('');
+      setUpdClearToken(false);
+      showToast('GitHub 自动更新策略已保存');
+    } catch (err: any) {
+      showToast(err?.message || '保存更新配置失败', 'error');
+    } finally {
+      setUpdBusy(false);
+    }
+  }
+
+  const upd = updateStatus.value;
+  const updRunning =
+    updBusy ||
+    upd?.stage === 'checking' ||
+    upd?.stage === 'downloading' ||
+    upd?.stage === 'verifying' ||
+    upd?.stage === 'installing' ||
+    upd?.stage === 'restarting';
+
   return (
     <div
       class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55"
@@ -161,6 +298,7 @@ export function SettingsModal() {
               ['providers', '模型服务商'],
               ['roots', '白名单目录'],
               ['nas', 'NAS 概览'],
+              ['update', '版本更新'],
               ['appearance', '主题与账户'],
               ['audit', '安全审计链'],
             ] as Array<[Tab, string]>
@@ -169,13 +307,19 @@ export function SettingsModal() {
               key={k}
               type="button"
               onClick={() => setTab(k)}
-              class="px-3 py-1.5 rounded-lg cursor-pointer shrink-0"
+              class="px-3 py-1.5 rounded-lg cursor-pointer shrink-0 inline-flex items-center gap-1.5"
               style={{
                 background: tab === k ? 'var(--accent-soft)' : 'transparent',
                 color: tab === k ? 'var(--accent)' : 'var(--text-secondary)',
               }}
             >
-              {label}
+              <span>{label}</span>
+              {k === 'update' && upd?.update_available && (
+                <span
+                  class="inline-block w-1.5 h-1.5 rounded-full"
+                  style={{ background: 'var(--warn)' }}
+                />
+              )}
             </button>
           ))}
         </div>
@@ -427,6 +571,313 @@ export function SettingsModal() {
                   </div>
                 </>
               )}
+            </div>
+          )}
+
+          {tab === 'update' && (
+            <div class="space-y-4">
+              {/* Version & Action Card */}
+              <div
+                class="p-4 rounded-xl border space-y-3"
+                style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div class="text-sm font-semibold flex items-center gap-2">
+                      <span>当前版本 v{upd?.current_version || '0.1.0'}</span>
+                      {upd?.update_available && upd.latest ? (
+                        <span
+                          class="px-2 py-0.5 rounded-full text-[10px] font-medium"
+                          style={{ background: 'var(--warn-soft)', color: 'var(--warn)' }}
+                        >
+                          有新版 v{upd.latest.version}
+                        </span>
+                      ) : upd?.last_checked_at ? (
+                        <span
+                          class="px-2 py-0.5 rounded-full text-[10px]"
+                          style={{ background: 'var(--success-soft)', color: 'var(--success)' }}
+                        >
+                          已是最新
+                        </span>
+                      ) : null}
+                    </div>
+                    <div class="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                      {upd?.can_self_install
+                        ? `QTS 原地升级就绪（${upd.qpkg_root}），升级前自动备份二进制，健康检查失败自动回滚`
+                        : '当前为非 QTS 宿主机：支持检查、下载与 SHA-256 校验，安装需在 QNAP App Center 执行'}
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={updRunning}
+                      onClick={onCheckUpdate}
+                      class="px-3 py-1.5 rounded-lg border cursor-pointer disabled:opacity-50"
+                      style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    >
+                      {upd?.stage === 'checking' ? '检查中...' : '检查更新'}
+                    </button>
+                    {upd?.update_available && upd.latest && (
+                      <button
+                        type="button"
+                        disabled={updRunning}
+                        onClick={onInstallUpdate}
+                        class="px-3.5 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+                        style={{ background: 'var(--accent)', color: '#0b1120' }}
+                      >
+                        {upd.can_self_install ? `一键更新至 v${upd.latest.version}` : '下载并校验 QPKG'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live stage / progress bar */}
+                {upd && upd.stage !== 'idle' && (
+                  <div
+                    class="p-2.5 rounded-lg border space-y-1.5"
+                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div class="flex items-center justify-between text-[11px]">
+                      <span>{stageLabel(upd.stage)}</span>
+                      {(upd.stage === 'downloading' || upd.stage === 'verifying') && (
+                        <span class="font-mono">
+                          {upd.progress_pct}% ({formatBytes(upd.download_bytes)} / {formatBytes(upd.total_bytes)})
+                        </span>
+                      )}
+                    </div>
+                    {(upd.stage === 'downloading' ||
+                      upd.stage === 'verifying' ||
+                      upd.stage === 'installing' ||
+                      upd.stage === 'restarting') && (
+                      <div class="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-input)' }}>
+                        <div
+                          class="h-full transition-all"
+                          style={{
+                            width: `${upd.stage === 'downloading' ? Math.max(4, upd.progress_pct) : 100}%`,
+                            background: 'var(--accent)',
+                          }}
+                        />
+                      </div>
+                    )}
+                    {upd.stage === 'downloaded' && upd.downloaded_path && (
+                      <div class="font-mono text-[11px] break-all" style={{ color: 'var(--success)' }}>
+                        已校验保存至：{upd.downloaded_path}
+                      </div>
+                    )}
+                    {upd.error && (
+                      <div class="text-[11px]" style={{ color: 'var(--danger)' }}>
+                        {upd.error}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Last upgrade / rollback outcome */}
+                {upd?.last_install && (
+                  <div
+                    class="p-2.5 rounded-lg border text-[11px]"
+                    style={{
+                      background:
+                        upd.last_install.status === 'succeeded'
+                          ? 'var(--success-soft)'
+                          : 'var(--warn-soft)',
+                      borderColor:
+                        upd.last_install.status === 'succeeded'
+                          ? 'var(--success)'
+                          : 'var(--warn)',
+                    }}
+                  >
+                    <div class="font-medium">
+                      上次升级记录（v{upd.last_install.from_version} → v{upd.last_install.to_version}）：
+                      {upd.last_install.status === 'succeeded'
+                        ? '升级成功'
+                        : upd.last_install.status === 'rolled_back'
+                          ? '已自动回滚至旧版'
+                          : upd.last_install.status}
+                    </div>
+                    <div class="opacity-85 mt-0.5">
+                      {upd.last_install.message}（{upd.last_install.finished_at}）
+                    </div>
+                  </div>
+                )}
+
+                {/* Release details */}
+                {upd?.latest && (
+                  <div
+                    class="p-3 rounded-lg border space-y-1.5"
+                    style={{ background: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="font-medium">
+                        {upd.latest.name}
+                        {upd.latest.prerelease && (
+                          <span
+                            class="ml-1.5 px-1.5 py-0.5 rounded text-[10px]"
+                            style={{ background: 'var(--warn-soft)', color: 'var(--warn)' }}
+                          >
+                            Pre-release
+                          </span>
+                        )}
+                      </div>
+                      <a
+                        href={upd.latest.html_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="underline text-[11px]"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        在 GitHub 查看 ↗
+                      </a>
+                    </div>
+                    <div class="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      资产：{upd.latest.asset_name}（{formatBytes(upd.latest.asset_size)}）
+                      {upd.latest.checksum_url ? ' · 含 SHA256SUMS.txt 校验' : ''}
+                    </div>
+                    {upd.latest.body && (
+                      <pre
+                        class="whitespace-pre-wrap font-sans text-[11px] max-h-40 overflow-y-auto pt-1 border-t"
+                        style={{ color: 'var(--text-secondary)', borderColor: 'var(--border-subtle)' }}
+                      >
+                        {upd.latest.body}
+                      </pre>
+                    )}
+                  </div>
+                )}
+
+                <div class="flex flex-wrap justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <span>上次检查：{upd?.last_checked_at ? new Date(upd.last_checked_at).toLocaleString() : '尚未检查'}</span>
+                  <span>下次自动检查：{upd?.next_check_at ? new Date(upd.next_check_at).toLocaleString() : '已关闭'}</span>
+                </div>
+              </div>
+
+              {/* Policy Form */}
+              <form
+                onSubmit={onSaveUpdateConfig}
+                class="p-4 rounded-xl border space-y-3"
+                style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div class="font-medium">GitHub 自动更新策略</div>
+
+                <div class="space-y-2">
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={updEnabled}
+                      onChange={(e) => setUpdEnabled((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>开启后台定时检查更新（无新版时零写盘，保护 NAS 硬盘休眠）</span>
+                  </label>
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={updAutoInstall}
+                      onChange={(e) => setUpdAutoInstall((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>发现新版本后自动静默升级（仅在所有 Bot 空闲且非内存低压时执行）</span>
+                  </label>
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={updPrerelease}
+                      onChange={(e) => setUpdPrerelease((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>包含 GitHub Pre-release 预发布版本</span>
+                  </label>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <div class="mb-1" style={{ color: 'var(--text-secondary)' }}>GitHub 仓库（owner/repo）</div>
+                    <input
+                      type="text"
+                      required
+                      value={updRepo}
+                      onInput={(e) => setUpdRepo((e.target as HTMLInputElement).value)}
+                      placeholder="lubezhang/qnap-agent"
+                      class="w-full px-2.5 py-1.5 rounded-lg border font-mono outline-none"
+                      style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    />
+                  </div>
+                  <div>
+                    <div class="mb-1" style={{ color: 'var(--text-secondary)' }}>检查周期（1–168 小时）</div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={168}
+                      value={updInterval}
+                      onInput={(e) => setUpdInterval(Number((e.target as HTMLInputElement).value) || 6)}
+                      class="w-full px-2.5 py-1.5 rounded-lg border font-mono outline-none"
+                      style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    />
+                  </div>
+                  <div>
+                    <div class="mb-1" style={{ color: 'var(--text-secondary)' }}>下载加速镜像前缀（可选，仍强制 SHA-256 校验）</div>
+                    <input
+                      type="url"
+                      value={updMirror}
+                      onInput={(e) => setUpdMirror((e.target as HTMLInputElement).value)}
+                      placeholder="如 https://gh-proxy.com/"
+                      class="w-full px-2.5 py-1.5 rounded-lg border font-mono outline-none"
+                      style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    />
+                  </div>
+                  <div>
+                    <div class="mb-1" style={{ color: 'var(--text-secondary)' }}>HTTP / SOCKS5 代理（可选）</div>
+                    <input
+                      type="text"
+                      value={updProxy}
+                      onInput={(e) => setUpdProxy((e.target as HTMLInputElement).value)}
+                      placeholder="如 http://192.168.1.2:7890"
+                      class="w-full px-2.5 py-1.5 rounded-lg border font-mono outline-none"
+                      style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    />
+                  </div>
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between">
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      GitHub Token（可选，提高 API 限额或访问私有库；加密存 vault.bin）
+                    </span>
+                    {upd?.config.has_github_token && (
+                      <span
+                        class="px-1.5 py-0.5 rounded text-[10px]"
+                        style={{ background: 'var(--success-soft)', color: 'var(--success)' }}
+                      >
+                        已配置 Token
+                      </span>
+                    )}
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <input
+                      type="password"
+                      value={updToken}
+                      onInput={(e) => setUpdToken((e.target as HTMLInputElement).value)}
+                      placeholder={upd?.config.has_github_token ? '留空保留现有 Token，输入新值可覆盖' : 'ghp_...（只写不回显）'}
+                      class="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border outline-none"
+                      style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    />
+                    {upd?.config.has_github_token && (
+                      <label class="inline-flex items-center gap-1 cursor-pointer text-[11px]">
+                        <input
+                          type="checkbox"
+                          checked={updClearToken}
+                          onChange={(e) => setUpdClearToken((e.target as HTMLInputElement).checked)}
+                        />
+                        <span>清除</span>
+                      </label>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={updBusy}
+                      class="px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+                      style={{ background: 'var(--accent)', color: '#0b1120' }}
+                    >
+                      保存配置
+                    </button>
+                  </div>
+                </div>
+              </form>
             </div>
           )}
 

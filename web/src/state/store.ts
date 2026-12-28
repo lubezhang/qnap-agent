@@ -10,6 +10,7 @@ import type {
   Thread,
   ToolSpec,
   UndoEntry,
+  UpdateStatus,
 } from '../types';
 
 export const authState = signal<{
@@ -19,6 +20,7 @@ export const authState = signal<{
 }>({ checked: false, initialized: false, authenticated: false });
 
 export const appVersion = signal<string>('0.1.0');
+export const updateStatus = signal<UpdateStatus | null>(null);
 export const providers = signal<ProviderRecord[]>([]);
 export const bots = signal<BotProfile[]>([]);
 export const rooms = signal<Room[]>([]);
@@ -41,12 +43,49 @@ export const toastMessage = signal<{ text: string; kind: 'info' | 'error' | 'war
 
 // UI overlays
 export const showSettings = signal<boolean>(false);
+export const settingsTab = signal<'providers' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit'>('providers');
 export const showUndoDrawer = signal<boolean>(false);
 export const mobileLeftOpen = signal<boolean>(false);
 export const mobileRightOpen = signal<boolean>(false);
 
 let sseSource: EventSource | null = null;
 let lastEventSeq = 0;
+let restartWatchTimer: number | null = null;
+
+export function openSettings(
+  tab: 'providers' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit' = 'providers',
+) {
+  settingsTab.value = tab;
+  showSettings.value = true;
+}
+
+export function watchForRestart(previousVersion: string) {
+  if (restartWatchTimer !== null) return;
+  let attempts = 0;
+  restartWatchTimer = window.setInterval(async () => {
+    attempts += 1;
+    if (attempts > 30) {
+      if (restartWatchTimer !== null) {
+        window.clearInterval(restartWatchTimer);
+        restartWatchTimer = null;
+      }
+      return;
+    }
+    try {
+      const h = await api.health();
+      if (h.ok && (h.version !== previousVersion || attempts >= 6)) {
+        if (restartWatchTimer !== null) {
+          window.clearInterval(restartWatchTimer);
+          restartWatchTimer = null;
+        }
+        showToast(`QnapAgent v${h.version} 已重启就绪，正在刷新页面...`);
+        window.setTimeout(() => window.location.reload(), 1200);
+      }
+    } catch {
+      // Server is restarting; keep polling lightly until it comes back
+    }
+  }, 2000);
+}
 
 export const activeThread = computed(() =>
   threads.value.find((t) => t.id === activeThreadId.value) ?? null,
@@ -111,6 +150,7 @@ export async function checkAuthAndBoot() {
 export async function loadBootstrap() {
   const data = await api.bootstrap();
   if (data.version) appVersion.value = data.version;
+  if (data.update_status !== undefined) updateStatus.value = data.update_status ?? null;
   providers.value = data.providers;
   bots.value = data.bots;
   rooms.value = data.rooms;
@@ -187,6 +227,7 @@ export function connectSse() {
     'request.resolved',
     'undo.recorded',
     'memory.updated',
+    'update.status',
     'resync_required',
   ];
 
@@ -313,6 +354,16 @@ function reduceRuntimeEvent(type: string, ev: any) {
     }
     case 'memory.updated': {
       memoryRevision.value = memoryRevision.value + 1;
+      break;
+    }
+    case 'update.status': {
+      const next = payload as UpdateStatus;
+      if (next && typeof next.current_version === 'string') {
+        updateStatus.value = next;
+        if (next.stage === 'restarting') {
+          watchForRestart(next.current_version);
+        }
+      }
       break;
     }
   }

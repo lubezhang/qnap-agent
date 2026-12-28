@@ -5,13 +5,14 @@ import {
   appVersion,
   bots,
   loadBootstrap,
+  openSettings,
   rooms,
   selectThread,
-  showSettings,
   showToast,
   showUndoDrawer,
   threads,
   undoEntries,
+  updateStatus,
 } from '../state/store';
 import type { RoutingMode } from '../types';
 
@@ -93,13 +94,23 @@ export function Sidebar() {
           <span class="text-lg">🧭</span>
           <span class="font-semibold text-sm tracking-wide">QnapAgent</span>
         </div>
-        <span
-          class="text-[10px] px-1.5 py-0.5 rounded font-mono"
-          style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-          title={`QnapAgent v${appVersion.value}`}
+        <button
+          type="button"
+          onClick={() => openSettings('update')}
+          class="text-[10px] px-1.5 py-0.5 rounded font-mono flex items-center gap-1 cursor-pointer transition"
+          style={{
+            background: updateStatus.value?.update_available ? 'var(--warn-soft)' : 'var(--accent-soft)',
+            color: updateStatus.value?.update_available ? 'var(--warn)' : 'var(--accent)',
+          }}
+          title={
+            updateStatus.value?.update_available && updateStatus.value.latest
+              ? `发现新版本 v${updateStatus.value.latest.version}，点击前往更新`
+              : `QnapAgent v${appVersion.value}（点击检查更新）`
+          }
         >
-          v{appVersion.value}
-        </span>
+          <span>v{appVersion.value}</span>
+          {updateStatus.value?.update_available && <span>↑ 有新版</span>}
+        </button>
       </div>
 
       <div class="flex-1 overflow-y-auto px-3 py-3 space-y-5">
@@ -330,7 +341,7 @@ export function Sidebar() {
         </button>
         <button
           type="button"
-          onClick={() => (showSettings.value = true)}
+          onClick={() => openSettings('providers')}
           class="py-2 px-3 rounded-lg border text-xs cursor-pointer"
           style={{
             background: 'var(--bg-card)',

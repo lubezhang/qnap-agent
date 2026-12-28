@@ -9,6 +9,7 @@ use crate::orchestrator::safety_floor::{validate_outbound_url, validate_whitelis
 use crate::routes::{AppState, SESSION_COOKIE_NAME, extract_token};
 use crate::storage::{auth, core_repo, messages_repo};
 use crate::tools::nas_sys;
+use crate::updater::UpdateConfigInput;
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -185,6 +186,10 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
                 obj.insert(
                     "tools".into(),
                     serde_json::to_value(state.tools.all_specs()).unwrap_or(json!([])),
+                );
+                obj.insert(
+                    "update_status".into(),
+                    serde_json::to_value(state.updater.status()).unwrap_or(Value::Null),
                 );
                 obj.insert("latest_seq".into(), json!(state.bus.latest_seq()));
             }
@@ -1177,5 +1182,45 @@ pub async fn revert_undo(
     match state.undo.revert(&undo_id, "owner") {
         Ok(entry) => Json(entry).into_response(),
         Err(e) => json_err(StatusCode::CONFLICT, e.to_string()),
+    }
+}
+
+// --- GitHub Auto-Updater ---
+
+pub async fn get_update_status(State(state): State<AppState>) -> Response {
+    Json(state.updater.status()).into_response()
+}
+
+pub async fn put_update_config(
+    State(state): State<AppState>,
+    Json(input): Json<UpdateConfigInput>,
+) -> Response {
+    match state.updater.update_config(input) {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn check_update(State(state): State<AppState>) -> Response {
+    match state.updater.check_now(true).await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct InstallUpdateInput {
+    #[serde(default)]
+    pub force: bool,
+}
+
+pub async fn install_update(
+    State(state): State<AppState>,
+    body: Option<Json<InstallUpdateInput>>,
+) -> Response {
+    let force = body.map(|b| b.0.force).unwrap_or(false);
+    match state.updater.install_now(force, "owner").await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

@@ -49,6 +49,7 @@ fn main() -> Result<()> {
         let _ckpt_handle = handles.state.storage.spawn_checkpoint_worker();
         let _delta_handle = handles.state.bus.spawn_delta_flusher();
         let _pressure_handle = handles.state.pressure.spawn_sampler();
+        let _updater_handle = handles.state.updater.spawn_worker();
 
         let router = build_router(handles.state.clone());
         let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port)

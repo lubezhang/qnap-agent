@@ -11,6 +11,7 @@ use crate::orchestrator::runtime::RuntimeEngine;
 use crate::orchestrator::undo::UndoManager;
 use crate::storage::{Storage, auth};
 use crate::tools::ToolRegistry;
+use crate::updater::UpdaterService;
 use crate::web;
 use axum::Router;
 use axum::extract::{Request, State};
@@ -37,6 +38,7 @@ pub struct AppState {
     pub undo: Arc<UndoManager>,
     pub bus: Arc<EventBus>,
     pub pressure: Arc<PressureMonitor>,
+    pub updater: Arc<UpdaterService>,
     pub runtime: Arc<RuntimeEngine>,
 }
 
@@ -88,6 +90,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/requests/{req_id}/respond", post(handlers::respond_request))
         .route("/api/undo", get(handlers::list_undo))
         .route("/api/undo/{undo_id}/revert", post(handlers::revert_undo))
+        // GitHub Auto-Updater
+        .route("/api/update/status", get(handlers::get_update_status))
+        .route("/api/update/config", put(handlers::put_update_config))
+        .route("/api/update/check", post(handlers::check_update))
+        .route("/api/update/install", post(handlers::install_update))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     // SSE route MUST be excluded from gzip compression (dev-guide rule 1 & 4)

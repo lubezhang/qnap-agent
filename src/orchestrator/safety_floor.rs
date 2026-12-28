@@ -156,6 +156,7 @@ pub fn check_sensitive_path(path: &Path, data_dir: &Path) -> Result<()> {
             || fname == ".vault.key"
             || norm.starts_with(norm_data.join("memory-journal"))
             || norm.starts_with(norm_data.join("db"))
+            || norm.starts_with(norm_data.join("updates"))
         {
             bail!("403: Safety Floor 禁止工具触碰核心凭据、日记或数据库路径: {}", norm.display());
         }

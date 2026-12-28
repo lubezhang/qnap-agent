@@ -1,6 +1,8 @@
 /// Unified build version: injected by GitHub Actions via `QNAP_AGENT_BUILD_VERSION`,
 /// falling back to `Cargo.toml`'s `version` during local builds.
 pub const APP_VERSION: &str = env!("APP_VERSION");
+/// Default GitHub `owner/repo` slug used by the built-in auto-updater.
+pub const APP_GITHUB_REPO: &str = env!("APP_GITHUB_REPO");
 
 pub mod adapters;
 pub mod config;
@@ -9,6 +11,7 @@ pub mod orchestrator;
 pub mod routes;
 pub mod storage;
 pub mod tools;
+pub mod updater;
 pub mod web;
 
 use crate::adapters::llm::{HttpLlmGateway, LlmGateway};
@@ -24,6 +27,7 @@ use crate::orchestrator::undo::UndoManager;
 use crate::routes::AppState;
 use crate::storage::{Storage, auth};
 use crate::tools::ToolRegistry;
+use crate::updater::UpdaterService;
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -64,6 +68,13 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
     );
     let tools = ToolRegistry::with_stage1_tools();
     let pressure = PressureMonitor::new();
+    let updater = UpdaterService::new(
+        cfg.clone(),
+        Arc::clone(&storage),
+        Arc::clone(&vault),
+        Arc::clone(&bus),
+        Arc::clone(&pressure),
+    );
     let runtime = RuntimeEngine::new(
         cfg.clone(),
         Arc::clone(&storage),
@@ -94,6 +105,7 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
             undo,
             bus,
             pressure,
+            updater,
             runtime,
         },
         pairing_code,

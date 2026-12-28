@@ -1,0 +1,358 @@
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::routing::get;
+use http_body_util::BodyExt;
+use qnap_agent::compose_app;
+use qnap_agent::config::AppConfig;
+use qnap_agent::routes::build_router;
+use qnap_agent::storage::core_repo;
+use qnap_agent::updater::{ApplyScriptParams, render_apply_script};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+async fn req_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = if let Some(val) = body {
+        b.header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(val.to_string()))
+            .unwrap()
+    } else {
+        b.body(Body::empty()).unwrap()
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    (status, val)
+}
+
+async fn start_mock_github(
+    qpkg_bytes: Vec<u8>,
+    checksum_body: String,
+    expected_token: Option<String>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let qpkg = Arc::new(qpkg_bytes);
+    let sums = Arc::new(checksum_body);
+    let base_clone = base.clone();
+    let tok_arc = Arc::new(expected_token);
+
+    let mock_router = Router::new()
+        .route(
+            "/repos/lubezhang/qnap-agent/releases/latest",
+            get({
+                let base_url = base_clone.clone();
+                let qpkg_len = qpkg.len() as u64;
+                let tok_check = Arc::clone(&tok_arc);
+                move |headers: HeaderMap| {
+                    let base_url = base_url.clone();
+                    let tok_check = Arc::clone(&tok_check);
+                    async move {
+                        if let Some(exp) = tok_check.as_ref() {
+                            let auth = headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            if auth != format!("Bearer {exp}") {
+                                return (StatusCode::UNAUTHORIZED, axum::Json(json!({ "message": "bad token" })));
+                            }
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "tag_name": "v9.9.9",
+                                "name": "QnapAgent v9.9.9",
+                                "body": "### 更新内容\n- 新增 GitHub 自动更新闭环",
+                                "html_url": "https://github.com/lubezhang/qnap-agent/releases/tag/v9.9.9",
+                                "published_at": "2026-12-28T10:00:00Z",
+                                "draft": false,
+                                "prerelease": false,
+                                "assets": [
+                                    {
+                                        "name": "QnapAgent_9.9.9_arm_64.qpkg",
+                                        "browser_download_url": format!("{base_url}/download/QnapAgent_9.9.9_arm_64.qpkg"),
+                                        "size": qpkg_len
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "browser_download_url": format!("{base_url}/download/SHA256SUMS.txt"),
+                                        "size": 128
+                                    }
+                                ]
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/download/QnapAgent_9.9.9_arm_64.qpkg",
+            get({
+                let qpkg = Arc::clone(&qpkg);
+                move || {
+                    let bytes = (*qpkg).clone();
+                    async move { (StatusCode::OK, bytes) }
+                }
+            }),
+        )
+        .route(
+            "/download/SHA256SUMS.txt",
+            get({
+                let sums = Arc::clone(&sums);
+                move || {
+                    let body = (*sums).clone();
+                    async move { (StatusCode::OK, body) }
+                }
+            }),
+        );
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    (base, handle)
+}
+
+#[tokio::test]
+async fn github_updater_end_to_end_check_download_verify_and_audit() {
+    let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base_tmp).unwrap();
+    let dir = tempfile::tempdir_in(&base_tmp).unwrap();
+    let cfg = AppConfig::new(dir.path().join("data"), "127.0.0.1".into(), 0).unwrap();
+
+    let handles = compose_app(cfg.clone(), None).unwrap();
+    let pair_code = handles.pairing_code.clone().unwrap();
+    let app = build_router(handles.state.clone());
+
+    // Unauthenticated access rejected
+    let (st, _) = req_json(&app, Method::GET, "/api/update/status", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Pair admin
+    let (st, body) = req_json(
+        &app,
+        Method::POST,
+        "/api/auth/pair",
+        None,
+        Some(json!({ "pairing_code": pair_code, "password": "AdminPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = body["token"].as_str().unwrap().to_string();
+
+    // Build synthetic QPKG with valid QNAPQPKG footer and real SHA-256
+    let mut fake_qpkg = vec![b'A'; 4096];
+    fake_qpkg.extend_from_slice(b"QNAPQPKG  9.9.9\0\0\0\0");
+    let digest = hex::encode(Sha256::digest(&fake_qpkg));
+    let sums_txt = format!("{digest}  QnapAgent_9.9.9_arm_64.qpkg\n");
+    let gh_secret = "ghp_superSecretTestToken1234567890";
+
+    let (mock_base, mock_srv) = start_mock_github(fake_qpkg, sums_txt, Some(gh_secret.into())).await;
+
+    // Configure updater with mock API base & encrypted GitHub token
+    let (st, cfg_res) = req_json(
+        &app,
+        Method::PUT,
+        "/api/update/config",
+        Some(&token),
+        Some(json!({
+            "enabled": true,
+            "auto_install": false,
+            "repo": "lubezhang/qnap-agent",
+            "check_interval_hours": 12,
+            "api_base_url": mock_base,
+            "github_token": gh_secret,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "put_update_config failed: {cfg_res}");
+    assert_eq!(cfg_res["config"]["has_github_token"], true);
+    assert!(!cfg_res.to_string().contains(gh_secret), "token must never be echoed back");
+
+    // Check update
+    let (st, chk) = req_json(&app, Method::POST, "/api/update/check", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK, "check_update failed: {chk}");
+    assert_eq!(chk["update_available"], true);
+    assert_eq!(chk["latest"]["version"], "9.9.9");
+    assert_eq!(chk["latest"]["asset_name"], "QnapAgent_9.9.9_arm_64.qpkg");
+
+    // Download & verify (non-QTS host ends cleanly in `downloaded` stage)
+    let (st, inst) = req_json(
+        &app,
+        Method::POST,
+        "/api/update/install",
+        Some(&token),
+        Some(json!({ "force": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "install_update failed: {inst}");
+    assert_eq!(inst["stage"], "downloaded");
+    let saved_path = PathBuf::from(inst["downloaded_path"].as_str().unwrap());
+    assert!(saved_path.exists());
+    assert!(saved_path.starts_with(cfg.updates_dir()));
+
+    // Verify audit hash chain integrity
+    let chain_ok = handles
+        .state
+        .storage
+        .with_core_read(core_repo::verify_audit_chain)
+        .unwrap();
+    assert!(chain_ok);
+
+    mock_srv.abort();
+}
+
+#[tokio::test]
+async fn updater_rejects_tampered_sha256_and_missing_magic() {
+    let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base_tmp).unwrap();
+    let dir = tempfile::tempdir_in(&base_tmp).unwrap();
+    let cfg = AppConfig::new(dir.path().join("data"), "127.0.0.1".into(), 0).unwrap();
+
+    let handles = compose_app(cfg.clone(), None).unwrap();
+    let pair_code = handles.pairing_code.clone().unwrap();
+    let app = build_router(handles.state.clone());
+
+    let (_, body) = req_json(
+        &app,
+        Method::POST,
+        "/api/auth/pair",
+        None,
+        Some(json!({ "pairing_code": pair_code, "password": "AdminPassword123!" })),
+    )
+    .await;
+    let token = body["token"].as_str().unwrap().to_string();
+
+    // Case 1: valid QNAPQPKG footer, wrong SHA-256
+    let mut fake_qpkg = vec![b'B'; 512];
+    fake_qpkg.extend_from_slice(b"QNAPQPKG  9.9.9");
+    let wrong_sums = format!("{}  QnapAgent_9.9.9_arm_64.qpkg\n", "0".repeat(64));
+    let (mock_base, mock_srv) = start_mock_github(fake_qpkg, wrong_sums, None).await;
+
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        "/api/update/config",
+        Some(&token),
+        Some(json!({ "api_base_url": mock_base })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, err) = req_json(&app, Method::POST, "/api/update/install", Some(&token), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(err["error"].as_str().unwrap().contains("SHA-256"));
+    assert!(!cfg.updates_dir().join("QnapAgent_9.9.9_arm_64.qpkg").exists());
+    mock_srv.abort();
+
+    // Case 2: HTML error page masquerading as .qpkg (missing QNAPQPKG footer)
+    let html_fake = b"<html><body>502 Bad Gateway from mirror</body></html>".repeat(4);
+    let html_digest = hex::encode(Sha256::digest(&html_fake));
+    let html_sums = format!("{html_digest}  QnapAgent_9.9.9_arm_64.qpkg\n");
+    let (mock_base2, mock_srv2) = start_mock_github(html_fake, html_sums, None).await;
+
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        "/api/update/config",
+        Some(&token),
+        Some(json!({ "api_base_url": mock_base2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = req_json(&app, Method::POST, "/api/update/check", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, err2) = req_json(&app, Method::POST, "/api/update/install", Some(&token), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(err2["error"].as_str().unwrap().contains("QNAPQPKG"));
+    mock_srv2.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_script_rolls_back_previous_binary_on_installer_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base_tmp).unwrap();
+    let dir = tempfile::tempdir_in(&base_tmp).unwrap();
+    let root = dir.path().join("qpkg_root");
+    let data = root.join("data");
+    let updates = data.join("updates");
+    let logs = data.join("logs");
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::create_dir_all(&logs).unwrap();
+
+    // Seed original binary and mock QnapAgent.sh
+    let bin_path = root.join("qnap-agent");
+    std::fs::write(&bin_path, b"OLD_BINARY_CONTENT").unwrap();
+    std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let svc_path = root.join("QnapAgent.sh");
+    let marker = data.join("service-actions.log");
+    std::fs::write(
+        &svc_path,
+        format!("#!/bin/sh\necho \"$1\" >> '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&svc_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Create a failing QPKG installer that corrupts the binary before failing
+    let bad_qpkg = updates.join("QnapAgent_9.9.9_arm_64.qpkg");
+    std::fs::write(
+        &bad_qpkg,
+        format!("#!/bin/sh\necho CORRUPTED > '{}'\nexit 42\n", bin_path.display()),
+    )
+    .unwrap();
+
+    let result_file = updates.join("last-result.json");
+    let script = render_apply_script(&ApplyScriptParams {
+        qpkg_root: root.clone(),
+        data_dir: data.clone(),
+        updates_dir: updates.clone(),
+        qpkg_file: bad_qpkg,
+        log_file: logs.join("updater.log"),
+        result_file: result_file.clone(),
+        from_version: "0.1.0".into(),
+        to_version: "9.9.9".into(),
+        port: 8630,
+    });
+    let helper = updates.join("apply-update.sh");
+    std::fs::write(&helper, script).unwrap();
+
+    let out = std::process::Command::new("/bin/sh")
+        .arg(&helper)
+        .output()
+        .expect("run apply-update.sh");
+    assert!(!out.status.success(), "failing installer should exit non-zero after rollback");
+
+    // Previous binary MUST be restored verbatim
+    let restored = std::fs::read(&bin_path).unwrap();
+    assert_eq!(restored, b"OLD_BINARY_CONTENT");
+
+    // Service must have been started again on rollback
+    let actions = std::fs::read_to_string(&marker).unwrap();
+    assert!(actions.contains("start"), "expected service restart on rollback, got: {actions}");
+
+    // Result JSON must record rolled_back status
+    let res_json: Value = serde_json::from_str(&std::fs::read_to_string(&result_file).unwrap()).unwrap();
+    assert_eq!(res_json["status"], "rolled_back");
+    assert_eq!(res_json["from_version"], "0.1.0");
+    assert_eq!(res_json["to_version"], "9.9.9");
+}
