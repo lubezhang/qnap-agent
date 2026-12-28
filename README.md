@@ -46,7 +46,7 @@ SSH 下手动管理插件服务（与 App Center 启停一致）：
 插件版本号严格采用标准三段式 **`x.y.z`**，由 GitHub Actions 构建流水线（`.github/workflows/build-qpkg.yml`）统一生成并同步写入二进制与 QPKG 清单（`QPKG_VER`），无需手工同步多处文件：
 
 - **正式发版**：推送三段式 `vx.y.z` Git Tag（如 `git tag v0.1.0 && git push origin v0.1.0`），自动产出 `QPKG_VER=0.1.0` 的 `.qpkg` 并创建 GitHub Release（附 `SHA256SUMS.txt`）。
-- **日常测试构建**：推送 `main` 自动取 `Cargo.toml` 的 `MAJOR.MINOR` 与构建号拼接为 `MAJOR.MINOR.<run_number>`（如 `0.1.4`，标准三段式且递增，可直接覆盖安装测试）；也可在 Actions 页面通过 `workflow_dispatch` 手动指定 `x.y.z` 版本号。
+- **日常自动发版**：推送 `main` 自动取 `Cargo.toml` 的 `MAJOR.MINOR` 与构建号拼接为 `MAJOR.MINOR.<run_number>`（如 `0.1.8`，标准三段式且递增），并自动发布 `v0.1.<run_number>` GitHub Release（附 `.qpkg` 与 `SHA256SUMS.txt`），NAS 插件自动更新可直接检测并覆盖升级；也可在 Actions 页面通过 `workflow_dispatch` 手动指定 `x.y.z` 版本号发版。
 
 ### 本地开发与测试
 
