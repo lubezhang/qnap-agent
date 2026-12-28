@@ -7,8 +7,8 @@ BIN_PATH="${BIN_PATH:-/work/target/aarch64-unknown-linux-musl/release/qnap-agent
 OUT_DIR="${OUT_DIR:-/work/dist-qpkg}"
 
 apk add --no-cache \
-  bash git tar gzip coreutils diffutils rsync findutils sed gawk \
-  python3 py3-pillow librsvg
+  bash git tar gzip xz file coreutils diffutils rsync findutils sed gawk \
+  python3 py3-pillow rsvg-convert
 
 # Ensure hardcoded paths expected by QNAP QDK qbuild exist on Alpine
 for pair in \

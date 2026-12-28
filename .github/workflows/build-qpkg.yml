@@ -15,6 +15,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -133,6 +137,7 @@ jobs:
             -v "$PWD:/work" \
             -e CARGO_HOME=/work/.cargo-cache \
             -e QNAP_AGENT_BUILD_VERSION="$APP_VERSION" \
+            -e QNAP_AGENT_GITHUB_REPO="${{ github.repository }}" \
             -w /work \
             rust:1.96-alpine sh -c "
               apk add --no-cache musl-dev gcc perl make file &&
