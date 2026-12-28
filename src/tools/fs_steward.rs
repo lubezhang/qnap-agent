@@ -500,7 +500,9 @@ mod tests {
     use std::sync::Arc;
 
     fn mk_ctx(share_root: &Path) -> (tempfile::TempDir, ToolContext) {
-        let dir = tempfile::tempdir().unwrap();
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::tempdir_in(&base).unwrap();
         let cfg = AppConfig::new(dir.path().join("data"), "127.0.0.1".into(), 8630).unwrap();
         let storage = Storage::open(&cfg).unwrap();
         let vault = Arc::new(VaultSandbox::open(&cfg).unwrap());
@@ -554,7 +556,9 @@ mod tests {
 
     #[tokio::test]
     async fn filters_noise_redacts_preview_moves_and_dedups() {
-        let share_dir = tempfile::tempdir().unwrap();
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let share_dir = tempfile::tempdir_in(&base).unwrap();
         let share = share_dir.path();
         std::fs::create_dir_all(share.join(".@__thumb")).unwrap();
         std::fs::create_dir_all(share.join("@Recycle")).unwrap();

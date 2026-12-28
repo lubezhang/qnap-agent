@@ -213,7 +213,9 @@ mod tests {
 
     #[test]
     fn rejects_forbidden_mounts_and_symlink_escapes() {
-        let tmp = tempfile::tempdir().unwrap();
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::tempdir_in(&base).unwrap();
         let data_dir = tmp.path().join("agent-data");
         let share_dir = tmp.path().join("share-media");
         std::fs::create_dir_all(&data_dir).unwrap();

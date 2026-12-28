@@ -124,7 +124,9 @@ async fn req_json(
 
 #[tokio::test]
 async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
-    let tmp = tempfile::tempdir().unwrap();
+    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let tmp = tempfile::tempdir_in(&base).unwrap();
     let data_dir = tmp.path().join("agent-data");
     let share_dir = tmp.path().join("share-docs");
     std::fs::create_dir_all(&share_dir).unwrap();
