@@ -46,11 +46,11 @@
 
 - **本地研发与打包速查**：
   - 本地启动：`pnpm --dir web build && cargo run -- --data-dir ./data --port 8630`
-  - **版本号与 GitHub Actions 联动规则**（杜绝多处手动同步漂移）：
-    - 流水线 `.github/workflows/build-qpkg.yml` 自动解析唯一版本号并同时注入 Rust 编译期（`QNAP_AGENT_BUILD_VERSION` → `build.rs` → `APP_VERSION`，覆盖 `/health`、`/api/bootstrap`、Web 侧边栏、`--version` 与 `User-Agent`）以及暂存 `qpkg.cfg` 的 `QPKG_VER`：
-      1. **正式/预发布版本**：推送 `v*` Git Tag（如 `git tag v0.2.0 && git push origin v0.2.0`）→ 版本号自动取 `0.2.0`，并自动发布 GitHub Release 上传 `.qpkg` 与 `SHA256SUMS.txt`；
-      2. **手动指定构建**：在 GitHub Actions 触发 `workflow_dispatch` 并填写 `version` 输入项；
-      3. **分支/PR 持续构建**：读取 `Cargo.toml` 基础版本自动生成 `<base>.<run_number>`（如 `0.1.0.2`，满足 QDK `QPKG_VER <= 10` 字符尾标硬限制且单调递增，便于直接在 TS-428 App Center 覆盖安装测试）；
+  - **版本号与 GitHub Actions 联动规则**（严格三段式 `x.y.z`，杜绝多处手动同步漂移）：
+    - 流水线 `.github/workflows/build-qpkg.yml` 自动解析唯一三段式版本号（强校验 `^[0-9]+\.[0-9]+\.[0-9]+$` 且 `<= 10` 字符）并同时注入 Rust 编译期（`QNAP_AGENT_BUILD_VERSION` → `build.rs` → `APP_VERSION`，覆盖 `/health`、`/api/bootstrap`、Web 侧边栏、`--version` 与 `User-Agent`）以及暂存 `qpkg.cfg` 的 `QPKG_VER`：
+      1. **正式发版**：推送三段式 `vx.y.z` Git Tag（如 `git tag v0.2.0 && git push origin v0.2.0`）→ 版本号自动取 `0.2.0`，并自动发布 GitHub Release 上传 `.qpkg` 与 `SHA256SUMS.txt`；
+      2. **手动指定构建**：在 GitHub Actions 触发 `workflow_dispatch` 并填写三段式 `version` 输入项（如 `0.1.5`）；
+      3. **分支/PR 持续构建**：取 `Cargo.toml` 主次版本 `MAJOR.MINOR` 与构建序号自动生成 `MAJOR.MINOR.<run_number>`（如 `0.1.4`，标准三段式且单调递增，便于直接在 TS-428 App Center 覆盖安装测试）；
       4. **本地编译**：未设置 `QNAP_AGENT_BUILD_VERSION` 时自动回退为 `Cargo.toml` 的 `version`。
   - CI 自动打包：使用 GitHub Actions 原生 **`ubuntu-24.04-arm`** Runner：`node:22-alpine` 构建前端 → `rust:1.96-alpine` 静态编译 `aarch64-unknown-linux-musl` 并用 `file` 断言静态链接 → `alpine:3.20` + 官方 QNAP **QDK2 (`qbuild`)** 打包校验并生成 `SHA256SUMS.txt`（细节见[系统架构第 11 节](../architecture/system-architecture.md#11-qpkg-部署规格cicd-流水线与资源预算)）。
 - **排错原则**：修改前先核实真实数据源、调用链与归属层，在根因层修复问题，严禁通过硬编码或兜底展示掩盖上游缺陷。

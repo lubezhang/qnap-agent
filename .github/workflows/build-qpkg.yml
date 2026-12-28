@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Optional version override (max 10 chars for QDK, e.g. 0.1.1 or v0.2.0-rc1)"
+        description: "Optional version override in strict 3-part x.y.z format (e.g. 0.1.1 or v0.2.0)"
         required: false
         type: string
 
@@ -76,7 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve unified plugin version (QDK <= 10 chars)
+      - name: Resolve unified plugin version (strict 3-part x.y.z)
         id: ver
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
@@ -88,11 +88,12 @@ jobs:
             VER="${GITHUB_REF_NAME#v}"
           else
             BASE="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-            VER="${BASE}.${GITHUB_RUN_NUMBER}"
+            MAJOR_MINOR="$(echo "$BASE" | awk -F. '{print $1 "." $2}')"
+            VER="${MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
           fi
 
-          if ! echo "$VER" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._-]*$'; then
-            echo "ERROR: Invalid QPKG version format: $VER"
+          if ! echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "ERROR: Version must follow strict 3-part semver x.y.z, got: $VER"
             exit 1
           fi
           if [ "${#VER}" -gt 10 ]; then
