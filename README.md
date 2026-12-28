@@ -45,7 +45,7 @@ SSH 下手动管理插件服务（与 App Center 启停一致）：
 插件版本号由 GitHub Actions 构建流水线（`.github/workflows/build-qpkg.yml`）统一生成并同步写入二进制与 QPKG 清单（`QPKG_VER`），无需手工同步多处文件：
 
 - **正式发版**：推送 `v*` Git Tag（如 `git tag v0.1.0 && git push origin v0.1.0`），自动产出 `QPKG_VER=0.1.0` 的 `.qpkg` 并创建 GitHub Release（附 `SHA256SUMS.txt`）。
-- **日常测试构建**：推送 `main` 自动生成 `<Cargo.toml version>-dev.<run_number>.<short_sha>`，版本号递增可直接覆盖安装测试；也可在 Actions 页面通过 `workflow_dispatch` 手动指定版本号。
+- **日常测试构建**：推送 `main` 自动生成 `<Cargo.toml version>.<run_number>`（严格满足 QDK `<= 10` 字符上限，版本号递增可直接覆盖安装测试）；也可在 Actions 页面通过 `workflow_dispatch` 手动指定版本号。
 
 ### 本地开发与测试
 

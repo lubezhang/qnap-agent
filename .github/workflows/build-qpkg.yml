@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Optional override version (e.g. 0.1.1 or v0.2.0-rc1). Leave empty to derive from Git Tag or Cargo.toml."
+        description: "Optional version override (max 10 chars for QDK, e.g. 0.1.1 or v0.2.0-rc1)"
         required: false
         type: string
 
@@ -29,6 +29,7 @@ jobs:
         run: |
           sh -n .github/qpkg/shared/QnapAgent.sh
           sh -n .github/qpkg/package_routines
+          sh -n .github/qpkg/pack-qpkg.sh
 
       - name: Setup Node 22 & pnpm
         uses: actions/setup-node@v4
@@ -75,10 +76,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve unified plugin version
+      - name: Resolve unified plugin version (QDK <= 10 chars)
         id: ver
         env:
-          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           set -euo pipefail
           if [ -n "${INPUT_VERSION}" ]; then
@@ -87,12 +88,15 @@ jobs:
             VER="${GITHUB_REF_NAME#v}"
           else
             BASE="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-            SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
-            VER="${BASE}-dev.${GITHUB_RUN_NUMBER}.${SHORT_SHA}"
+            VER="${BASE}.${GITHUB_RUN_NUMBER}"
           fi
 
           if ! echo "$VER" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._-]*$'; then
             echo "ERROR: Invalid QPKG version format: $VER"
+            exit 1
+          fi
+          if [ "${#VER}" -gt 10 ]; then
+            echo "ERROR: QPKG_VER exceeds QDK 10-char footer limit: $VER (${#VER} chars)"
             exit 1
           fi
 
@@ -122,15 +126,17 @@ jobs:
           APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           mkdir -p .cargo-cache
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
           docker run --rm \
             -v "$PWD:/work" \
-            -v "$PWD/.cargo-cache:/usr/local/cargo/registry_cache" \
             -e CARGO_HOME=/work/.cargo-cache \
             -e QNAP_AGENT_BUILD_VERSION="$APP_VERSION" \
             -w /work \
             rust:1.96-alpine sh -c "
               apk add --no-cache musl-dev gcc perl make file &&
-              cargo build --release --locked --target aarch64-unknown-linux-musl
+              cargo build --release --locked --target aarch64-unknown-linux-musl &&
+              chown -R ${HOST_UID}:${HOST_GID} /work/.cargo-cache /work/target
             "
 
       - name: Assert ELF 64-bit ARM64 statically linked & size <= 25 MB
@@ -149,66 +155,20 @@ jobs:
             exit 1
           fi
 
-      - name: Pack QPKG with alpine:3.20 + QDK2
+      - name: Pack QPKG with alpine:3.20 + QDK
         env:
           APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          docker run --rm -e APP_VERSION="$APP_VERSION" -v "$PWD:/work" -w /work alpine:3.20 sh -c '
-            set -e
-            apk add --no-cache bash git tar gzip coreutils python3 py3-pillow librsvg imagemagick
-
-            git clone --depth 1 https://github.com/qnap-dev/QDK2.git /opt/QDK2
-            chmod +x /opt/QDK2/shared/bin/qbuild
-
-            STAGE=/tmp/qpkg-stage
-            rm -rf "$STAGE"
-            mkdir -p "$STAGE/shared" "$STAGE/icons" "$STAGE/arm_64"
-            cp .github/qpkg/qpkg.cfg "$STAGE/"
-            sed -i "s|^QPKG_VER=.*|QPKG_VER=\"${APP_VERSION}\"|" "$STAGE/qpkg.cfg"
-            grep -qx "QPKG_VER=\"${APP_VERSION}\"" "$STAGE/qpkg.cfg"
-            echo "Staged qpkg.cfg QPKG_VER=${APP_VERSION}"
-
-            cp .github/qpkg/package_routines "$STAGE/"
-            cp .github/qpkg/shared/QnapAgent.sh "$STAGE/shared/"
-            chmod 755 "$STAGE/shared/QnapAgent.sh"
-            cp target/aarch64-unknown-linux-musl/release/qnap-agent "$STAGE/arm_64/qnap-agent"
-            chmod 755 "$STAGE/arm_64/qnap-agent"
-
-            # Render 3 GIF89a icons from icon.svg
-            rsvg-convert -w 64 -h 64 .github/qpkg/icon.svg -o /tmp/icon64.png
-            rsvg-convert -w 80 -h 80 .github/qpkg/icon.svg -o /tmp/icon80.png
-            python3 - << "PYEOF"
-from PIL import Image
-im64 = Image.open("/tmp/icon64.png").convert("RGBA")
-im80 = Image.open("/tmp/icon80.png").convert("RGBA")
-im80_gray = im80.convert("LA").convert("RGBA")
-im64.save("/tmp/qpkg-stage/icons/QnapAgent_64.gif", format="GIF")
-im80.save("/tmp/qpkg-stage/icons/QnapAgent_80.gif", format="GIF")
-im80_gray.save("/tmp/qpkg-stage/icons/QnapAgent_80_gray.gif", format="GIF")
-for p in ["QnapAgent_64.gif", "QnapAgent_80.gif", "QnapAgent_80_gray.gif"]:
-    with open(f"/tmp/qpkg-stage/icons/{p}", "rb") as f:
-        hdr = f.read(6)
-        assert hdr in (b"GIF89a", b"GIF87a"), f"Invalid GIF header for {p}: {hdr}"
-PYEOF
-
-            cd "$STAGE"
-            /opt/QDK2/shared/bin/qbuild --build-arch arm_64 --build-dir /work/dist-qpkg
-
-            # Verify QPKG tail signature "QNAPQPKG  " and emit SHA256SUMS.txt
-            python3 - << "PYEOF"
-import glob, hashlib, os
-qpkgs = glob.glob("/work/dist-qpkg/*.qpkg")
-assert len(qpkgs) >= 1, "No .qpkg produced"
-with open("/work/dist-qpkg/SHA256SUMS.txt", "w") as sums:
-    for qp in sorted(qpkgs):
-        with open(qp, "rb") as f:
-            data = f.read()
-        assert data[-10:] == b"QNAPQPKG  " or b"QNAPQPKG" in data[-64:], f"Missing QNAPQPKG footer in {qp}"
-        digest = hashlib.sha256(data).hexdigest()
-        sums.write(f"{digest}  {os.path.basename(qp)}\n")
-        print(f"Verified {os.path.basename(qp)} ({len(data)} bytes) sha256={digest}")
-PYEOF
-          '
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -e APP_VERSION="$APP_VERSION" \
+            -v "$PWD:/work" \
+            -w /work \
+            alpine:3.20 sh -c "
+              sh /work/.github/qpkg/pack-qpkg.sh &&
+              chown -R ${HOST_UID}:${HOST_GID} /work/dist-qpkg
+            "
 
       - name: Upload QPKG Artifacts
         uses: actions/upload-artifact@v4
