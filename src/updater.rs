@@ -1521,8 +1521,22 @@ fi
 
 cd "$UPDATES_DIR" || rollback "Failed to enter updates directory"
 
-if ! sh "$QPKG_FILE" >> "$LOG_FILE" 2>&1; then
-    rollback "QPKG installer exited with non-zero status"
+INST_OUT="${{UPDATES_DIR}}/installer.out"
+: > "$INST_OUT"
+sh "$QPKG_FILE" > "$INST_OUT" 2>&1
+RC=$?
+cat "$INST_OUT" >> "$LOG_FILE"
+log "QPKG installer exited with status $RC"
+
+# QNAP QDK2 self-extracting .qpkg installers exit with 10 on success (0 = success keep pkg, 10 = success remove pkg).
+if [ "$RC" -ne 0 ] && [ "$RC" -ne 10 ]; then
+    TAIL_ERR="$(tail -n 3 "$INST_OUT" 2>/dev/null | tr '\r\n' '  ')"
+    rollback "QPKG installer exited with status $RC: $TAIL_ERR"
+fi
+
+if grep -q "Installation Abort\." "$INST_OUT" 2>/dev/null; then
+    TAIL_ERR="$(tail -n 3 "$INST_OUT" 2>/dev/null | tr '\r\n' '  ')"
+    rollback "QPKG installer reported Installation Abort: $TAIL_ERR"
 fi
 
 # Ensure service is running after QPKG installation

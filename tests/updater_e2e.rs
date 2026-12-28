@@ -356,3 +356,110 @@ fn apply_script_rolls_back_previous_binary_on_installer_failure() {
     assert_eq!(res_json["from_version"], "0.1.0");
     assert_eq!(res_json["to_version"], "9.9.9");
 }
+
+#[cfg(unix)]
+#[test]
+fn apply_script_treats_qdk_exit_10_as_success_and_rolls_back_on_abort_marker() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base_tmp).unwrap();
+    let dir = tempfile::tempdir_in(&base_tmp).unwrap();
+    let root = dir.path().join("qpkg_root");
+    let data = root.join("data");
+    let updates = data.join("updates");
+    let logs = data.join("logs");
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::create_dir_all(&logs).unwrap();
+
+    // Start a tiny local HTTP health server so health_ok() passes cleanly
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
+            break;
+        }
+    });
+
+    let bin_path = root.join("qnap-agent");
+    std::fs::write(&bin_path, b"OLD_BIN_V1").unwrap();
+    std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let svc_path = root.join("QnapAgent.sh");
+    std::fs::write(&svc_path, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&svc_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Case 1: QDK2 standard success exit code 10
+    let ok_qpkg = updates.join("QnapAgent_0.2.0_arm_64.qpkg");
+    std::fs::write(
+        &ok_qpkg,
+        format!("#!/bin/sh\nprintf 'NEW_BIN_V2' > '{}'\nexit 10\n", bin_path.display()),
+    )
+    .unwrap();
+
+    let result_file = updates.join("last-result.json");
+    let script = render_apply_script(&ApplyScriptParams {
+        qpkg_root: root.clone(),
+        data_dir: data.clone(),
+        updates_dir: updates.clone(),
+        qpkg_file: ok_qpkg.clone(),
+        log_file: logs.join("updater.log"),
+        result_file: result_file.clone(),
+        from_version: "0.1.8".into(),
+        to_version: "0.1.9".into(),
+        port,
+    });
+    let helper = updates.join("apply-update.sh");
+    std::fs::write(&helper, script).unwrap();
+
+    let out = std::process::Command::new("/bin/sh")
+        .arg(&helper)
+        .output()
+        .expect("run apply-update.sh for exit 10");
+    assert!(
+        out.status.success(),
+        "expected QDK exit 10 to succeed, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(&bin_path).unwrap(), b"NEW_BIN_V2");
+    assert!(!ok_qpkg.exists(), "installed qpkg cache should be cleaned up");
+    let res_json: Value = serde_json::from_str(&std::fs::read_to_string(&result_file).unwrap()).unwrap();
+    assert_eq!(res_json["status"], "succeeded");
+    let _ = srv_thread.join();
+
+    // Case 2: QDK2 prints "Installation Abort." yet still exits 10 -> MUST roll back
+    let abort_qpkg = updates.join("QnapAgent_0.2.1_arm_64.qpkg");
+    std::fs::write(
+        &abort_qpkg,
+        format!(
+            "#!/bin/sh\nprintf 'BROKEN_V3' > '{}'\necho 'Installation Abort.'\nexit 10\n",
+            bin_path.display()
+        ),
+    )
+    .unwrap();
+    let script2 = render_apply_script(&ApplyScriptParams {
+        qpkg_root: root.clone(),
+        data_dir: data.clone(),
+        updates_dir: updates.clone(),
+        qpkg_file: abort_qpkg,
+        log_file: logs.join("updater.log"),
+        result_file: result_file.clone(),
+        from_version: "0.1.9".into(),
+        to_version: "0.2.1".into(),
+        port,
+    });
+    std::fs::write(&helper, script2).unwrap();
+    let out2 = std::process::Command::new("/bin/sh")
+        .arg(&helper)
+        .output()
+        .expect("run apply-update.sh for abort marker");
+    assert!(!out2.status.success());
+    assert_eq!(std::fs::read(&bin_path).unwrap(), b"NEW_BIN_V2");
+    let res_json2: Value = serde_json::from_str(&std::fs::read_to_string(&result_file).unwrap()).unwrap();
+    assert_eq!(res_json2["status"], "rolled_back");
+}
