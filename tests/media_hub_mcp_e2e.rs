@@ -447,7 +447,8 @@ async fn media_hub_mcp_connect_tools_and_disconnect() {
         .execute(&ctx, json!({ "tab": "unmatched" }))
         .await
         .unwrap();
-    assert!(out.content.contains("\"total\": 0"));
+    let audit_val: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(audit_val["total"], 0);
 
     let out = state
         .tools
