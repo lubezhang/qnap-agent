@@ -14,7 +14,7 @@ use crate::tools::ToolRegistry;
 use crate::updater::UpdaterService;
 use crate::web;
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -90,11 +90,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/requests/{req_id}/respond", post(handlers::respond_request))
         .route("/api/undo", get(handlers::list_undo))
         .route("/api/undo/{undo_id}/revert", post(handlers::revert_undo))
-        // GitHub Auto-Updater
+        // Auto-Updater & Manual QPKG Upload
         .route("/api/update/status", get(handlers::get_update_status))
         .route("/api/update/config", put(handlers::put_update_config))
         .route("/api/update/check", post(handlers::check_update))
         .route("/api/update/install", post(handlers::install_update))
+        .route(
+            "/api/update/upload",
+            post(handlers::upload_update)
+                .layer(DefaultBodyLimit::max(crate::updater::MAX_QPKG_BYTES as usize)),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     // SSE route MUST be excluded from gzip compression (dev-guide rule 1 & 4)

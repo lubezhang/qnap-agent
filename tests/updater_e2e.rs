@@ -463,3 +463,124 @@ fn apply_script_treats_qdk_exit_10_as_success_and_rolls_back_on_abort_marker() {
     let res_json2: Value = serde_json::from_str(&std::fs::read_to_string(&result_file).unwrap()).unwrap();
     assert_eq!(res_json2["status"], "rolled_back");
 }
+
+async fn upload_bytes(
+    app: &Router,
+    uri: &str,
+    token: &str,
+    payload: Vec<u8>,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, payload.len().to_string())
+        .body(Body::from(payload))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    (status, val)
+}
+
+#[tokio::test]
+async fn manual_qpkg_upload_verifies_magic_sha256_and_saves_package() {
+    let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base_tmp).unwrap();
+    let tmp = tempfile::tempdir_in(&base_tmp).unwrap();
+    let cfg = AppConfig::new(tmp.path().join("data"), "127.0.0.1".into(), 8630).unwrap();
+    let handles = compose_app(cfg.clone(), None).unwrap();
+    let state = handles.state.clone();
+    let app = build_router(state.clone());
+
+    let pairing_code = handles.pairing_code.expect("pairing code");
+    let (st, pair_res) = req_json(
+        &app,
+        Method::POST,
+        "/api/auth/pair",
+        None,
+        Some(json!({ "pairing_code": pairing_code, "password": "UploadAdminPass123" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = pair_res["token"].as_str().unwrap().to_string();
+
+    // 1. Reject non-.qpkg filename
+    let (st, _) = upload_bytes(
+        &app,
+        "/api/update/upload?filename=not-a-package.tar.gz",
+        &token,
+        b"random bytes".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Reject payload missing QNAPQPKG footer magic
+    let (st, bad_magic) = upload_bytes(
+        &app,
+        "/api/update/upload?filename=QnapAgent_0.1.99_arm_64.qpkg",
+        &token,
+        vec![b'X'; 2048],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        bad_magic["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("QNAPQPKG")
+            || bad_magic["error"].is_string()
+    );
+    assert!(
+        !cfg.updates_dir()
+            .join("manual-QnapAgent_0.1.99_arm_64.qpkg.part")
+            .exists(),
+        "failed upload must clean up .part file"
+    );
+
+    // Build a valid fake QPKG payload with QDK2 magic footer
+    let mut valid_qpkg = vec![b'Q'; 4096];
+    valid_qpkg.extend_from_slice(b"QNAPQPKG_END");
+    let valid_sha = hex::encode(Sha256::digest(&valid_qpkg));
+
+    // 3. Reject mismatched expected SHA-256
+    let wrong_sha = "0".repeat(64);
+    let (st, sha_err) = upload_bytes(
+        &app,
+        &format!("/api/update/upload?filename=QnapAgent_0.1.99_arm_64.qpkg&sha256={wrong_sha}"),
+        &token,
+        valid_qpkg.clone(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(sha_err["error"].as_str().unwrap_or("").contains("SHA-256"));
+
+    // 4. Succeed with valid QPKG, browser-style spaces/parens in filename, and matching SHA-256
+    let (st, ok_res) = upload_bytes(
+        &app,
+        &format!(
+            "/api/update/upload?filename=QnapAgent_0.1.99_arm_64%20(1).qpkg&sha256={valid_sha}"
+        ),
+        &token,
+        valid_qpkg,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "upload failed: {ok_res}");
+    assert_eq!(ok_res["stage"], "downloaded");
+    let saved_path = PathBuf::from(ok_res["downloaded_path"].as_str().unwrap());
+    assert!(saved_path.exists(), "verified manual qpkg must be saved");
+
+    let audits = state
+        .storage
+        .with_core_read(|c| core_repo::list_audit(c, 20))
+        .unwrap();
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "updater.download" && a.target == "0.1.99" && a.outcome == "ok"),
+        "manual upload must record audit entry"
+    );
+}

@@ -36,7 +36,7 @@ use tokio::sync::Notify;
 pub const UPDATER_SETTINGS_KEY: &str = "updater_config";
 pub const UPDATER_TOKEN_ALIAS: &str = "updater/github_token";
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
-const MAX_QPKG_BYTES: u64 = 80 * 1024 * 1024; // 80 MB upper safety cap
+pub const MAX_QPKG_BYTES: u64 = 80 * 1024 * 1024; // 80 MB upper safety cap
 const MAX_RELEASE_BODY_CHARS: usize = 12_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -710,13 +710,226 @@ impl UpdaterService {
             }
         }
 
-        if let Err(e) = std::fs::rename(&part_path, &final_path).context("finalize downloaded qpkg")
+        self.finalize_and_install_verified_qpkg(
+            actor,
+            &release.version,
+            &computed_sha,
+            &part_path,
+            &final_path,
+        )
+    }
+
+    /// Streams a manually uploaded `.qpkg` package to disk (zero full-file RAM buffering),
+    /// verifies QDK2 `QNAPQPKG` magic and optional expected SHA-256, then executes the same
+    /// atomic QTS in-place upgrade + rollback pipeline as online updates.
+    pub async fn install_from_upload<S, B, E>(
+        &self,
+        raw_filename: &str,
+        expected_sha256: Option<&str>,
+        total_hint: u64,
+        mut stream: S,
+        actor: &str,
+    ) -> Result<UpdateStatus>
+    where
+        S: futures_util::Stream<Item = std::result::Result<B, E>> + Unpin,
+        B: AsRef<[u8]>,
+        E: std::fmt::Display,
+    {
+        let _guard = self.op_lock.lock().await;
+        self.audit_last_install_if_new();
+
+        let safe_asset = normalize_manual_qpkg_filename(raw_filename)?;
+        let target_version = extract_version_from_filename(&safe_asset)
+            .unwrap_or_else(|| "manual".to_string());
+
+        let expected_sha = expected_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(ref exp) = expected_sha
+            && (exp.len() != 64 || !exp.chars().all(|c| c.is_ascii_hexdigit()))
         {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(self.fail_install(actor, &release.version, e));
+            bail!("SHA-256 校验值格式无效，应为 64 位十六进制字符");
         }
 
-        // If not running inside a QTS QPKG root, stop after download & verification
+        if total_hint > MAX_QPKG_BYTES {
+            bail!(
+                "上传文件过大（上限 {} MB）",
+                MAX_QPKG_BYTES / (1024 * 1024)
+            );
+        }
+
+        let updates_dir = self.cfg.updates_dir();
+        std::fs::create_dir_all(&updates_dir)
+            .with_context(|| format!("create updates dir {}", updates_dir.display()))?;
+
+        let part_path = updates_dir.join(format!("manual-{safe_asset}.part"));
+        let final_path = updates_dir.join(format!("manual-{safe_asset}"));
+        let _ = std::fs::remove_file(&part_path);
+
+        // Stage: Downloading (receiving upload stream)
+        {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.stage = UpdateStage::Downloading;
+            st.error = None;
+            st.download_bytes = 0;
+            st.total_bytes = total_hint;
+            st.progress_pct = 0;
+            st.downloaded_path = None;
+            let snap = st.clone();
+            drop(st);
+            self.emit_status(&snap);
+        }
+
+        let mut file = match tokio::fs::File::create(&part_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                return Err(self.fail_install(
+                    actor,
+                    &target_version,
+                    anyhow!("创建临时安装包文件失败: {e}"),
+                ));
+            }
+        };
+
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+        let mut last_emit = std::time::Instant::now();
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(self.fail_install(
+                        actor,
+                        &target_version,
+                        anyhow!("读取上传数据流失败: {e}"),
+                    ));
+                }
+            };
+            let bytes = chunk.as_ref();
+            if bytes.is_empty() {
+                continue;
+            }
+            received = received.saturating_add(bytes.len() as u64);
+            if received > MAX_QPKG_BYTES {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(self.fail_install(
+                    actor,
+                    &target_version,
+                    anyhow!(
+                        "上传文件超出大小上限（{} MB）",
+                        MAX_QPKG_BYTES / (1024 * 1024)
+                    ),
+                ));
+            }
+            hasher.update(bytes);
+            if let Err(e) = file.write_all(bytes).await {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(self.fail_install(
+                    actor,
+                    &target_version,
+                    anyhow!("写入安装包失败: {e}"),
+                ));
+            }
+            if last_emit.elapsed() >= Duration::from_millis(250) {
+                last_emit = std::time::Instant::now();
+                let pct = if total_hint > 0 {
+                    ((received.saturating_mul(100)) / total_hint).min(100) as u8
+                } else {
+                    0
+                };
+                let mut st = self.state.write().expect("updater state lock poisoned");
+                st.download_bytes = received;
+                st.total_bytes = total_hint.max(received);
+                st.progress_pct = pct;
+                let snap = st.clone();
+                drop(st);
+                self.emit_status(&snap);
+            }
+        }
+
+        if let Err(e) = file.flush().await {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err(self.fail_install(
+                actor,
+                &target_version,
+                anyhow!("刷盘临时安装包失败: {e}"),
+            ));
+        }
+        drop(file);
+
+        if received == 0 {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(self.fail_install(
+                actor,
+                &target_version,
+                anyhow!("上传的安装包内容为空"),
+            ));
+        }
+
+        let computed_sha = hex::encode(hasher.finalize());
+
+        // Stage: Verifying (QDK2 magic + optional SHA-256)
+        {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.stage = UpdateStage::Verifying;
+            st.download_bytes = received;
+            st.total_bytes = received;
+            st.progress_pct = 100;
+            let snap = st.clone();
+            drop(st);
+            self.emit_status(&snap);
+        }
+
+        if let Err(e) = verify_qpkg_footer(&part_path) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(self.fail_install(actor, &target_version, e));
+        }
+
+        if let Some(exp) = expected_sha
+            && !computed_sha.eq_ignore_ascii_case(&exp)
+        {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(self.fail_install(
+                actor,
+                &target_version,
+                anyhow!(
+                    "SHA-256 校验不匹配（期望 {exp}，实际 {computed_sha}），已丢弃安装包"
+                ),
+            ));
+        }
+
+        self.finalize_and_install_verified_qpkg(
+            actor,
+            &target_version,
+            &computed_sha,
+            &part_path,
+            &final_path,
+        )
+    }
+
+    fn finalize_and_install_verified_qpkg(
+        &self,
+        actor: &str,
+        target_version: &str,
+        computed_sha: &str,
+        part_path: &Path,
+        final_path: &Path,
+    ) -> Result<UpdateStatus> {
+        let updates_dir = self.cfg.updates_dir();
+
+        if let Err(e) = std::fs::rename(part_path, final_path).context("finalize verified qpkg") {
+            let _ = std::fs::remove_file(part_path);
+            return Err(self.fail_install(actor, target_version, e));
+        }
+
+        // If not running inside a QTS QPKG root, stop after verification
         let Some(qpkg_root) = &self.qpkg_root else {
             let path_str = final_path.to_string_lossy().to_string();
             let snapshot = {
@@ -731,7 +944,7 @@ impl UpdaterService {
                     c,
                     actor,
                     "updater.download",
-                    &release.version,
+                    target_version,
                     "ok",
                     &format!("verified sha256={} path={}", &computed_sha[..12], path_str),
                 )?;
@@ -757,17 +970,17 @@ impl UpdaterService {
         let script = render_apply_script(&ApplyScriptParams {
             qpkg_root: qpkg_root.clone(),
             data_dir: self.cfg.data_dir.clone(),
-            updates_dir: updates_dir.clone(),
-            qpkg_file: final_path.clone(),
+            updates_dir,
+            qpkg_file: final_path.to_path_buf(),
             log_file: log_path.clone(),
             result_file: result_path,
             from_version: self.current_version.clone(),
-            to_version: release.version.clone(),
+            to_version: target_version.to_string(),
             port: self.cfg.port,
         });
 
         if let Err(e) = write_executable_script(&helper_path, &script) {
-            return Err(self.fail_install(actor, &release.version, e));
+            return Err(self.fail_install(actor, target_version, e));
         }
 
         let _ = self.storage.with_core_write(|c| {
@@ -775,12 +988,12 @@ impl UpdaterService {
                 c,
                 actor,
                 "updater.install",
-                &release.version,
+                target_version,
                 "started",
                 &format!(
                     "from={} to={} sha256={}",
                     self.current_version,
-                    release.version,
+                    target_version,
                     &computed_sha[..12]
                 ),
             )?;
@@ -790,7 +1003,7 @@ impl UpdaterService {
         let _ = self.storage.checkpoint_if_dirty();
 
         if let Err(e) = spawn_detached_helper(&helper_path, &log_path) {
-            return Err(self.fail_install(actor, &release.version, e));
+            return Err(self.fail_install(actor, target_version, e));
         }
 
         let snapshot = {
@@ -1101,6 +1314,35 @@ pub fn sanitize_asset_filename(name: &str) -> Result<String> {
         bail!("非法发布资产文件名: {name}");
     }
     Ok(base.to_string())
+}
+
+fn normalize_manual_qpkg_filename(raw: &str) -> Result<String> {
+    let base = Path::new(raw.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("QnapAgent_manual.qpkg");
+    if !base.to_ascii_lowercase().ends_with(".qpkg") {
+        bail!("仅支持上传 .qpkg 安装包文件");
+    }
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.replace("..", "_");
+    sanitize_asset_filename(&cleaned)
+}
+
+fn extract_version_from_filename(filename: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(\d+\.\d+\.\d+)").ok()?;
+    re.captures(filename)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
 }
 
 pub fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {

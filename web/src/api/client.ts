@@ -244,4 +244,55 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ force }),
     }),
+  uploadUpdatePackage: (
+    file: File,
+    expectedSha256?: string,
+    onProgress?: (pct: number) => void,
+  ) =>
+    new Promise<UpdateStatus>((resolve, reject) => {
+      const qs = new URLSearchParams();
+      qs.set('filename', file.name);
+      if (expectedSha256 && expectedSha256.trim()) {
+        qs.set('sha256', expectedSha256.trim());
+      }
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/update/upload?${qs.toString()}`);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0 && onProgress) {
+          onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+
+      xhr.onload = () => {
+        let parsed: any = null;
+        try {
+          parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch {
+          parsed = null;
+        }
+        if (xhr.status === 401) {
+          unauthorizedHandler?.();
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(parsed as UpdateStatus);
+        } else {
+          reject(
+            new ApiError(
+              xhr.status,
+              parsed?.error || `上传失败（HTTP ${xhr.status}）`,
+              parsed,
+            ),
+          );
+        }
+      };
+
+      xhr.onerror = () => {
+        reject(new Error('网络连接中断，安装包上传失败'));
+      };
+
+      xhr.send(file);
+    }),
 };

@@ -12,6 +12,7 @@ use crate::storage::{auth, core_repo, messages_repo};
 use crate::tools::nas_sys;
 use crate::updater::UpdateConfigInput;
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -1209,6 +1210,47 @@ pub async fn install_update(
 ) -> Response {
     let force = body.map(|b| b.0.force).unwrap_or(false);
     match state.updater.install_now(force, "owner").await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct UploadUpdateQuery {
+    pub filename: Option<String>,
+    pub sha256: Option<String>,
+}
+
+pub async fn upload_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UploadUpdateQuery>,
+    body: Body,
+) -> Response {
+    let filename = q
+        .filename
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("x-file-name")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "QnapAgent_manual.qpkg".to_string());
+
+    let total_hint = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let stream = body.into_data_stream();
+    match state
+        .updater
+        .install_from_upload(&filename, q.sha256.as_deref(), total_hint, stream, "owner")
+        .await
+    {
         Ok(status) => Json(status).into_response(),
         Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }

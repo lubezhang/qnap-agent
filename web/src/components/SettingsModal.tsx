@@ -69,6 +69,10 @@ export function SettingsModal() {
   const [updToken, setUpdToken] = useState('');
   const [updClearToken, setUpdClearToken] = useState(false);
   const [updBusy, setUpdBusy] = useState(false);
+  const [manualFile, setManualFile] = useState<File | null>(null);
+  const [manualSha, setManualSha] = useState('');
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
+  const [dragActive, setDragActive] = useState(false);
 
   useEffect(() => {
     if (showSettings.value) {
@@ -232,6 +236,41 @@ export function SettingsModal() {
       showToast(err?.message || '触发更新失败', 'error');
     } finally {
       setUpdBusy(false);
+    }
+  }
+
+  async function onUploadManualPackage(e: Event) {
+    e.preventDefault();
+    if (!manualFile) {
+      showToast('请先选择本地 .qpkg 安装包', 'warn');
+      return;
+    }
+    if (!manualFile.name.toLowerCase().endsWith('.qpkg')) {
+      showToast('仅支持上传 .qpkg 格式的安装包', 'error');
+      return;
+    }
+    setUpdBusy(true);
+    setUploadPct(0);
+    try {
+      const next = await api.uploadUpdatePackage(
+        manualFile,
+        manualSha.trim() || undefined,
+        (pct) => setUploadPct(pct),
+      );
+      updateStatus.value = next;
+      setManualFile(null);
+      setManualSha('');
+      if (next.stage === 'restarting') {
+        showToast('安装包校验通过，正在原地升级并重启服务，请稍候...');
+        watchForRestart(next.current_version);
+      } else if (next.stage === 'downloaded') {
+        showToast('安装包已上传并校验通过（非 QTS 宿主机，未执行自动安装）');
+      }
+    } catch (err: any) {
+      showToast(err?.message || '手工上传安装失败', 'error');
+    } finally {
+      setUpdBusy(false);
+      setUploadPct(null);
     }
   }
 
@@ -747,6 +786,117 @@ export function SettingsModal() {
                   <span>下次自动检查：{upd?.next_check_at ? new Date(upd.next_check_at).toLocaleString() : '已关闭'}</span>
                 </div>
               </div>
+
+              {/* Manual QPKG Upload Card */}
+              <form
+                onSubmit={onUploadManualPackage}
+                class="p-4 rounded-xl border space-y-3"
+                style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div>
+                  <div class="font-medium">手工上传安装包更新</div>
+                  <div class="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                    直接上传本地 <code>.qpkg</code> 安装包；自动校验 QPKG 签名头与可选 SHA-256，并在升级前备份旧版支持失败回滚
+                  </div>
+                </div>
+
+                <label
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragActive(true);
+                  }}
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragActive(false);
+                    const f = e.dataTransfer?.files?.[0];
+                    if (f) setManualFile(f);
+                  }}
+                  class="flex flex-col items-center justify-center gap-1.5 p-4 rounded-xl border border-dashed cursor-pointer text-center transition"
+                  style={{
+                    background: dragActive ? 'var(--accent-soft)' : 'var(--bg-input)',
+                    borderColor: dragActive || manualFile ? 'var(--accent)' : 'var(--border-strong)',
+                  }}
+                >
+                  <input
+                    type="file"
+                    accept=".qpkg"
+                    disabled={updRunning}
+                    onChange={(e) => {
+                      const f = (e.target as HTMLInputElement).files?.[0] || null;
+                      setManualFile(f);
+                    }}
+                    class="hidden"
+                  />
+                  {manualFile ? (
+                    <>
+                      <div class="font-mono text-xs font-medium break-all" style={{ color: 'var(--text-primary)' }}>
+                        📦 {manualFile.name}
+                      </div>
+                      <div class="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                        {formatBytes(manualFile.size)} · 点击可重新选择文件
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div class="text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
+                        点击选择或拖拽 <code>.qpkg</code> 安装包到此处
+                      </div>
+                      <div class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        流式写入磁盘，最大支持 80 MB
+                      </div>
+                    </>
+                  )}
+                </label>
+
+                {uploadPct !== null && (
+                  <div class="space-y-1 text-[11px]">
+                    <div class="flex justify-between" style={{ color: 'var(--text-secondary)' }}>
+                      <span>{uploadPct < 100 ? '正在上传安装包...' : '上传完成，正在校验安装包...'}</span>
+                      <span class="font-mono">{uploadPct}%</span>
+                    </div>
+                    <div class="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-input)' }}>
+                      <div
+                        class="h-full transition-all"
+                        style={{ width: `${Math.max(3, uploadPct)}%`, background: 'var(--accent)' }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={manualSha}
+                    onInput={(e) => setManualSha((e.target as HTMLInputElement).value)}
+                    placeholder="可选：64 位 SHA-256 校验值"
+                    class="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border font-mono outline-none"
+                    style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                  />
+                  {manualFile && !updRunning && (
+                    <button
+                      type="button"
+                      onClick={() => setManualFile(null)}
+                      class="px-3 py-1.5 rounded-lg border cursor-pointer"
+                      style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                    >
+                      清空
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={updRunning || !manualFile}
+                    class="px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-45"
+                    style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                  >
+                    {uploadPct !== null
+                      ? `上传中 ${uploadPct}%`
+                      : upd?.can_self_install
+                        ? '上传并安装更新'
+                        : '上传并校验 QPKG'}
+                  </button>
+                </div>
+              </form>
 
               {/* Policy Form */}
               <form
