@@ -12,6 +12,13 @@ html[data-theme="midnight"] {
   --bg-elevated: #28282c;
   --bg-hover: #222226;
   --bg-input: #1d1d20;
+  --bg-composer: #1b1b1e;
+  --bg-composer-btn: rgba(255, 255, 255, 0.08);
+  --bg-composer-btn-hover: rgba(255, 255, 255, 0.14);
+  --border-composer: rgba(255, 255, 255, 0.09);
+  --border-composer-focus: rgba(255, 255, 255, 0.2);
+  --composer-shadow: 0 4px 20px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  --composer-send-default: #0a84ff;
   --bg-bubble-bot: #232326;
   --bg-bubble-user: #114c45;
   --text-bubble-user: #ecfbf8;
@@ -46,6 +53,13 @@ html[data-theme="daylight"] {
   --bg-elevated: #dedee4;
   --bg-hover: #e5e5ea;
   --bg-input: #ffffff;
+  --bg-composer: #ffffff;
+  --bg-composer-btn: rgba(17, 17, 20, 0.06);
+  --bg-composer-btn-hover: rgba(17, 17, 20, 0.12);
+  --border-composer: rgba(17, 17, 20, 0.12);
+  --border-composer-focus: rgba(17, 17, 20, 0.26);
+  --composer-shadow: 0 2px 14px rgba(17, 17, 20, 0.06);
+  --composer-send-default: #007aff;
   --bg-bubble-bot: #f2f2f5;
   --bg-bubble-user: #0f6b60;
   --text-bubble-user: #f3fffe;
@@ -225,8 +239,10 @@ select:focus-visible {
   font-family: inherit;
 }
 
+.om-mention-input:focus,
 .om-mention-input:focus-visible {
   outline: none;
+  box-shadow: none;
 }
 
 .om-mention-input::placeholder {
@@ -265,4 +281,90 @@ select:focus-visible {
   border-bottom: 1.5px solid color-mix(in srgb, var(--mc) 88%, transparent);
   border-radius: 4px;
   padding: 0 3px;
+}
+
+/* OpenMausBot-style floating pill composer */
+.om-composer-shell {
+  background: var(--bg-composer);
+  border: 1px solid var(--border-composer);
+  box-shadow: var(--composer-shadow);
+  transition: border-color 160ms ease, border-radius 160ms ease, box-shadow 160ms ease;
+}
+
+.om-composer-shell:focus-within {
+  border-color: var(--border-composer-focus);
+}
+
+.om-composer-shell textarea:focus,
+.om-composer-shell textarea:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.om-composer-circle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9999px;
+  background: var(--bg-composer-btn);
+  color: var(--text-secondary);
+  border: none;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+
+.om-composer-circle-btn:hover {
+  background: var(--bg-composer-btn-hover);
+  color: var(--text-primary);
+}
+
+.om-composer-circle-btn:active {
+  transform: scale(0.94);
+}
+
+.om-composer-circle-btn[data-open="true"] {
+  background: var(--bg-composer-btn-hover);
+  color: var(--text-primary);
+}
+
+@keyframes om-composer-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.82);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.om-composer-send-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9999px;
+  border: none;
+  cursor: pointer;
+  flex-shrink: 0;
+  animation: om-composer-pop 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: filter 140ms ease, transform 120ms ease, opacity 140ms ease;
+}
+
+.om-composer-send-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.om-composer-send-btn:active:not(:disabled) {
+  transform: scale(0.93);
+}
+
+.om-composer-menu {
+  background: var(--bg-modal);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.42);
 }

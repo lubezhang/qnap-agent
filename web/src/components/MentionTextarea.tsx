@@ -119,9 +119,11 @@ interface MentionTextareaProps {
   onValueChange: (val: string, caret: number) => void;
   onCaretChange?: (caret: number) => void;
   onKeyDown?: (e: KeyboardEvent) => void;
+  onMultilineChange?: (multiline: boolean) => void;
 }
 
-const MAX_HEIGHT_PX = 144;
+const SINGLE_LINE_HEIGHT_PX = 32;
+const MAX_HEIGHT_PX = 152;
 
 export function MentionTextarea({
   inputRef,
@@ -131,6 +133,7 @@ export function MentionTextarea({
   onValueChange,
   onCaretChange,
   onKeyDown,
+  onMultilineChange,
 }: MentionTextareaProps) {
   const mirrorRef = useRef<HTMLDivElement>(null);
   const [composing, setComposing] = useState(false);
@@ -147,10 +150,11 @@ export function MentionTextarea({
     const ta = inputRef.current;
     if (!ta) return;
     ta.style.height = 'auto';
-    const next = Math.min(Math.max(ta.scrollHeight, 34), MAX_HEIGHT_PX);
+    const next = Math.min(Math.max(ta.scrollHeight, SINGLE_LINE_HEIGHT_PX), MAX_HEIGHT_PX);
     ta.style.height = `${next}px`;
+    onMultilineChange?.(next > SINGLE_LINE_HEIGHT_PX + 8 || value.includes('\n'));
     syncScroll();
-  }, [inputRef, syncScroll]);
+  }, [inputRef, onMultilineChange, syncScroll, value]);
 
   useLayoutEffect(() => {
     fitHeight();
@@ -198,7 +202,7 @@ export function MentionTextarea({
       <div
         ref={mirrorRef}
         aria-hidden="true"
-        class="om-mention-mirror pointer-events-none absolute inset-0 py-1.5 text-[14px] leading-snug overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words"
+        class="om-mention-mirror pointer-events-none absolute inset-0 py-[6px] px-1 text-[14px] leading-[20px] overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words"
       >
         <MentionHighlightedText text={value} targets={targets} />
         {'\u200b'}
@@ -236,7 +240,7 @@ export function MentionTextarea({
           }
         }}
         onKeyDown={handleKeyDown}
-        class="om-mention-input relative block w-full resize-none bg-transparent py-1.5 text-[14px] leading-snug outline-none max-h-[144px] overflow-y-auto whitespace-pre-wrap break-words"
+        class="om-mention-input relative block w-full min-h-[32px] resize-none bg-transparent py-[6px] px-1 text-[14px] leading-[20px] outline-none max-h-[152px] overflow-y-auto whitespace-pre-wrap break-words"
       />
     </div>
   );

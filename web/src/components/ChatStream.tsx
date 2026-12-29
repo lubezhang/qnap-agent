@@ -203,11 +203,13 @@ export function ChatStream() {
   const [findQuery, setFindQuery] = useState('');
   const [findIdx, setFindIdx] = useState(0);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [composerMultiline, setComposerMultiline] = useState(false);
   const [sending, setSending] = useState(false);
   const [applyingStarter, setApplyingStarter] = useState<string | null>(null);
   const [appliedStarterLabel, setAppliedStarterLabel] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const plusMenuRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const mentionBoxRef = useRef<HTMLDivElement>(null);
   const mentionItemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -248,6 +250,25 @@ export function ChatStream() {
   useEffect(() => {
     setFindIdx(0);
   }, [findQuery]);
+
+  useEffect(() => {
+    if (!plusMenuOpen) return;
+    function onDocPointerDown(e: MouseEvent) {
+      const target = e.target as Node | null;
+      if (plusMenuRef.current && target && !plusMenuRef.current.contains(target)) {
+        setPlusMenuOpen(false);
+      }
+    }
+    function onDocKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setPlusMenuOpen(false);
+    }
+    document.addEventListener('mousedown', onDocPointerDown);
+    document.addEventListener('keydown', onDocKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocPointerDown);
+      document.removeEventListener('keydown', onDocKeyDown);
+    };
+  }, [plusMenuOpen]);
 
   useEffect(() => {
     if (!activeHitId) return;
@@ -1142,7 +1163,7 @@ export function ChatStream() {
 
       {/* Airy Message Stream */}
       <div class="flex-1 overflow-y-auto px-3 sm:px-6 py-3">
-        <div class="max-w-[740px] mx-auto space-y-2.5">
+        <div class="max-w-[760px] mx-auto space-y-2.5">
           {messages.length === 0 && activeDrafts.length === 0 && (
             <div class="flex flex-col items-center justify-center text-center py-20 px-4">
               {room ? (
@@ -1250,11 +1271,11 @@ export function ChatStream() {
                     </div>
                   )}
 
-                  <div class={`flex items-end gap-1.5 max-w-full ${isUser ? 'justify-end' : 'justify-start'}`}>
+                  <div class={`w-full flex items-end gap-1.5 ${isUser ? 'justify-end' : 'justify-start'}`}>
                     <div
                       class={`${
-                        isUser ? 'max-w-[78%] sm:max-w-[72%]' : 'max-w-[88%] sm:max-w-[82%]'
-                      } rounded-[18px] px-4 py-2.5 transition`}
+                        isUser ? 'max-w-[82%] sm:max-w-[76%]' : 'max-w-[88%] sm:max-w-[82%]'
+                      } w-fit min-w-0 rounded-[18px] px-4 py-2.5 transition`}
                       style={{
                         background: isUser ? 'var(--bg-bubble-user)' : 'var(--bg-bubble-bot)',
                         color: isUser ? 'var(--text-bubble-user)' : 'var(--text-primary)',
@@ -1342,30 +1363,32 @@ export function ChatStream() {
                     <span style={{ color: senderBot.color }}>{senderBot.name}</span>
                   </div>
                 )}
-                <div
-                  class="max-w-[88%] sm:max-w-[82%] rounded-[18px] px-4 py-2.5"
-                  style={{
-                    background: 'var(--bg-bubble-bot)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  {d.reasoning && (
-                    <details open class="mb-2 text-xs">
-                      <summary class="cursor-pointer" style={{ color: 'var(--text-muted)' }}>
-                        思考中...
-                      </summary>
-                      <div
-                        class="mt-1.5 p-2.5 rounded-xl whitespace-pre-wrap"
-                        style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
-                      >
-                        {d.reasoning}
-                      </div>
-                    </details>
-                  )}
+                <div class="w-full flex items-end justify-start">
                   <div
-                    class="md-body text-[14px]"
-                    dangerouslySetInnerHTML={{ __html: renderMarkdown(d.text || '…') }}
-                  />
+                    class="w-fit min-w-0 max-w-[88%] sm:max-w-[82%] rounded-[18px] px-4 py-2.5"
+                    style={{
+                      background: 'var(--bg-bubble-bot)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {d.reasoning && (
+                      <details open class="mb-2 text-xs">
+                        <summary class="cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+                          思考中...
+                        </summary>
+                        <div
+                          class="mt-1.5 p-2.5 rounded-xl whitespace-pre-wrap"
+                          style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
+                        >
+                          {d.reasoning}
+                        </div>
+                      </details>
+                    )}
+                    <div
+                      class="md-body text-[14px]"
+                      dangerouslySetInnerHTML={{ __html: renderMarkdown(d.text || '…') }}
+                    />
+                  </div>
                 </div>
                 <div class="text-[11px] mt-1 ml-1" style={{ color: 'var(--accent)' }}>
                   正在输出...
@@ -1449,8 +1472,8 @@ export function ChatStream() {
       </div>
 
       {/* Floating Pill Composer (OpenMausBot Signature) */}
-      <div class="px-3 sm:px-6 pb-4 pt-1.5 shrink-0">
-        <form onSubmit={onSend} class="max-w-[740px] mx-auto relative">
+      <div class="px-3 sm:px-6 pb-4 pt-2 shrink-0">
+        <form onSubmit={onSend} class="max-w-[760px] mx-auto relative">
           {mentionOpen && (
             <div
               ref={mentionBoxRef}
@@ -1589,73 +1612,132 @@ export function ChatStream() {
             </div>
           )}
 
-          {plusMenuOpen && (
-            <div
-              class="absolute bottom-full left-0 mb-2 w-56 rounded-2xl border p-1.5 shadow-2xl z-20 text-xs space-y-0.5"
-              style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-strong)' }}
-            >
-              <button
-                type="button"
-                onClick={triggerMentionAtCursor}
-                class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
+          <div
+            ref={plusMenuRef}
+            class={`om-composer-shell relative flex items-end gap-2 px-2 py-2 ${
+              composerMultiline ? 'rounded-[18px]' : 'rounded-[26px]'
+            }`}
+          >
+            {plusMenuOpen && (
+              <div
+                role="menu"
+                aria-label="输入框快捷操作"
+                class="om-composer-menu absolute bottom-full left-0 mb-2.5 w-52 rounded-2xl p-1.5 z-20 space-y-0.5"
               >
-                @ 提及机器人或群聊
-              </button>
-              {!room && bot && (
                 <button
                   type="button"
-                  onClick={onNewThreadForActiveBot}
-                  class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
+                  role="menuitem"
+                  onClick={triggerMentionAtCursor}
+                  class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] text-left cursor-pointer"
+                  style={{ color: 'var(--text-primary)' }}
                 >
-                  ✎ 新建独立会话线程
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" class="shrink-0 opacity-75">
+                    <circle cx="12" cy="12" r="4" />
+                    <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94" />
+                  </svg>
+                  <span class="truncate">提及机器人或群聊</span>
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onToggleThreadApproval(effectiveMode === 'full' ? 'ask' : 'full')}
-                class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
-              >
-                {effectiveMode === 'full' ? '🛡️ 切换为 Ask 审批模式' : '⚡ 切换为 Full + Undo'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPlusMenuOpen(false);
-                  showCreateBot.value = true;
-                }}
-                class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
-              >
-                ✨ 新建自定义 Bot
-              </button>
-            </div>
-          )}
+                {!room && bot && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={onNewThreadForActiveBot}
+                    class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] text-left cursor-pointer"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" class="shrink-0 opacity-75">
+                      <path d="M12 20h9" />
+                      <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+                    </svg>
+                    <span class="truncate">新建会话线程</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => onToggleThreadApproval(effectiveMode === 'full' ? 'ask' : 'full')}
+                  class="om-nav-row w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] text-left cursor-pointer"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <span class="flex items-center gap-2.5 min-w-0">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" class="shrink-0 opacity-75">
+                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                    </svg>
+                    <span class="truncate">
+                      {effectiveMode === 'full' ? '切为 Ask 审批' : '切为 Full + Undo'}
+                    </span>
+                  </span>
+                  <span
+                    class="text-[11px] shrink-0"
+                    style={{ color: effectiveMode === 'ask' ? 'var(--warn)' : 'var(--text-muted)' }}
+                  >
+                    {effectiveMode === 'ask' ? 'Ask' : 'Full'}
+                  </span>
+                </button>
+                <div class="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setPlusMenuOpen(false);
+                    showCreateBot.value = true;
+                  }}
+                  class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] text-left cursor-pointer"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" class="shrink-0 opacity-75">
+                    <rect x="4" y="8" width="16" height="12" rx="3" />
+                    <path d="M12 4v4M9 13h.01M15 13h.01" />
+                  </svg>
+                  <span class="truncate">新建机器人</span>
+                </button>
+              </div>
+            )}
 
-          <div
-            class="flex items-end gap-2 pl-2 pr-2 py-1.5 rounded-[26px] border shadow-sm"
-            style={{
-              background: 'var(--bg-card)',
-              borderColor: 'var(--border-strong)',
-            }}
-          >
             <button
               type="button"
               onClick={() => setPlusMenuOpen(!plusMenuOpen)}
-              class="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer transition"
-              style={{
-                background: 'var(--bg-elevated)',
-                color: 'var(--text-secondary)',
-              }}
+              data-open={plusMenuOpen ? 'true' : 'false'}
+              class="om-composer-circle-btn"
               title="更多操作"
+              aria-label="更多操作"
+              aria-expanded={plusMenuOpen}
             >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                class={`transition-transform duration-150 ${plusMenuOpen ? 'rotate-45' : ''}`}
+              >
                 <path d="M12 5v14M5 12h14" />
               </svg>
             </button>
+
+            {effectiveMode === 'ask' && (
+              <button
+                type="button"
+                onClick={() => onToggleThreadApproval('full')}
+                class="h-7 px-2.5 mb-0.5 rounded-full inline-flex items-center gap-1 text-[12px] shrink-0 cursor-pointer transition"
+                style={{
+                  background: 'var(--warn-soft)',
+                  color: 'var(--warn)',
+                }}
+                title="当前线程为 Ask 审批模式，点击切回 Full + Undo"
+              >
+                <span>Ask 审批</span>
+                <span class="text-[11px] opacity-80">×</span>
+              </button>
+            )}
 
             <MentionTextarea
               inputRef={inputRef}
               value={input}
               targets={mentionHighlightTargets}
+              onMultilineChange={setComposerMultiline}
               onValueChange={(val, caret) => syncComposerValue(val, caret)}
               onCaretChange={(caret) => setCaretPos(caret)}
               onKeyDown={(e) => {
@@ -1691,42 +1773,61 @@ export function ChatStream() {
               }}
               placeholder={
                 isRunning
-                  ? '运行中… 输入补充指令作为插话融入下一轮'
+                  ? '运行中… 输入补充内容作为插话'
                   : room
-                    ? `给 #${room.name} 发消息（输入 @ 提及机器人或群聊）`
-                    : `给 ${bot?.name || '主助手'} 发消息（输入 @ 可召唤其他机器人或群聊）`
+                    ? messages.length === 0
+                      ? `在 ${room.name} 中开始一个对话`
+                      : `给 ${room.name} 发消息`
+                    : `给 ${bot?.name || '主助手'} 发消息`
               }
             />
 
-            {isRunning && (
-              <button
-                type="button"
-                onClick={onInterrupt}
-                class="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer"
-                style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
-                title="中止当前轮次"
-              >
-                <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor">
-                  <rect width="10" height="10" x="1" y="1" rx="2" />
-                </svg>
-              </button>
-            )}
+            {(isRunning || input.trim().length > 0) && (
+              <div class="flex items-center gap-1.5 shrink-0">
+                {isRunning && (
+                  <button
+                    type="button"
+                    onClick={onInterrupt}
+                    class="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer transition hover:opacity-90 active:scale-95"
+                    style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
+                    title="中止当前轮次"
+                    aria-label="中止当前轮次"
+                  >
+                    <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor">
+                      <rect width="10" height="10" x="1" y="1" rx="2" />
+                    </svg>
+                  </button>
+                )}
 
-            <button
-              type="submit"
-              disabled={sending || !input.trim()}
-              class="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer transition disabled:opacity-35"
-              style={{
-                background: 'var(--accent)',
-                color: 'var(--accent-contrast)',
-              }}
-              title={isRunning ? '发送插话' : '发送消息'}
-            >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 19V5" />
-                <path d="m5 12 7-7 7 7" />
-              </svg>
-            </button>
+                {input.trim().length > 0 && (
+                  <button
+                    type="submit"
+                    disabled={sending}
+                    class="om-composer-send-btn disabled:opacity-45"
+                    style={{
+                      background: 'var(--composer-send-default)',
+                      color: '#ffffff',
+                    }}
+                    title={isRunning ? '发送插话' : '发送消息'}
+                    aria-label={isRunning ? '发送插话' : '发送消息'}
+                  >
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M12 19V5" />
+                      <path d="m5 12 7-7 7 7" />
+                    </svg>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </form>
       </div>
