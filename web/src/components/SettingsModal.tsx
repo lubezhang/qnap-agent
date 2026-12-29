@@ -66,6 +66,11 @@ export function SettingsModal() {
   const [provBaseUrl, setProvBaseUrl] = useState('https://api.deepseek.com/v1');
   const [provModel, setProvModel] = useState('deepseek-chat');
   const [provKey, setProvKey] = useState('');
+  const [provAvailableModels, setProvAvailableModels] = useState<string[]>([]);
+  const [provSelectedModels, setProvSelectedModels] = useState<string[]>([]);
+  const [provModelSearch, setProvModelSearch] = useState('');
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchModelsHint, setFetchModelsHint] = useState<string | null>(null);
   const [probeMsg, setProbeMsg] = useState<Record<string, string>>({});
 
   const [newRoot, setNewRoot] = useState('');
@@ -178,6 +183,13 @@ export function SettingsModal() {
     setProvBaseUrl(p.base_url);
     setProvModel(p.default_model);
     setProvKey('');
+    const initialModels = Array.from(
+      new Set([p.default_model, ...(p.models || [])].filter((m) => Boolean(m && m.trim()))),
+    );
+    setProvAvailableModels(initialModels);
+    setProvSelectedModels(initialModels);
+    setProvModelSearch('');
+    setFetchModelsHint(null);
   }
 
   function cancelEditProvider() {
@@ -187,6 +199,80 @@ export function SettingsModal() {
     setProvBaseUrl('https://api.deepseek.com/v1');
     setProvModel('deepseek-chat');
     setProvKey('');
+    setProvAvailableModels([]);
+    setProvSelectedModels([]);
+    setProvModelSearch('');
+    setFetchModelsHint(null);
+  }
+
+  function toggleProvModel(modelId: string) {
+    const trimmed = modelId.trim();
+    if (!trimmed) return;
+    if (trimmed === provModel.trim()) {
+      showToast('默认模型始终在 Bot 可用列表中；如需取消勾选请先切换其他默认模型', 'warn');
+      return;
+    }
+    setProvSelectedModels((prev) =>
+      prev.includes(trimmed) ? prev.filter((m) => m !== trimmed) : [...prev, trimmed],
+    );
+  }
+
+  function setDefaultProvModel(modelId: string) {
+    const trimmed = modelId.trim();
+    if (!trimmed) return;
+    setProvModel(trimmed);
+    setProvSelectedModels((prev) => (prev.includes(trimmed) ? prev : [trimmed, ...prev]));
+  }
+
+  async function onFetchProviderModels() {
+    const url = provBaseUrl.trim();
+    if (!url) {
+      showToast('请先填写 Base URL', 'warn');
+      return;
+    }
+    setFetchingModels(true);
+    setFetchModelsHint(null);
+    try {
+      const res = await api.fetchProviderModels({
+        id: editingProviderId || undefined,
+        kind: provKind,
+        base_url: url,
+        api_key: provKey.trim() || undefined,
+      });
+      if (!res.ok) {
+        setFetchModelsHint(`获取失败：${res.message}`);
+        showToast(res.message || '获取模型列表失败', 'error');
+        return;
+      }
+      const remote = res.models || [];
+      if (remote.length === 0) {
+        setFetchModelsHint(`接口已连通（${res.latency_ms}ms），但未返回模型列表`);
+        showToast('接口已连通，但未返回模型列表', 'warn');
+        return;
+      }
+      const curDefault = provModel.trim();
+      const mergedAvailable = Array.from(
+        new Set([...(curDefault ? [curDefault] : []), ...provSelectedModels, ...remote]),
+      );
+      setProvAvailableModels(mergedAvailable);
+
+      if (provSelectedModels.length === 0) {
+        const fallbackDefault = curDefault || remote[0];
+        if (!curDefault && fallbackDefault) setProvModel(fallbackDefault);
+        setProvSelectedModels(fallbackDefault ? [fallbackDefault] : []);
+      } else if (curDefault && !provSelectedModels.includes(curDefault)) {
+        setProvSelectedModels([curDefault, ...provSelectedModels]);
+      }
+
+      setFetchModelsHint(`已获取 ${remote.length} 个模型（${res.latency_ms}ms），勾选可在 Bot 中使用的模型`);
+      showToast(`已获取 ${remote.length} 个模型`);
+    } catch (err: any) {
+      const msg = err?.message || '获取模型列表失败';
+      setFetchModelsHint(`获取失败：${msg}`);
+      showToast(msg, 'error');
+    } finally {
+      setFetchingModels(false);
+    }
   }
 
   async function onAddProvider(e: Event) {
@@ -194,14 +280,18 @@ export function SettingsModal() {
     const editingExisting = editingProviderId
       ? providers.value.find((p) => p.id === editingProviderId)
       : null;
+    const defaultModel = provModel.trim();
+    const finalModels = Array.from(
+      new Set([defaultModel, ...provSelectedModels].filter((m) => Boolean(m && m.trim()))),
+    );
     try {
       await api.upsertProvider({
         id: editingProviderId || undefined,
         name: provName.trim(),
         kind: provKind,
         base_url: provBaseUrl.trim(),
-        default_model: provModel.trim(),
-        models: editingExisting?.models,
+        default_model: defaultModel,
+        models: finalModels,
         api_key: provKey.trim() || undefined,
         enabled: editingExisting ? editingExisting.enabled : true,
       });
@@ -209,7 +299,7 @@ export function SettingsModal() {
       cancelEditProvider();
       showToast(
         wasEditing
-          ? '服务商配置已更新'
+          ? `服务商配置已更新（已启用 ${finalModels.length} 个 Bot 可用模型）`
           : '服务商已保存（API Key 已加密写入 vault.bin）',
       );
       await loadBootstrap();
@@ -547,15 +637,31 @@ export function SettingsModal() {
                     class="px-2.5 py-1.5 rounded-lg border outline-none"
                     style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
                   />
-                  <input
-                    type="text"
-                    required
-                    value={provModel}
-                    onInput={(e) => setProvModel((e.target as HTMLInputElement).value)}
-                    placeholder="默认模型（如 deepseek-chat）"
-                    class="px-2.5 py-1.5 rounded-lg border outline-none"
-                    style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
-                  />
+                  <div class="flex gap-1.5">
+                    <input
+                      type="text"
+                      required
+                      value={provModel}
+                      onInput={(e) => setProvModel((e.target as HTMLInputElement).value)}
+                      placeholder="默认模型（如 deepseek-chat）"
+                      class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border outline-none"
+                      style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    />
+                    <button
+                      type="button"
+                      disabled={fetchingModels}
+                      onClick={() => void onFetchProviderModels()}
+                      class="px-2.5 py-1.5 rounded-lg border text-[11px] font-medium shrink-0 cursor-pointer disabled:opacity-50 transition"
+                      style={{
+                        background: 'var(--bg-input)',
+                        borderColor: 'var(--accent)',
+                        color: 'var(--accent)',
+                      }}
+                      title="从服务商 API 拉取可用模型列表"
+                    >
+                      {fetchingModels ? '获取中...' : '获取模型'}
+                    </button>
+                  </div>
                 </div>
                 <div class="flex gap-2">
                   <input
@@ -578,6 +684,139 @@ export function SettingsModal() {
                     {editingProviderId ? '保存修改' : '保存'}
                   </button>
                 </div>
+
+                {fetchModelsHint && (
+                  <div class="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                    {fetchModelsHint}
+                  </div>
+                )}
+
+                {provAvailableModels.length > 0 && (() => {
+                  const q = provModelSearch.trim().toLowerCase();
+                  const filtered = provAvailableModels.filter((m) =>
+                    !q || m.toLowerCase().includes(q),
+                  );
+                  const curDefault = provModel.trim();
+                  const checkedCount = Array.from(
+                    new Set([curDefault, ...provSelectedModels].filter(Boolean)),
+                  ).length;
+
+                  return (
+                    <div
+                      class="rounded-xl border p-2.5 space-y-2"
+                      style={{ background: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="text-[11px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                          勾选可在 Bot 中使用的模型（已选 {checkedCount} / {provAvailableModels.length}）
+                        </div>
+                        <div class="flex items-center gap-2 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setProvSelectedModels(
+                                Array.from(new Set([...provSelectedModels, ...filtered])),
+                              )
+                            }
+                            class="underline cursor-pointer"
+                            style={{ color: 'var(--accent)' }}
+                          >
+                            全选当前
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setProvSelectedModels(curDefault ? [curDefault] : [])
+                            }
+                            class="underline cursor-pointer"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            仅留默认
+                          </button>
+                        </div>
+                      </div>
+
+                      {provAvailableModels.length > 6 && (
+                        <input
+                          type="text"
+                          value={provModelSearch}
+                          onInput={(e) =>
+                            setProvModelSearch((e.target as HTMLInputElement).value)
+                          }
+                          placeholder="搜索模型名称..."
+                          class="w-full px-2.5 py-1 rounded-lg border outline-none text-[11px]"
+                          style={{
+                            background: 'var(--bg-card)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                      )}
+
+                      <div class="max-h-44 overflow-y-auto space-y-1 pr-0.5">
+                        {filtered.length === 0 ? (
+                          <div class="text-center py-3 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            没有匹配的模型
+                          </div>
+                        ) : (
+                          filtered.map((m) => {
+                            const isDefault = m === curDefault;
+                            const isChecked = isDefault || provSelectedModels.includes(m);
+                            return (
+                              <div
+                                key={m}
+                                class="flex items-center justify-between gap-2 px-2 py-1 rounded-lg border transition"
+                                style={{
+                                  background: isChecked ? 'var(--bg-card)' : 'transparent',
+                                  borderColor: isDefault
+                                    ? 'var(--accent)'
+                                    : isChecked
+                                      ? 'var(--border-strong)'
+                                      : 'transparent',
+                                }}
+                              >
+                                <label class="flex items-center gap-2 min-w-0 flex-1 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={() => toggleProvModel(m)}
+                                    class="accent-[var(--accent)] cursor-pointer shrink-0"
+                                  />
+                                  <span class="font-mono text-[11px] truncate" title={m}>
+                                    {m}
+                                  </span>
+                                </label>
+                                {isDefault ? (
+                                  <span
+                                    class="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                                    style={{
+                                      background: 'var(--accent-soft)',
+                                      color: 'var(--accent)',
+                                    }}
+                                  >
+                                    默认
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDefaultProvModel(m)}
+                                    class="text-[10px] px-1.5 py-0.5 rounded border cursor-pointer shrink-0 transition hover:opacity-100 opacity-75"
+                                    style={{
+                                      borderColor: 'var(--border-subtle)',
+                                      color: 'var(--text-secondary)',
+                                    }}
+                                  >
+                                    设为默认
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
               </form>
 
               <div class="space-y-2">

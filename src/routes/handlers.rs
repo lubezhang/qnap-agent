@@ -403,6 +403,85 @@ pub async fn delete_provider(
     }
 }
 
+#[derive(Deserialize)]
+pub struct FetchProviderModelsInput {
+    pub id: Option<String>,
+    pub kind: crate::contracts::ProviderKind,
+    pub base_url: String,
+    pub api_key: Option<String>,
+}
+
+pub async fn fetch_provider_models(
+    State(state): State<AppState>,
+    Json(input): Json<FetchProviderModelsInput>,
+) -> Response {
+    let base_url = input.base_url.trim().to_string();
+    if base_url.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "请先填写 Base URL");
+    }
+    if let Err(e) = validate_outbound_url(&base_url) {
+        return json_err(StatusCode::FORBIDDEN, e.to_string());
+    }
+
+    let existing = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|id| {
+            state
+                .storage
+                .with_core_read(|c| core_repo::get_provider(c, id))
+                .ok()
+                .flatten()
+        });
+
+    let key = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            existing.as_ref().and_then(|p| {
+                state
+                    .vault
+                    .get_secret(&p.cred_alias)
+                    .ok()
+                    .flatten()
+                    .map(|z| z.as_str().to_string())
+            })
+        });
+
+    let temp_provider = ProviderRecord {
+        id: existing
+            .as_ref()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| "probe-temp".into()),
+        name: existing
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "probe".into()),
+        kind: input.kind,
+        base_url,
+        default_model: existing
+            .as_ref()
+            .map(|p| p.default_model.clone())
+            .unwrap_or_default(),
+        models: Vec::new(),
+        cred_alias: existing
+            .as_ref()
+            .map(|p| p.cred_alias.clone())
+            .unwrap_or_default(),
+        has_api_key: key.is_some(),
+        enabled: true,
+        updated_at: Utc::now(),
+    };
+
+    let result = state.llm.probe(&temp_provider, key.as_deref()).await;
+    Json(result).into_response()
+}
+
 pub async fn probe_provider(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -438,7 +517,8 @@ pub async fn probe_provider(
             }
         }
         result.models = cleaned_models;
-        if merged != provider.models {
+        // Only auto-populate models when provider doesn't yet have a curated multi-model list
+        if provider.models.len() <= 1 && merged != provider.models {
             let mut updated = provider.clone();
             updated.models = merged;
             updated.updated_at = Utc::now();

@@ -578,69 +578,129 @@ impl LlmGateway for HttpLlmGateway {
     async fn probe(&self, provider: &ProviderRecord, api_key: Option<&str>) -> ProbeResult {
         let start = Instant::now();
         let base = provider.base_url.trim_end_matches('/');
-        let req = match provider.kind {
+
+        let mut candidate_urls: Vec<String> = Vec::new();
+        match provider.kind {
             ProviderKind::OpenaiCompat => {
-                let url = format!("{base}/models");
-                let mut b = self.client.get(&url).timeout(Duration::from_secs(12));
-                if let Some(k) = api_key.filter(|k| !k.is_empty()) {
-                    b = b.bearer_auth(k);
+                if base.ends_with("/chat/completions") {
+                    let prefix = base.trim_end_matches("/chat/completions");
+                    candidate_urls.push(format!("{prefix}/models"));
+                } else {
+                    candidate_urls.push(format!("{base}/models"));
+                    if !base.ends_with("/v1") && !base.contains("/v1/") {
+                        candidate_urls.push(format!("{base}/v1/models"));
+                    }
                 }
-                b
             }
             ProviderKind::Anthropic => {
-                let url = if base.ends_with("/v1") {
-                    format!("{base}/models")
+                if base.ends_with("/v1") {
+                    candidate_urls.push(format!("{base}/models"));
                 } else {
-                    format!("{base}/v1/models")
-                };
-                self.client
-                    .get(&url)
-                    .header("x-api-key", api_key.unwrap_or(""))
-                    .header("anthropic-version", "2023-06-01")
-                    .timeout(Duration::from_secs(12))
-            }
-        };
-
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                let latency_ms = start.elapsed().as_millis() as u64;
-                if status.is_success() {
-                    let body: Value = resp.json().await.unwrap_or(Value::Null);
-                    let models: Vec<String> = body
-                        .get("data")
-                        .and_then(|d| d.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(String::from))
-                                .take(50)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    ProbeResult {
-                        ok: true,
-                        latency_ms,
-                        message: format!("连通成功（发现 {} 个模型）", models.len()),
-                        models,
-                    }
-                } else {
-                    let text = resp.text().await.unwrap_or_default();
-                    ProbeResult {
-                        ok: false,
-                        latency_ms,
-                        message: format!("HTTP {status}: {}", truncate_err(&text)),
-                        models: Vec::new(),
-                    }
+                    candidate_urls.push(format!("{base}/v1/models"));
+                    candidate_urls.push(format!("{base}/models"));
                 }
             }
-            Err(e) => ProbeResult {
-                ok: false,
-                latency_ms: start.elapsed().as_millis() as u64,
-                message: format!("网络请求失败: {e}"),
+        }
+
+        let mut last_err = String::new();
+        let mut last_ok_empty = false;
+
+        for url in &candidate_urls {
+            let req = match provider.kind {
+                ProviderKind::OpenaiCompat => {
+                    let mut b = self.client.get(url).timeout(Duration::from_secs(12));
+                    if let Some(k) = api_key.filter(|k| !k.is_empty()) {
+                        b = b.bearer_auth(k);
+                    }
+                    b
+                }
+                ProviderKind::Anthropic => self
+                    .client
+                    .get(url)
+                    .header("x-api-key", api_key.unwrap_or(""))
+                    .header("anthropic-version", "2023-06-01")
+                    .timeout(Duration::from_secs(12)),
+            };
+
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        let body: Value = resp.json().await.unwrap_or(Value::Null);
+                        let models = extract_model_ids(&body);
+                        if !models.is_empty() {
+                            return ProbeResult {
+                                ok: true,
+                                latency_ms: start.elapsed().as_millis() as u64,
+                                message: format!("连通成功（发现 {} 个模型）", models.len()),
+                                models,
+                            };
+                        }
+                        last_ok_empty = true;
+                    } else {
+                        let text = resp.text().await.unwrap_or_default();
+                        last_err = format!("HTTP {status}: {}", truncate_err(&text));
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("网络请求失败: {e}");
+                }
+            }
+        }
+
+        let latency_ms = start.elapsed().as_millis() as u64;
+        if last_ok_empty {
+            ProbeResult {
+                ok: true,
+                latency_ms,
+                message: "连通成功（未返回模型列表）".into(),
                 models: Vec::new(),
-            },
+            }
+        } else {
+            ProbeResult {
+                ok: false,
+                latency_ms,
+                message: if last_err.is_empty() {
+                    "无法获取模型列表".into()
+                } else {
+                    last_err
+                },
+                models: Vec::new(),
+            }
         }
     }
+}
+
+fn extract_model_ids(body: &Value) -> Vec<String> {
+    let arr = body
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| body.get("models").and_then(|d| d.as_array()))
+        .or_else(|| body.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let candidate = item
+            .as_str()
+            .or_else(|| item.get("id").and_then(|v| v.as_str()))
+            .or_else(|| item.get("name").and_then(|v| v.as_str()));
+        if let Some(raw) = candidate {
+            let trimmed = raw.trim().trim_start_matches("models/");
+            if !trimmed.is_empty()
+                && trimmed != "-"
+                && trimmed != "null"
+                && !out.iter().any(|x| x == trimmed)
+            {
+                out.push(trimmed.to_string());
+                if out.len() >= 200 {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn truncate_err(s: &str) -> String {

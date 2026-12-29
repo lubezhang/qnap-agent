@@ -115,6 +115,19 @@ export const api = {
       `/api/settings/providers/${encodeURIComponent(id)}/probe`,
       { method: 'POST' },
     ),
+  fetchProviderModels: (input: {
+    id?: string;
+    kind: ProviderKind;
+    base_url: string;
+    api_key?: string;
+  }) =>
+    request<{ ok: boolean; latency_ms: number; message: string; models: string[] }>(
+      '/api/settings/providers/models',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    ),
 
   putRoots: (roots: string[]) =>
     request<{ roots: string[] }>('/api/settings/roots', {

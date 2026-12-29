@@ -58,6 +58,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/nas/overview", get(handlers::nas_overview))
         // Settings
         .route("/api/settings/providers", put(handlers::upsert_provider))
+        .route("/api/settings/providers/models", post(handlers::fetch_provider_models))
         .route("/api/settings/providers/{id}", delete(handlers::delete_provider))
         .route("/api/settings/providers/{id}/probe", post(handlers::probe_provider))
         .route("/api/settings/roots", get(handlers::get_roots).put(handlers::put_roots))
