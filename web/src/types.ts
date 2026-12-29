@@ -307,3 +307,84 @@ export interface BootstrapData {
   update_status?: UpdateStatus | null;
   latest_seq: number;
 }
+
+export interface BotTemplate {
+  id: string;
+  name: string;
+  emoji: string;
+  color: string;
+  category: string;
+  tagline: string;
+  role_summary: string;
+  group_name?: string | null;
+  soul_md: string;
+  approval_mode: ApprovalMode;
+  recommended_tools: string[];
+  recommended_apps: string[];
+  tags: string[];
+}
+
+export interface BuiltinMcpService {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  icon: string;
+  tools: ToolSpec[];
+  enabled_bot_ids: string[];
+}
+
+export interface McpToolInfo {
+  name: string;
+  description: string;
+  input_schema: any;
+}
+
+export interface McpServerRecord {
+  id: string;
+  name: string;
+  description: string;
+  endpoint_url: string;
+  transport: string;
+  cred_alias: string;
+  has_auth_token: boolean;
+  headers: Record<string, string>;
+  enabled: boolean;
+  allowed_bot_ids: string[];
+  tools: McpToolInfo[];
+  status: 'connected' | 'error' | 'idle' | string;
+  last_error: string | null;
+  last_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ComposioConfigView {
+  configured: boolean;
+  base_url: string;
+  entity_id: string;
+  last_synced_at: string | null;
+}
+
+export interface ComposioAppRecord {
+  toolkit_slug: string;
+  display_name: string;
+  category: string;
+  description: string;
+  icon: string;
+  connected: boolean;
+  connected_account_id: string | null;
+  account_label: string | null;
+  status: string;
+  allowed_bot_ids: string[];
+  tools: McpToolInfo[];
+  updated_at: string;
+}
+
+export interface AppCenterOverview {
+  templates: BotTemplate[];
+  builtin_mcp_services: BuiltinMcpService[];
+  mcp_servers: McpServerRecord[];
+  composio_config: ComposioConfigView;
+  composio_apps: ComposioAppRecord[];
+}

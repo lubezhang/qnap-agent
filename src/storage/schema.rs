@@ -262,6 +262,52 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 4 {
+        // Schema v4: App Center — custom MCP servers & Composio connected apps
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mcp_servers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                endpoint_url TEXT NOT NULL,
+                transport TEXT NOT NULL DEFAULT 'streamable_http',
+                cred_alias TEXT NOT NULL,
+                has_auth_token INTEGER NOT NULL DEFAULT 0,
+                headers_json TEXT NOT NULL DEFAULT '{}',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                allowed_bot_ids_json TEXT NOT NULL DEFAULT '[]',
+                tools_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'idle',
+                last_error TEXT,
+                last_synced_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS composio_apps (
+                toolkit_slug TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'Productivity',
+                description TEXT NOT NULL DEFAULT '',
+                icon TEXT NOT NULL DEFAULT '🔌',
+                connected INTEGER NOT NULL DEFAULT 0,
+                connected_account_id TEXT,
+                account_label TEXT,
+                status TEXT NOT NULL DEFAULT 'disconnected',
+                allowed_bot_ids_json TEXT NOT NULL DEFAULT '[]',
+                tools_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .context("apply core.db schema v4")?;
+
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+            params![now],
+        )?;
+    }
+
     seed_defaults(conn)?;
 
     Ok(())

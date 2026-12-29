@@ -11,6 +11,7 @@ import {
   loadBootstrap,
   mobileLeftOpen,
   mobileRightOpen,
+  openAppCenter,
   openBotInspector,
   openSettings,
   pendingRequests,
@@ -1402,15 +1403,21 @@ export function Sidebar() {
 
           <button
             type="button"
-            onClick={() => openSettings('roots')}
-            class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
-            style={{ color: 'var(--text-secondary)' }}
-            title="应用与目录权限配置"
+            onClick={() => openAppCenter('all')}
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] cursor-pointer transition hover:opacity-100 opacity-90"
+            style={{
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-primary)',
+            }}
+            title="打开应用中心（Bot 模板 · MCP 服务 · Composio）"
           >
-            <span>应用</span>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-            </svg>
+            <span class="font-medium">应用</span>
+            <span class="inline-flex items-center gap-0.5 text-[10px] opacity-80">
+              <span>🧩</span>
+              <span>🔌</span>
+              <span>⚡</span>
+            </span>
           </button>
 
           <button

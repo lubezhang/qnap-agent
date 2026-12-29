@@ -1507,3 +1507,733 @@ pub async fn upload_update(
         Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
+
+// --- App Center: Bot Templates, MCP Servers & Composio ---
+
+fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contracts::AppCenterOverview> {
+    let bots = state.storage.with_core_read(core_repo::list_bots)?;
+    let mcp_servers = state.storage.with_core_read(core_repo::list_mcp_servers)?;
+    let comp_cfg = state.storage.with_core_read(core_repo::get_composio_config)?;
+    let stored_apps = state.storage.with_core_read(core_repo::list_composio_apps)?;
+
+    let all_specs = state.tools.all_specs();
+    let templates = crate::integrations::templates::curated_bot_templates();
+    let builtin_mcp_services =
+        crate::integrations::templates::builtin_mcp_services(&all_specs, &bots);
+    let composio_apps = crate::integrations::composio::merge_with_catalog(stored_apps);
+    let configured = state
+        .vault
+        .has_secret(crate::integrations::composio::COMPOSIO_API_KEY_ALIAS);
+
+    Ok(crate::contracts::AppCenterOverview {
+        templates,
+        builtin_mcp_services,
+        mcp_servers,
+        composio_config: crate::contracts::ComposioConfigView {
+            configured,
+            base_url: comp_cfg.base_url,
+            entity_id: comp_cfg.entity_id,
+            last_synced_at: comp_cfg.last_synced_at,
+        },
+        composio_apps,
+    })
+}
+
+pub async fn get_app_center(State(state): State<AppState>) -> Response {
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct InstallTemplateInput {
+    pub name: Option<String>,
+    pub group_name: Option<String>,
+    #[serde(default)]
+    pub join_room_ids: Vec<String>,
+}
+
+pub async fn install_bot_template(
+    State(state): State<AppState>,
+    AxumPath(template_id): AxumPath<String>,
+    body: Option<Json<InstallTemplateInput>>,
+) -> Response {
+    let templates = crate::integrations::templates::curated_bot_templates();
+    let Some(tpl) = templates.into_iter().find(|t| t.id == template_id) else {
+        return json_err(StatusCode::NOT_FOUND, "未找到指定的 Bot 模板");
+    };
+
+    let input = body.map(|b| b.0).unwrap_or_default();
+    let existing_bots = match state.storage.with_core_read(core_repo::list_bots) {
+        Ok(list) => list,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let base_name = input
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tpl.name)
+        .to_string();
+
+    let mut final_name = base_name.clone();
+    if existing_bots
+        .iter()
+        .any(|b| !b.hidden && b.name.trim().eq_ignore_ascii_case(&final_name))
+    {
+        for idx in 2..=99 {
+            let candidate = format!("{base_name} {idx}");
+            if !existing_bots
+                .iter()
+                .any(|b| !b.hidden && b.name.trim().eq_ignore_ascii_case(&candidate))
+            {
+                final_name = candidate;
+                break;
+            }
+        }
+    }
+
+    let valid_tools: Vec<String> = state
+        .tools
+        .all_specs()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+
+    let allowed_roots = state
+        .storage
+        .with_core_read(core_repo::get_allowed_roots)
+        .unwrap_or_default();
+
+    let params = bot_ops::CreateBotParams {
+        name: final_name,
+        emoji: Some(tpl.emoji.clone()),
+        color: Some(tpl.color.clone()),
+        role_summary: Some(tpl.role_summary.clone()),
+        group_name: input.group_name.or(tpl.group_name.clone()),
+        soul_md: Some(tpl.soul_md.clone()),
+        provider_id: None,
+        model: None,
+        approval_mode: Some(tpl.approval_mode),
+        allowed_tools: tpl.recommended_tools.clone(),
+        allowed_roots,
+        memory_grants: Vec::new(),
+        pinned: true,
+        join_room_ids: input.join_room_ids,
+        onboarding: false,
+    };
+
+    let outcome = match bot_ops::create_bot_flow(
+        &state.storage,
+        &state.memory,
+        &state.undo,
+        &state.bus,
+        &valid_tools,
+        bot_ops::CreateBotActor::Owner,
+        params,
+    ) {
+        Ok(o) => o,
+        Err(bot_ops::BotCreateError::BadRequest(msg)) => {
+            return json_err(StatusCode::BAD_REQUEST, msg);
+        }
+        Err(bot_ops::BotCreateError::Forbidden(msg)) => {
+            return json_err(StatusCode::FORBIDDEN, msg);
+        }
+        Err(bot_ops::BotCreateError::Internal(msg)) => {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, msg);
+        }
+    };
+
+    // Auto-grant any already-connected recommended Composio apps to the newly installed Bot
+    if !tpl.recommended_apps.is_empty() {
+        let new_bot_id = outcome.bot.id.clone();
+        let rec_apps = tpl.recommended_apps.clone();
+        let _ = state.storage.with_core_write(|c| {
+            for slug in &rec_apps {
+                if let Some(mut app) = core_repo::get_composio_app(c, slug)?
+                    && app.connected
+                    && !app.allowed_bot_ids.iter().any(|id| id == &new_bot_id)
+                {
+                    app.allowed_bot_ids.push(new_bot_id.clone());
+                    app.updated_at = Utc::now();
+                    core_repo::upsert_composio_app(c, &app)?;
+                }
+            }
+            Ok(())
+        });
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "bot": outcome.bot,
+            "main_thread": outcome.main_thread,
+            "joined_rooms": outcome.joined_rooms,
+            "undo_id": outcome.undo_id,
+            "template_id": tpl.id,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct BotAccessPatch {
+    pub bot_ids: Vec<String>,
+}
+
+pub async fn patch_builtin_mcp_bots(
+    State(state): State<AppState>,
+    AxumPath(service_id): AxumPath<String>,
+    Json(body): Json<BotAccessPatch>,
+) -> Response {
+    let Some(service_tools) =
+        crate::integrations::templates::builtin_mcp_service_tool_names(&service_id)
+    else {
+        return json_err(StatusCode::NOT_FOUND, "未找到该内置 MCP 服务");
+    };
+
+    let target_bots: std::collections::HashSet<String> = body.bot_ids.into_iter().collect();
+    let res = state.storage.with_core_write(|c| {
+        let bots = core_repo::list_bots(c)?;
+        for mut bot in bots {
+            if bot.hidden {
+                continue;
+            }
+            let should_enable = target_bots.contains(&bot.id);
+            let mut changed = false;
+            if should_enable {
+                for &t in service_tools {
+                    if !bot.allowed_tools.iter().any(|x| x == t) {
+                        bot.allowed_tools.push(t.to_string());
+                        changed = true;
+                    }
+                }
+            } else {
+                let before = bot.allowed_tools.len();
+                bot.allowed_tools.retain(|x| !service_tools.contains(&x.as_str()));
+                if bot.allowed_tools.len() != before {
+                    changed = true;
+                }
+            }
+            if changed {
+                bot.updated_at = Utc::now();
+                core_repo::upsert_bot(c, &bot)?;
+            }
+        }
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.builtin_mcp.bots",
+            &service_id,
+            "ok",
+            &format!("enabled_bots={}", target_bots.len()),
+        )?;
+        Ok(())
+    });
+
+    if let Err(e) = res {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn upsert_mcp_server(
+    State(state): State<AppState>,
+    Json(input): Json<crate::contracts::UpsertMcpServerInput>,
+) -> Response {
+    let name = input.name.trim().to_string();
+    let endpoint_url = input.endpoint_url.trim().to_string();
+    if name.is_empty() || endpoint_url.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "MCP 服务器名称与端点地址不能为空");
+    }
+    if !(endpoint_url.starts_with("http://") || endpoint_url.starts_with("https://")) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "MCP 端点地址必须以 http:// 或 https:// 开头",
+        );
+    }
+
+    let id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("mcp-{}", Uuid::now_v7().simple()));
+    let cred_alias = format!("mcp_token_{id}");
+
+    let existing = state
+        .storage
+        .with_core_read(|c| core_repo::get_mcp_server(c, &id))
+        .ok()
+        .flatten();
+
+    if let Some(tok) = input.auth_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(e) = state.vault.set_secret(&cred_alias, tok) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+    let has_auth_token = state.vault.has_secret(&cred_alias);
+    let token_plain = if has_auth_token {
+        state
+            .vault
+            .get_secret(&cred_alias)
+            .ok()
+            .flatten()
+            .map(|z| z.to_string())
+    } else {
+        None
+    };
+
+    // Attempt live tool discovery right away (non-fatal: still saves config with error status if unreachable)
+    let (tools, status, last_error, last_synced_at) =
+        match crate::integrations::mcp_client::discover_tools(
+            &endpoint_url,
+            token_plain.as_deref(),
+            &input.headers,
+        )
+        .await
+        {
+            Ok(list) => (list, "connected".to_string(), None, Some(Utc::now())),
+            Err(e) => (
+                existing.as_ref().map(|x| x.tools.clone()).unwrap_or_default(),
+                "error".to_string(),
+                Some(e.to_string()),
+                existing.as_ref().and_then(|x| x.last_synced_at),
+            ),
+        };
+
+    let now = Utc::now();
+    let rec = crate::contracts::McpServerRecord {
+        id: id.clone(),
+        name,
+        description: input.description.trim().to_string(),
+        endpoint_url,
+        transport: "streamable_http".into(),
+        cred_alias,
+        has_auth_token,
+        headers: input.headers,
+        enabled: input.enabled,
+        allowed_bot_ids: input.allowed_bot_ids,
+        tools,
+        status,
+        last_error,
+        last_synced_at,
+        created_at: existing.as_ref().map(|x| x.created_at).unwrap_or(now),
+        updated_at: now,
+    };
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::upsert_mcp_server(c, &rec)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.mcp.upsert",
+            &rec.id,
+            &rec.status,
+            &format!("name={} tools={}", rec.name, rec.tools.len()),
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    Json(rec).into_response()
+}
+
+pub async fn delete_mcp_server(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let existing = state
+        .storage
+        .with_core_read(|c| core_repo::get_mcp_server(c, &id))
+        .ok()
+        .flatten();
+    if let Some(srv) = existing {
+        let _ = state.vault.delete_secret(&srv.cred_alias);
+    }
+    match state.storage.with_core_write(|c| {
+        let deleted = core_repo::delete_mcp_server(c, &id)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.mcp.delete",
+            &id,
+            if deleted { "ok" } else { "noop" },
+            "deleted custom MCP server",
+        )?;
+        Ok(deleted)
+    }) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn sync_mcp_server(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some(mut srv) = state
+        .storage
+        .with_core_read(|c| core_repo::get_mcp_server(c, &id))
+        .ok()
+        .flatten()
+    else {
+        return json_err(StatusCode::NOT_FOUND, "未找到该 MCP 服务器");
+    };
+
+    let token_plain = if srv.has_auth_token {
+        state
+            .vault
+            .get_secret(&srv.cred_alias)
+            .ok()
+            .flatten()
+            .map(|z| z.to_string())
+    } else {
+        None
+    };
+
+    match crate::integrations::mcp_client::discover_tools(
+        &srv.endpoint_url,
+        token_plain.as_deref(),
+        &srv.headers,
+    )
+    .await
+    {
+        Ok(tools) => {
+            srv.tools = tools;
+            srv.status = "connected".into();
+            srv.last_error = None;
+            srv.last_synced_at = Some(Utc::now());
+        }
+        Err(e) => {
+            srv.status = "error".into();
+            srv.last_error = Some(e.to_string());
+        }
+    }
+    srv.updated_at = Utc::now();
+
+    if let Err(e) = state
+        .storage
+        .with_core_write(|c| core_repo::upsert_mcp_server(c, &srv))
+    {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    Json(srv).into_response()
+}
+
+pub async fn patch_mcp_server_bots(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<BotAccessPatch>,
+) -> Response {
+    let Some(mut srv) = state
+        .storage
+        .with_core_read(|c| core_repo::get_mcp_server(c, &id))
+        .ok()
+        .flatten()
+    else {
+        return json_err(StatusCode::NOT_FOUND, "未找到该 MCP 服务器");
+    };
+    srv.allowed_bot_ids = body.bot_ids;
+    srv.updated_at = Utc::now();
+    if let Err(e) = state
+        .storage
+        .with_core_write(|c| core_repo::upsert_mcp_server(c, &srv))
+    {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    Json(srv).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PutComposioConfigInput {
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub entity_id: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+}
+
+pub async fn put_composio_config(
+    State(state): State<AppState>,
+    Json(input): Json<PutComposioConfigInput>,
+) -> Response {
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_composio_config)
+        .unwrap_or_default();
+
+    if let Some(url) = input.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.base_url = url.to_string();
+    }
+    if let Some(eid) = input.entity_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.entity_id = eid.to_string();
+    }
+
+    if input.clear_api_key {
+        let _ = state
+            .vault
+            .delete_secret(crate::integrations::composio::COMPOSIO_API_KEY_ALIAS);
+    } else if let Some(key) = input.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(e) = state
+            .vault
+            .set_secret(crate::integrations::composio::COMPOSIO_API_KEY_ALIAS, key)
+        {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+
+    let mut sync_error: Option<String> = None;
+    if let Ok(Some(key)) = state
+        .vault
+        .get_secret(crate::integrations::composio::COMPOSIO_API_KEY_ALIAS)
+    {
+        let existing = state
+            .storage
+            .with_core_read(core_repo::list_composio_apps)
+            .unwrap_or_default();
+        match crate::integrations::composio::sync_accounts(&cfg.base_url, key.as_str(), &existing)
+            .await
+        {
+            Ok(synced) => {
+                cfg.last_synced_at = Some(Utc::now());
+                let _ = state.storage.with_core_write(|c| {
+                    for app in &synced {
+                        core_repo::upsert_composio_app(c, app)?;
+                    }
+                    Ok(())
+                });
+            }
+            Err(e) => {
+                sync_error = Some(e.to_string());
+            }
+        }
+    }
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_composio_config(c, &cfg)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.composio.config",
+            "composio",
+            if sync_error.is_none() { "ok" } else { "warn" },
+            &format!("base_url={} entity_id={}", cfg.base_url, cfg.entity_id),
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(json!({
+            "overview": overview,
+            "sync_error": sync_error,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn sync_composio(State(state): State<AppState>) -> Response {
+    let Some(key) = state
+        .vault
+        .get_secret(crate::integrations::composio::COMPOSIO_API_KEY_ALIAS)
+        .ok()
+        .flatten()
+    else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "请先配置 Composio API Key 后再同步",
+        );
+    };
+
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_composio_config)
+        .unwrap_or_default();
+    let existing = state
+        .storage
+        .with_core_read(core_repo::list_composio_apps)
+        .unwrap_or_default();
+
+    match crate::integrations::composio::sync_accounts(&cfg.base_url, key.as_str(), &existing).await
+    {
+        Ok(synced) => {
+            cfg.last_synced_at = Some(Utc::now());
+            if let Err(e) = state.storage.with_core_write(|c| {
+                for app in &synced {
+                    core_repo::upsert_composio_app(c, app)?;
+                }
+                core_repo::set_composio_config(c, &cfg)?;
+                Ok(())
+            }) {
+                return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            }
+            match build_app_center_overview(&state) {
+                Ok(overview) => Json(overview).into_response(),
+                Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Default, Deserialize)]
+pub struct ConnectComposioInput {
+    pub callback_url: Option<String>,
+}
+
+pub async fn connect_composio_app(
+    State(state): State<AppState>,
+    AxumPath(toolkit_slug): AxumPath<String>,
+    body: Option<Json<ConnectComposioInput>>,
+) -> Response {
+    let Some(key) = state
+        .vault
+        .get_secret(crate::integrations::composio::COMPOSIO_API_KEY_ALIAS)
+        .ok()
+        .flatten()
+    else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "尚未配置 Composio API Key，请先在应用中心顶部配置密钥",
+        );
+    };
+    let cfg = state
+        .storage
+        .with_core_read(core_repo::get_composio_config)
+        .unwrap_or_default();
+    let cb = body.and_then(|b| b.0.callback_url);
+
+    match crate::integrations::composio::initiate_connection(
+        &cfg.base_url,
+        key.as_str(),
+        &cfg.entity_id,
+        &toolkit_slug,
+        cb.as_deref(),
+    )
+    .await
+    {
+        Ok((redirect_url, connected_account_id)) => Json(json!({
+            "toolkit_slug": toolkit_slug.to_ascii_lowercase(),
+            "redirect_url": redirect_url,
+            "connected_account_id": connected_account_id,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn disconnect_composio_app(
+    State(state): State<AppState>,
+    AxumPath(toolkit_slug): AxumPath<String>,
+) -> Response {
+    let slug = toolkit_slug.trim().to_ascii_lowercase();
+    let existing = state
+        .storage
+        .with_core_read(|c| core_repo::get_composio_app(c, &slug))
+        .ok()
+        .flatten();
+
+    if let Some(ref app) = existing
+        && let Some(ref acc_id) = app.connected_account_id
+        && let Ok(Some(key)) = state
+            .vault
+            .get_secret(crate::integrations::composio::COMPOSIO_API_KEY_ALIAS)
+    {
+        let cfg = state
+            .storage
+            .with_core_read(core_repo::get_composio_config)
+            .unwrap_or_default();
+        if let Err(e) =
+            crate::integrations::composio::disconnect_account(&cfg.base_url, key.as_str(), acc_id)
+                .await
+        {
+            return json_err(StatusCode::BAD_GATEWAY, e.to_string());
+        }
+    }
+
+    if let Some(mut app) = existing {
+        app.connected = false;
+        app.connected_account_id = None;
+        app.status = "disconnected".into();
+        app.tools.clear();
+        app.updated_at = Utc::now();
+        let _ = state.storage.with_core_write(|c| {
+            core_repo::upsert_composio_app(c, &app)?;
+            core_repo::append_audit(
+                c,
+                "owner",
+                "app_center.composio.disconnect",
+                &slug,
+                "ok",
+                "disconnected composio app",
+            )?;
+            Ok(())
+        });
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn patch_composio_app_bots(
+    State(state): State<AppState>,
+    AxumPath(toolkit_slug): AxumPath<String>,
+    Json(body): Json<BotAccessPatch>,
+) -> Response {
+    let slug = toolkit_slug.trim().to_ascii_lowercase();
+    let existing = state
+        .storage
+        .with_core_read(|c| core_repo::get_composio_app(c, &slug))
+        .ok()
+        .flatten();
+
+    let mut app = if let Some(a) = existing {
+        a
+    } else if let Some(cat) = crate::integrations::composio::curated_catalog()
+        .iter()
+        .find(|c| c.slug == slug)
+    {
+        crate::contracts::ComposioAppRecord {
+            toolkit_slug: slug.clone(),
+            display_name: cat.display_name.into(),
+            category: cat.category.into(),
+            description: cat.description.into(),
+            icon: cat.icon.into(),
+            connected: false,
+            connected_account_id: None,
+            account_label: None,
+            status: "disconnected".into(),
+            allowed_bot_ids: Vec::new(),
+            tools: Vec::new(),
+            updated_at: Utc::now(),
+        }
+    } else {
+        return json_err(StatusCode::NOT_FOUND, "未找到该 Composio 应用");
+    };
+
+    app.allowed_bot_ids = body.bot_ids;
+    app.updated_at = Utc::now();
+
+    if let Err(e) = state
+        .storage
+        .with_core_write(|c| core_repo::upsert_composio_app(c, &app))
+    {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    Json(app).into_response()
+}

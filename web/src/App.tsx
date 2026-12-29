@@ -1,5 +1,6 @@
 import { useEffect } from 'preact/hooks';
 import { api } from './api/client';
+import { AppCenterModal } from './components/AppCenterModal';
 import { AuthScreen } from './components/AuthScreen';
 import { BotPanel } from './components/BotPanel';
 import { BrandIcon } from './components/BrandIcon';
@@ -224,6 +225,7 @@ export function App() {
       </div>
 
       <UndoDrawer />
+      <AppCenterModal />
       <CreateBotModal />
       <SettingsModal />
 

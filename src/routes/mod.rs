@@ -96,6 +96,40 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/requests/{req_id}/respond", post(handlers::respond_request))
         .route("/api/undo", get(handlers::list_undo))
         .route("/api/undo/{undo_id}/revert", post(handlers::revert_undo))
+        // App Center (Bot Templates, Built-in & Custom MCP Servers, Composio)
+        .route("/api/app-center", get(handlers::get_app_center))
+        .route(
+            "/api/app-center/templates/{template_id}/install",
+            post(handlers::install_bot_template),
+        )
+        .route(
+            "/api/app-center/builtin-mcp/{service_id}/bots",
+            patch(handlers::patch_builtin_mcp_bots),
+        )
+        .route("/api/app-center/mcp", put(handlers::upsert_mcp_server))
+        .route("/api/app-center/mcp/{id}", delete(handlers::delete_mcp_server))
+        .route("/api/app-center/mcp/{id}/sync", post(handlers::sync_mcp_server))
+        .route("/api/app-center/mcp/{id}/bots", patch(handlers::patch_mcp_server_bots))
+        .route(
+            "/api/app-center/composio/config",
+            put(handlers::put_composio_config),
+        )
+        .route(
+            "/api/app-center/composio/sync",
+            post(handlers::sync_composio),
+        )
+        .route(
+            "/api/app-center/composio/connect/{toolkit_slug}",
+            post(handlers::connect_composio_app),
+        )
+        .route(
+            "/api/app-center/composio/accounts/{toolkit_slug}",
+            delete(handlers::disconnect_composio_app),
+        )
+        .route(
+            "/api/app-center/composio/apps/{toolkit_slug}/bots",
+            patch(handlers::patch_composio_app_bots),
+        )
         // Auto-Updater & Manual QPKG Upload
         .route("/api/update/status", get(handlers::get_update_status))
         .route("/api/update/config", put(handlers::put_update_config))

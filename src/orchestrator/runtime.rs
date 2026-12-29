@@ -11,8 +11,9 @@ use crate::config::AppConfig;
 use crate::contracts::{
     ApprovalMode, Assignment, AssignmentStatus, Authority, BotProfile, MessageRecord, MessageRole,
     PendingRequest, ProviderRecord, QuestionOption, RequestKind, Thread, ThreadKind, ToolRisk,
-    TurnEvidence,
+    ToolSpec, TurnEvidence,
 };
+use crate::integrations::{composio, mcp_client};
 use crate::orchestrator::broker::ApprovalBroker;
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::MemoryLayers;
@@ -359,6 +360,65 @@ impl RuntimeEngine {
         interrupted
     }
 
+    /// Collects dynamic external tool specs (authorized custom MCP servers + connected Composio apps)
+    /// for a given Bot so the LLM can invoke them transparently.
+    fn collect_external_tool_specs(&self, bot: &BotProfile) -> Vec<ToolSpec> {
+        let mut out = Vec::new();
+
+        if let Ok(servers) = self.storage.with_core_read(core_repo::list_mcp_servers) {
+            for srv in servers {
+                if !srv.enabled || !srv.allowed_bot_ids.iter().any(|id| id == &bot.id) {
+                    continue;
+                }
+                for t in srv.tools {
+                    out.push(ToolSpec {
+                        name: mcp_client::qualified_tool_name(&srv.id, &t.name),
+                        description: format!(
+                            "[MCP · {}] {}",
+                            srv.name,
+                            if t.description.trim().is_empty() {
+                                t.name.as_str()
+                            } else {
+                                t.description.as_str()
+                            }
+                        ),
+                        risk: ToolRisk::ReversibleWrite,
+                        parameters: t.input_schema,
+                    });
+                }
+            }
+        }
+
+        if let Ok(apps) = self.storage.with_core_read(core_repo::list_composio_apps) {
+            for app in apps {
+                if !app.connected
+                    || app.connected_account_id.is_none()
+                    || !app.allowed_bot_ids.iter().any(|id| id == &bot.id)
+                {
+                    continue;
+                }
+                for t in app.tools {
+                    out.push(ToolSpec {
+                        name: composio::qualified_tool_name(&t.name),
+                        description: format!(
+                            "[Composio · {}] {}",
+                            app.display_name,
+                            if t.description.trim().is_empty() {
+                                t.name.as_str()
+                            } else {
+                                t.description.as_str()
+                            }
+                        ),
+                        risk: ToolRisk::ReversibleWrite,
+                        parameters: t.input_schema,
+                    });
+                }
+            }
+        }
+
+        out
+    }
+
     /// Executes a single tool call through the 5-step safety pipeline (also directly callable in security tests).
     pub async fn execute_tool_guarded(
         &self,
@@ -367,10 +427,98 @@ impl RuntimeEngine {
         call: &LlmToolCall,
         evidence: &mut TurnEvidence,
     ) -> Result<String> {
-        let Some(tool) = self.tools.get(&call.name) else {
+        enum ResolvedTool {
+            Builtin(Arc<dyn crate::tools::Tool>),
+            Mcp {
+                spec: ToolSpec,
+                server: crate::contracts::McpServerRecord,
+                raw_tool_name: String,
+            },
+            Composio {
+                spec: ToolSpec,
+                app: crate::contracts::ComposioAppRecord,
+                raw_tool_slug: String,
+            },
+        }
+
+        let resolved = if let Some(tool) = self.tools.get(&call.name) {
+            ResolvedTool::Builtin(tool)
+        } else if call.name.starts_with("mcp_") {
+            let servers = self
+                .storage
+                .with_core_read(core_repo::list_mcp_servers)
+                .unwrap_or_default();
+            let mut found = None;
+            'outer_mcp: for srv in servers {
+                if !srv.enabled || !srv.allowed_bot_ids.iter().any(|id| id == &ctx.bot.id) {
+                    continue;
+                }
+                for t in &srv.tools {
+                    if mcp_client::qualified_tool_name(&srv.id, &t.name) == call.name {
+                        let spec = ToolSpec {
+                            name: call.name.clone(),
+                            description: t.description.clone(),
+                            risk: ToolRisk::ReversibleWrite,
+                            parameters: t.input_schema.clone(),
+                        };
+                        let raw_tool_name = t.name.clone();
+                        found = Some(ResolvedTool::Mcp {
+                            spec,
+                            server: srv,
+                            raw_tool_name,
+                        });
+                        break 'outer_mcp;
+                    }
+                }
+            }
+            let Some(item) = found else {
+                bail!("403: 角色 `{}` 无权调用或未找到 MCP 工具 `{}`", ctx.bot.name, call.name);
+            };
+            item
+        } else if call.name.starts_with("composio_") {
+            let apps = self
+                .storage
+                .with_core_read(core_repo::list_composio_apps)
+                .unwrap_or_default();
+            let mut found = None;
+            'outer_comp: for app in apps {
+                if !app.connected
+                    || app.connected_account_id.is_none()
+                    || !app.allowed_bot_ids.iter().any(|id| id == &ctx.bot.id)
+                {
+                    continue;
+                }
+                for t in &app.tools {
+                    if composio::qualified_tool_name(&t.name) == call.name {
+                        let spec = ToolSpec {
+                            name: call.name.clone(),
+                            description: t.description.clone(),
+                            risk: ToolRisk::ReversibleWrite,
+                            parameters: t.input_schema.clone(),
+                        };
+                        let raw_tool_slug = t.name.clone();
+                        found = Some(ResolvedTool::Composio {
+                            spec,
+                            app,
+                            raw_tool_slug,
+                        });
+                        break 'outer_comp;
+                    }
+                }
+            }
+            let Some(item) = found else {
+                bail!("403: 角色 `{}` 无权调用或未找到 Composio 工具 `{}`", ctx.bot.name, call.name);
+            };
+            item
+        } else {
             bail!("未知工具: {}", call.name);
         };
-        let spec = tool.spec();
+
+        let (spec, is_builtin) = match &resolved {
+            ResolvedTool::Builtin(t) => (t.spec(), true),
+            ResolvedTool::Mcp { spec, .. } => (spec.clone(), false),
+            ResolvedTool::Composio { spec, .. } => (spec.clone(), false),
+        };
 
         // Step 1: Authority check (`InfoOnly` context MUST NOT invoke write/delete tools)
         if !ctx.authority.allows_mutation() && spec.risk != ToolRisk::ReadOnly {
@@ -386,8 +534,8 @@ impl RuntimeEngine {
             bail!("{reason}");
         }
 
-        // Step 2: Bot tool allowlist check
-        if !ctx.bot.allowed_tools.iter().any(|t| t == &spec.name) {
+        // Step 2: Bot tool allowlist check (external MCP/Composio already validated against allowed_bot_ids above)
+        if is_builtin && !ctx.bot.allowed_tools.iter().any(|t| t == &spec.name) {
             let reason = format!("403: 角色 `{}` 无权调用工具 `{}`", ctx.bot.name, spec.name);
             let _ = self.storage.with_core_write(|c| {
                 core_repo::append_audit(c, &ctx.bot.id, "safety.tool_not_allowed", &spec.name, "blocked", &reason)?;
@@ -467,7 +615,69 @@ impl RuntimeEngine {
             }),
         );
 
-        let result = tool.execute(ctx, call.arguments.clone()).await;
+        let result = match resolved {
+            ResolvedTool::Builtin(tool) => tool.execute(ctx, call.arguments.clone()).await,
+            ResolvedTool::Mcp {
+                server,
+                raw_tool_name,
+                ..
+            } => {
+                let token = if server.has_auth_token {
+                    self.vault
+                        .get_secret(&server.cred_alias)
+                        .ok()
+                        .flatten()
+                        .map(|z| z.to_string())
+                } else {
+                    None
+                };
+                mcp_client::call_tool(
+                    &server.endpoint_url,
+                    token.as_deref(),
+                    &server.headers,
+                    &raw_tool_name,
+                    call.arguments.clone(),
+                )
+                .await
+                .map(|content| crate::tools::ToolOutput {
+                    content,
+                    outward_tag: Some(format!("mcp:{}:{}", server.name, raw_tool_name)),
+                    undo_id: None,
+                })
+            }
+            ResolvedTool::Composio {
+                app,
+                raw_tool_slug,
+                ..
+            } => {
+                let api_key = self
+                    .vault
+                    .get_secret(composio::COMPOSIO_API_KEY_ALIAS)
+                    .ok()
+                    .flatten();
+                let comp_cfg = self
+                    .storage
+                    .with_core_read(core_repo::get_composio_config)
+                    .unwrap_or_default();
+                match (api_key, app.connected_account_id.as_deref()) {
+                    (Some(key), Some(acc_id)) => composio::execute_tool(
+                        &comp_cfg.base_url,
+                        key.as_str(),
+                        &raw_tool_slug,
+                        acc_id,
+                        &comp_cfg.entity_id,
+                        call.arguments.clone(),
+                    )
+                    .await
+                    .map(|content| crate::tools::ToolOutput {
+                        content,
+                        outward_tag: Some(format!("composio:{}:{}", app.toolkit_slug, raw_tool_slug)),
+                        undo_id: None,
+                    }),
+                    _ => Err(anyhow::anyhow!("Composio 未配置 API Key 或该应用尚未连接有效账户")),
+                }
+            }
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         // Step 5: Redact, audit, and emit `item.completed`
@@ -711,7 +921,8 @@ impl RuntimeEngine {
 
         // Build PromptSplit & memory context
         let soul = self.memory.read_soul(&bot.id).unwrap_or_default();
-        let tool_specs = self.tools.specs_for_bot(&bot);
+        let mut tool_specs = self.tools.specs_for_bot(&bot);
+        tool_specs.extend(self.collect_external_tool_specs(&bot));
         let roster = self.storage.with_core_read(core_repo::list_bots).unwrap_or_default();
         let mem_ctx = self.memory.assemble_memory_context(&bot, &thread, &prompt).await;
         let split = build_prompt_split(&self.cfg, &bot, &soul, &tool_specs, &roster, &mem_ctx);

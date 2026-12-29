@@ -1,7 +1,10 @@
 import type {
+  AppCenterOverview,
   BootstrapData,
   BotProfile,
+  ComposioAppRecord,
   JournalEntry,
+  McpServerRecord,
   MemoryFileView,
   MessageRecord,
   NasOverview,
@@ -338,4 +341,93 @@ export const api = {
 
       xhr.send(file);
     }),
+
+  // --- App Center ---
+  getAppCenter: () => request<AppCenterOverview>('/api/app-center'),
+  installBotTemplate: (
+    templateId: string,
+    input?: { name?: string; group_name?: string; join_room_ids?: string[] },
+  ) =>
+    request<{
+      bot: BotProfile;
+      main_thread: Thread;
+      joined_rooms?: string[];
+      undo_id?: string;
+      template_id: string;
+    }>(`/api/app-center/templates/${encodeURIComponent(templateId)}/install`, {
+      method: 'POST',
+      body: JSON.stringify(input || {}),
+    }),
+  patchBuiltinMcpBots: (serviceId: string, bot_ids: string[]) =>
+    request<AppCenterOverview>(
+      `/api/app-center/builtin-mcp/${encodeURIComponent(serviceId)}/bots`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ bot_ids }),
+      },
+    ),
+  upsertMcpServer: (input: {
+    id?: string;
+    name: string;
+    description?: string;
+    endpoint_url: string;
+    auth_token?: string;
+    headers?: Record<string, string>;
+    enabled?: boolean;
+    allowed_bot_ids?: string[];
+  }) =>
+    request<McpServerRecord>('/api/app-center/mcp', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  deleteMcpServer: (id: string) =>
+    request<{ deleted: boolean }>(`/api/app-center/mcp/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  syncMcpServer: (id: string) =>
+    request<McpServerRecord>(`/api/app-center/mcp/${encodeURIComponent(id)}/sync`, {
+      method: 'POST',
+    }),
+  patchMcpServerBots: (id: string, bot_ids: string[]) =>
+    request<McpServerRecord>(`/api/app-center/mcp/${encodeURIComponent(id)}/bots`, {
+      method: 'PATCH',
+      body: JSON.stringify({ bot_ids }),
+    }),
+  putComposioConfig: (input: {
+    api_key?: string;
+    base_url?: string;
+    entity_id?: string;
+    clear_api_key?: boolean;
+  }) =>
+    request<{ overview: AppCenterOverview; sync_error?: string | null }>(
+      '/api/app-center/composio/config',
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    ),
+  syncComposio: () =>
+    request<AppCenterOverview>('/api/app-center/composio/sync', { method: 'POST' }),
+  connectComposioApp: (toolkitSlug: string, callback_url?: string) =>
+    request<{
+      toolkit_slug: string;
+      redirect_url: string;
+      connected_account_id?: string | null;
+    }>(`/api/app-center/composio/connect/${encodeURIComponent(toolkitSlug)}`, {
+      method: 'POST',
+      body: JSON.stringify(callback_url ? { callback_url } : {}),
+    }),
+  disconnectComposioApp: (toolkitSlug: string) =>
+    request<AppCenterOverview>(
+      `/api/app-center/composio/accounts/${encodeURIComponent(toolkitSlug)}`,
+      { method: 'DELETE' },
+    ),
+  patchComposioAppBots: (toolkitSlug: string, bot_ids: string[]) =>
+    request<ComposioAppRecord>(
+      `/api/app-center/composio/apps/${encodeURIComponent(toolkitSlug)}/bots`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ bot_ids }),
+      },
+    ),
 };

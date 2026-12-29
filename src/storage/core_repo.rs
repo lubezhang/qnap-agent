@@ -1,5 +1,6 @@
 use crate::contracts::{
-    ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotGroup, BotProfile, MemoryGrant,
+    ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotGroup, BotProfile,
+    ComposioAppRecord, ComposioConfigRecord, McpServerRecord, McpToolInfo, MemoryGrant,
     ProviderKind, ProviderRecord, Room, RoutingMode, Thread, ThreadKind, TurnEvidence, UndoAction,
     UndoEntry,
 };
@@ -8,6 +9,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 fn parse_dt(s: &str) -> DateTime<Utc> {
@@ -913,6 +915,201 @@ pub fn mark_undo_reverted(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
         "UPDATE undo_ledger SET reverted = 1, reverted_at = ?2 WHERE id = ?1",
         params![id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+// --- App Center: MCP Servers ---
+
+fn map_mcp_server_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<McpServerRecord> {
+    let headers_json: String = r.get(7)?;
+    let allowed_json: String = r.get(9)?;
+    let tools_json: String = r.get(10)?;
+    let last_synced: Option<String> = r.get(13)?;
+    Ok(McpServerRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        endpoint_url: r.get(3)?,
+        transport: r.get(4)?,
+        cred_alias: r.get(5)?,
+        has_auth_token: r.get::<_, i64>(6)? != 0,
+        headers: serde_json::from_str::<BTreeMap<String, String>>(&headers_json).unwrap_or_default(),
+        enabled: r.get::<_, i64>(8)? != 0,
+        allowed_bot_ids: serde_json::from_str::<Vec<String>>(&allowed_json).unwrap_or_default(),
+        tools: serde_json::from_str::<Vec<McpToolInfo>>(&tools_json).unwrap_or_default(),
+        status: r.get(11)?,
+        last_error: r.get(12)?,
+        last_synced_at: last_synced.as_deref().map(parse_dt),
+        created_at: parse_dt(&r.get::<_, String>(14)?),
+        updated_at: parse_dt(&r.get::<_, String>(15)?),
+    })
+}
+
+pub fn list_mcp_servers(conn: &Connection) -> Result<Vec<McpServerRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, description, endpoint_url, transport, cred_alias, has_auth_token,
+                headers_json, enabled, allowed_bot_ids_json, tools_json, status, last_error,
+                last_synced_at, created_at, updated_at
+         FROM mcp_servers ORDER BY created_at DESC",
+    )?;
+    let rows = stmt.query_map([], map_mcp_server_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_mcp_server(conn: &Connection, id: &str) -> Result<Option<McpServerRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, description, endpoint_url, transport, cred_alias, has_auth_token,
+                headers_json, enabled, allowed_bot_ids_json, tools_json, status, last_error,
+                last_synced_at, created_at, updated_at
+         FROM mcp_servers WHERE id = ?1",
+    )?;
+    Ok(stmt.query_row(params![id], map_mcp_server_row).optional()?)
+}
+
+pub fn upsert_mcp_server(conn: &Connection, rec: &McpServerRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO mcp_servers (
+            id, name, description, endpoint_url, transport, cred_alias, has_auth_token,
+            headers_json, enabled, allowed_bot_ids_json, tools_json, status, last_error,
+            last_synced_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            description = excluded.description,
+            endpoint_url = excluded.endpoint_url,
+            transport = excluded.transport,
+            cred_alias = excluded.cred_alias,
+            has_auth_token = excluded.has_auth_token,
+            headers_json = excluded.headers_json,
+            enabled = excluded.enabled,
+            allowed_bot_ids_json = excluded.allowed_bot_ids_json,
+            tools_json = excluded.tools_json,
+            status = excluded.status,
+            last_error = excluded.last_error,
+            last_synced_at = excluded.last_synced_at,
+            updated_at = excluded.updated_at",
+        params![
+            rec.id,
+            rec.name,
+            rec.description,
+            rec.endpoint_url,
+            rec.transport,
+            rec.cred_alias,
+            if rec.has_auth_token { 1 } else { 0 },
+            serde_json::to_string(&rec.headers)?,
+            if rec.enabled { 1 } else { 0 },
+            serde_json::to_string(&rec.allowed_bot_ids)?,
+            serde_json::to_string(&rec.tools)?,
+            rec.status,
+            rec.last_error,
+            rec.last_synced_at.map(|t| t.to_rfc3339()),
+            rec.created_at.to_rfc3339(),
+            rec.updated_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn delete_mcp_server(conn: &Connection, id: &str) -> Result<bool> {
+    let n = conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+    Ok(n > 0)
+}
+
+// --- App Center: Composio Config & Apps ---
+
+pub fn get_composio_config(conn: &Connection) -> Result<ComposioConfigRecord> {
+    match get_setting(conn, "composio_config")? {
+        Some(v) => Ok(serde_json::from_value(v).unwrap_or_default()),
+        None => Ok(ComposioConfigRecord::default()),
+    }
+}
+
+pub fn set_composio_config(conn: &Connection, cfg: &ComposioConfigRecord) -> Result<()> {
+    set_setting(conn, "composio_config", &serde_json::to_value(cfg)?)
+}
+
+fn map_composio_app_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ComposioAppRecord> {
+    let allowed_json: String = r.get(9)?;
+    let tools_json: String = r.get(10)?;
+    Ok(ComposioAppRecord {
+        toolkit_slug: r.get(0)?,
+        display_name: r.get(1)?,
+        category: r.get(2)?,
+        description: r.get(3)?,
+        icon: r.get(4)?,
+        connected: r.get::<_, i64>(5)? != 0,
+        connected_account_id: r.get(6)?,
+        account_label: r.get(7)?,
+        status: r.get(8)?,
+        allowed_bot_ids: serde_json::from_str::<Vec<String>>(&allowed_json).unwrap_or_default(),
+        tools: serde_json::from_str::<Vec<McpToolInfo>>(&tools_json).unwrap_or_default(),
+        updated_at: parse_dt(&r.get::<_, String>(11)?),
+    })
+}
+
+pub fn list_composio_apps(conn: &Connection) -> Result<Vec<ComposioAppRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT toolkit_slug, display_name, category, description, icon, connected,
+                connected_account_id, account_label, status, allowed_bot_ids_json,
+                tools_json, updated_at
+         FROM composio_apps ORDER BY connected DESC, display_name ASC",
+    )?;
+    let rows = stmt.query_map([], map_composio_app_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_composio_app(conn: &Connection, slug: &str) -> Result<Option<ComposioAppRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT toolkit_slug, display_name, category, description, icon, connected,
+                connected_account_id, account_label, status, allowed_bot_ids_json,
+                tools_json, updated_at
+         FROM composio_apps WHERE toolkit_slug = ?1",
+    )?;
+    Ok(stmt.query_row(params![slug], map_composio_app_row).optional()?)
+}
+
+pub fn upsert_composio_app(conn: &Connection, rec: &ComposioAppRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO composio_apps (
+            toolkit_slug, display_name, category, description, icon, connected,
+            connected_account_id, account_label, status, allowed_bot_ids_json,
+            tools_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(toolkit_slug) DO UPDATE SET
+            display_name = excluded.display_name,
+            category = excluded.category,
+            description = excluded.description,
+            icon = excluded.icon,
+            connected = excluded.connected,
+            connected_account_id = excluded.connected_account_id,
+            account_label = excluded.account_label,
+            status = excluded.status,
+            allowed_bot_ids_json = excluded.allowed_bot_ids_json,
+            tools_json = excluded.tools_json,
+            updated_at = excluded.updated_at",
+        params![
+            rec.toolkit_slug,
+            rec.display_name,
+            rec.category,
+            rec.description,
+            rec.icon,
+            if rec.connected { 1 } else { 0 },
+            rec.connected_account_id,
+            rec.account_label,
+            rec.status,
+            serde_json::to_string(&rec.allowed_bot_ids)?,
+            serde_json::to_string(&rec.tools)?,
+            rec.updated_at.to_rfc3339(),
+        ],
     )?;
     Ok(())
 }

@@ -7,6 +7,7 @@ pub const APP_GITHUB_REPO: &str = env!("APP_GITHUB_REPO");
 pub mod adapters;
 pub mod config;
 pub mod contracts;
+pub mod integrations;
 pub mod orchestrator;
 pub mod routes;
 pub mod storage;

@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -427,4 +428,135 @@ pub struct SystemPressure {
     pub low_memory: bool,
     pub threshold_mb: u64,
     pub sampled_at: DateTime<Utc>,
+}
+
+// --- App Center: Bot Templates, MCP Services & Composio ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotTemplate {
+    pub id: String,
+    pub name: String,
+    pub emoji: String,
+    pub color: String,
+    pub category: String,
+    pub tagline: String,
+    pub role_summary: String,
+    #[serde(default)]
+    pub group_name: Option<String>,
+    pub soul_md: String,
+    pub approval_mode: ApprovalMode,
+    pub recommended_tools: Vec<String>,
+    pub recommended_apps: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltinMcpService {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub icon: String,
+    pub tools: Vec<ToolSpec>,
+    pub enabled_bot_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolInfo {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub endpoint_url: String,
+    pub transport: String,
+    pub cred_alias: String,
+    pub has_auth_token: bool,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_bot_ids: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<McpToolInfo>,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertMcpServerInput {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub endpoint_url: String,
+    /// Write-only; omitted or empty preserves existing token in vault on update.
+    pub auth_token: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_bot_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposioConfigRecord {
+    pub base_url: String,
+    pub entity_id: String,
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+impl Default for ComposioConfigRecord {
+    fn default() -> Self {
+        Self {
+            base_url: "https://backend.composio.dev/api/v3".into(),
+            entity_id: "qnap-owner".into(),
+            last_synced_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposioConfigView {
+    pub configured: bool,
+    pub base_url: String,
+    pub entity_id: String,
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposioAppRecord {
+    pub toolkit_slug: String,
+    pub display_name: String,
+    pub category: String,
+    pub description: String,
+    pub icon: String,
+    pub connected: bool,
+    pub connected_account_id: Option<String>,
+    pub account_label: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub allowed_bot_ids: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<McpToolInfo>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppCenterOverview {
+    pub templates: Vec<BotTemplate>,
+    pub builtin_mcp_services: Vec<BuiltinMcpService>,
+    pub mcp_servers: Vec<McpServerRecord>,
+    pub composio_config: ComposioConfigView,
+    pub composio_apps: Vec<ComposioAppRecord>,
 }

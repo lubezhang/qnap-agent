@@ -1,0 +1,1620 @@
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { api } from '../api/client';
+import {
+  appCenterTab,
+  bots,
+  loadBootstrap,
+  mobileLeftOpen,
+  selectThread,
+  showAppCenter,
+  showToast,
+} from '../state/store';
+import type {
+  AppCenterOverview,
+  BotProfile,
+  BotTemplate,
+  BuiltinMcpService,
+  ComposioAppRecord,
+  McpServerRecord,
+} from '../types';
+
+function BotAccessEditor({
+  allBots,
+  selectedIds,
+  busy,
+  onSave,
+  onCancel,
+}: {
+  allBots: BotProfile[];
+  selectedIds: string[];
+  busy: boolean;
+  onSave: (nextIds: string[]) => void;
+  onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState<string[]>(selectedIds);
+
+  function toggle(id: string) {
+    setDraft((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  return (
+    <div
+      class="mt-2.5 p-2.5 rounded-xl border space-y-2"
+      style={{ background: 'var(--bg-app)', borderColor: 'var(--border-strong)' }}
+    >
+      <div class="flex items-center justify-between text-[11px]">
+        <span class="font-medium" style={{ color: 'var(--text-primary)' }}>
+          选择允许使用此服务的机器人
+        </span>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setDraft(allBots.map((b) => b.id))}
+            class="underline cursor-pointer"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            全选
+          </button>
+          <button
+            type="button"
+            onClick={() => setDraft([])}
+            class="underline cursor-pointer"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            清空
+          </button>
+        </div>
+      </div>
+      <div class="flex flex-wrap gap-1.5">
+        {allBots.map((b) => {
+          const active = draft.includes(b.id);
+          return (
+            <button
+              key={b.id}
+              type="button"
+              onClick={() => toggle(b.id)}
+              class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition"
+              style={{
+                background: active ? 'var(--accent-soft)' : 'var(--bg-card)',
+                borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                color: active ? 'var(--accent)' : 'var(--text-secondary)',
+              }}
+            >
+              <span>{b.emoji}</span>
+              <span class="truncate max-w-[110px]">{b.name}</span>
+              {active && <span>✓</span>}
+            </button>
+          );
+        })}
+      </div>
+      <div class="flex items-center justify-end gap-1.5 pt-1">
+        <button
+          type="button"
+          onClick={onCancel}
+          class="px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer"
+          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => onSave(draft)}
+          class="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer disabled:opacity-50"
+          style={{ background: 'var(--accent)', color: '#fff' }}
+        >
+          {busy ? '保存中...' : '保存权限'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function AppCenterModal() {
+  const open = showAppCenter.value;
+  const tab = appCenterTab.value;
+
+  const [overview, setOverview] = useState<AppCenterOverview | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [search, setSearch] = useState('');
+  const [tplCategory, setTplCategory] = useState<string>('全部');
+  const [composioCategory, setComposioCategory] = useState<string>('全部');
+
+  // Expanded panels / editors
+  const [expandedServiceId, setExpandedServiceId] = useState<string | null>(null);
+  const [editingAccessKey, setEditingAccessKey] = useState<string | null>(null);
+  const [previewTplId, setPreviewTplId] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  // Add / edit custom MCP server form
+  const [showMcpForm, setShowMcpForm] = useState(false);
+  const [mcpEditId, setMcpEditId] = useState<string | null>(null);
+  const [mcpName, setMcpName] = useState('');
+  const [mcpUrl, setMcpUrl] = useState('');
+  const [mcpDesc, setMcpDesc] = useState('');
+  const [mcpToken, setMcpToken] = useState('');
+  const [mcpAllowedBots, setMcpAllowedBots] = useState<string[]>([]);
+
+  // Composio key setup form
+  const [showComposioKeyForm, setShowComposioKeyForm] = useState(false);
+  const [compApiKey, setCompApiKey] = useState('');
+  const [compEntityId, setCompEntityId] = useState('qnap-owner');
+  const [compBaseUrl, setCompBaseUrl] = useState('https://backend.composio.dev/api/v3');
+  const compKeyInputRef = useRef<HTMLInputElement>(null);
+
+  const visibleBots = useMemo(() => bots.value.filter((b) => !b.hidden), [bots.value]);
+  const botMap = useMemo(() => {
+    const m = new Map<string, BotProfile>();
+    for (const b of visibleBots) m.set(b.id, b);
+    return m;
+  }, [visibleBots]);
+
+  async function refreshOverview(silent = false) {
+    if (!silent) setLoading(true);
+    try {
+      const data = await api.getAppCenter();
+      setOverview(data);
+      setCompEntityId(data.composio_config.entity_id || 'qnap-owner');
+      setCompBaseUrl(data.composio_config.base_url || 'https://backend.composio.dev/api/v3');
+    } catch (err: any) {
+      showToast(err?.message || '加载应用中心失败', 'error');
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshOverview();
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') showAppCenter.value = false;
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open]);
+
+  if (!open) return null;
+
+  const q = search.trim().toLowerCase();
+
+  const templates = overview?.templates || [];
+  const builtinServices = overview?.builtin_mcp_services || [];
+  const customMcpServers = overview?.mcp_servers || [];
+  const composioConfig = overview?.composio_config;
+  const composioApps = overview?.composio_apps || [];
+
+  const templateCategories = ['全部', ...Array.from(new Set(templates.map((t) => t.category)))];
+  const composioCategories = ['全部', ...Array.from(new Set(composioApps.map((a) => a.category)))];
+
+  const filteredTemplates = templates.filter((t) => {
+    if (tplCategory !== '全部' && t.category !== tplCategory) return false;
+    if (!q) return true;
+    return (
+      t.name.toLowerCase().includes(q) ||
+      t.tagline.toLowerCase().includes(q) ||
+      t.category.toLowerCase().includes(q) ||
+      t.tags.some((tag) => tag.toLowerCase().includes(q))
+    );
+  });
+
+  const filteredBuiltinMcp = builtinServices.filter((s) => {
+    if (!q) return true;
+    return (
+      s.name.toLowerCase().includes(q) ||
+      s.description.toLowerCase().includes(q) ||
+      s.tools.some((t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q))
+    );
+  });
+
+  const filteredCustomMcp = customMcpServers.filter((s) => {
+    if (!q) return true;
+    return (
+      s.name.toLowerCase().includes(q) ||
+      s.description.toLowerCase().includes(q) ||
+      s.endpoint_url.toLowerCase().includes(q) ||
+      s.tools.some((t) => t.name.toLowerCase().includes(q))
+    );
+  });
+
+  const filteredComposio = composioApps.filter((a) => {
+    if (composioCategory !== '全部' && a.category !== composioCategory) return false;
+    if (!q) return true;
+    return (
+      a.display_name.toLowerCase().includes(q) ||
+      a.toolkit_slug.toLowerCase().includes(q) ||
+      a.description.toLowerCase().includes(q) ||
+      a.category.toLowerCase().includes(q)
+    );
+  });
+
+  const connectedComposio = filteredComposio.filter((a) => a.connected);
+  const availableComposio = filteredComposio.filter((a) => !a.connected);
+
+  const totalConnectedCount =
+    builtinServices.length +
+    customMcpServers.filter((s) => s.enabled && s.status === 'connected').length +
+    composioApps.filter((a) => a.connected).length;
+
+  function renderBotNamesSummary(ids: string[]) {
+    const matched = ids.map((id) => botMap.get(id)).filter(Boolean) as BotProfile[];
+    if (matched.length === 0) return '暂未分配机器人';
+    if (matched.length <= 3) return matched.map((b) => b.name).join('、');
+    return `${matched
+      .slice(0, 3)
+      .map((b) => b.name)
+      .join('、')} 等 ${matched.length} 个`;
+  }
+
+  function renderBotEmojiStack(ids: string[]) {
+    const matched = ids.map((id) => botMap.get(id)).filter(Boolean) as BotProfile[];
+    if (matched.length === 0) return null;
+    return (
+      <span class="inline-flex items-center -space-x-1 ml-1">
+        {matched.slice(0, 4).map((b) => (
+          <span
+            key={b.id}
+            class="w-4 h-4 rounded-full inline-flex items-center justify-center text-[10px] border"
+            style={{ background: 'var(--bg-app)', borderColor: 'var(--border-subtle)' }}
+            title={b.name}
+          >
+            {b.emoji}
+          </span>
+        ))}
+      </span>
+    );
+  }
+
+  // --- Handlers ---
+
+  async function onInstallTemplate(tpl: BotTemplate) {
+    setBusyKey(`tpl:${tpl.id}`);
+    try {
+      const res = await api.installBotTemplate(tpl.id);
+      await loadBootstrap();
+      showAppCenter.value = false;
+      mobileLeftOpen.value = false;
+      await selectThread(res.main_thread.id);
+      showToast(`✨ 已引用模板创建机器人：${res.bot.emoji} ${res.bot.name}`);
+    } catch (err: any) {
+      showToast(err?.message || '引用模板创建失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onSaveBuiltinBots(service: BuiltinMcpService, nextIds: string[]) {
+    setBusyKey(`builtin:${service.id}`);
+    try {
+      const next = await api.patchBuiltinMcpBots(service.id, nextIds);
+      setOverview(next);
+      setEditingAccessKey(null);
+      await loadBootstrap();
+      showToast(`已更新「${service.name}」的机器人访问权限`);
+    } catch (err: any) {
+      showToast(err?.message || '更新权限失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  function openNewMcpForm() {
+    setMcpEditId(null);
+    setMcpName('');
+    setMcpUrl('');
+    setMcpDesc('');
+    setMcpToken('');
+    setMcpAllowedBots(visibleBots.map((b) => b.id));
+    setShowMcpForm(true);
+    appCenterTab.value = 'mcp';
+  }
+
+  function openEditMcpForm(srv: McpServerRecord) {
+    setMcpEditId(srv.id);
+    setMcpName(srv.name);
+    setMcpUrl(srv.endpoint_url);
+    setMcpDesc(srv.description);
+    setMcpToken('');
+    setMcpAllowedBots(srv.allowed_bot_ids);
+    setShowMcpForm(true);
+  }
+
+  async function onSubmitMcpServer(e: Event) {
+    e.preventDefault();
+    if (!mcpName.trim() || !mcpUrl.trim()) {
+      showToast('请填写 MCP 服务器名称与端点地址', 'warn');
+      return;
+    }
+    setBusyKey('mcp:save');
+    try {
+      const saved = await api.upsertMcpServer({
+        id: mcpEditId || undefined,
+        name: mcpName.trim(),
+        description: mcpDesc.trim(),
+        endpoint_url: mcpUrl.trim(),
+        auth_token: mcpToken.trim() || undefined,
+        enabled: true,
+        allowed_bot_ids: mcpAllowedBots,
+      });
+      setShowMcpForm(false);
+      await refreshOverview(true);
+      if (saved.status === 'connected') {
+        showToast(`✅ MCP 服务器「${saved.name}」已连接，发现 ${saved.tools.length} 个工具`);
+      } else {
+        showToast(
+          `已保存 MCP 服务器「${saved.name}」，但探测失败：${saved.last_error || '请检查地址'}`,
+          'warn',
+        );
+      }
+    } catch (err: any) {
+      showToast(err?.message || '保存 MCP 服务器失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onSyncMcp(srv: McpServerRecord) {
+    setBusyKey(`mcp:sync:${srv.id}`);
+    try {
+      const updated = await api.syncMcpServer(srv.id);
+      await refreshOverview(true);
+      if (updated.status === 'connected') {
+        showToast(`✅ 「${updated.name}」同步成功，共 ${updated.tools.length} 个工具`);
+      } else {
+        showToast(`「${updated.name}」连接失败：${updated.last_error || '未知错误'}`, 'warn');
+      }
+    } catch (err: any) {
+      showToast(err?.message || '同步 MCP 失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onDeleteMcp(srv: McpServerRecord) {
+    setBusyKey(`mcp:del:${srv.id}`);
+    try {
+      await api.deleteMcpServer(srv.id);
+      await refreshOverview(true);
+      showToast(`已移除 MCP 服务器：${srv.name}`);
+    } catch (err: any) {
+      showToast(err?.message || '删除 MCP 失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onSaveMcpBots(srv: McpServerRecord, nextIds: string[]) {
+    setBusyKey(`mcp:bots:${srv.id}`);
+    try {
+      await api.patchMcpServerBots(srv.id, nextIds);
+      setEditingAccessKey(null);
+      await refreshOverview(true);
+      showToast(`已更新「${srv.name}」的机器人访问权限`);
+    } catch (err: any) {
+      showToast(err?.message || '更新权限失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onSaveComposioConfig(e: Event) {
+    e.preventDefault();
+    setBusyKey('composio:config');
+    try {
+      const res = await api.putComposioConfig({
+        api_key: compApiKey.trim() || undefined,
+        entity_id: compEntityId.trim() || 'qnap-owner',
+        base_url: compBaseUrl.trim() || 'https://backend.composio.dev/api/v3',
+      });
+      setOverview(res.overview);
+      setCompApiKey('');
+      setShowComposioKeyForm(false);
+      if (res.sync_error) {
+        showToast(`密钥已保存，但同步 Composio 账户失败：${res.sync_error}`, 'warn');
+      } else {
+        showToast('✅ Composio 配置已保存并完成账户同步');
+      }
+    } catch (err: any) {
+      showToast(err?.message || '保存 Composio 配置失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onSyncComposio() {
+    setBusyKey('composio:sync');
+    try {
+      const next = await api.syncComposio();
+      setOverview(next);
+      const activeCount = next.composio_apps.filter((a) => a.connected).length;
+      showToast(`✅ Composio 已同步，当前 ${activeCount} 个已连接应用`);
+    } catch (err: any) {
+      showToast(err?.message || '同步 Composio 失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onConnectComposioApp(app: ComposioAppRecord) {
+    if (!composioConfig?.configured) {
+      setShowComposioKeyForm(true);
+      window.setTimeout(() => compKeyInputRef.current?.focus(), 60);
+      showToast('请先填写 Composio API Key，即可一键 OAuth 授权连接应用', 'warn');
+      return;
+    }
+    setBusyKey(`composio:connect:${app.toolkit_slug}`);
+    try {
+      const res = await api.connectComposioApp(app.toolkit_slug, window.location.href);
+      window.open(res.redirect_url, '_blank', 'noopener,noreferrer');
+      showToast(`已打开 ${app.display_name} 授权页面，完成授权后点击右上角刷新同步`);
+    } catch (err: any) {
+      showToast(err?.message || `发起 ${app.display_name} 授权失败`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onDisconnectComposioApp(app: ComposioAppRecord) {
+    setBusyKey(`composio:disc:${app.toolkit_slug}`);
+    try {
+      const next = await api.disconnectComposioApp(app.toolkit_slug);
+      setOverview(next);
+      showToast(`已断开 ${app.display_name} 连接`);
+    } catch (err: any) {
+      showToast(err?.message || '断开连接失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onSaveComposioBots(app: ComposioAppRecord, nextIds: string[]) {
+    setBusyKey(`composio:bots:${app.toolkit_slug}`);
+    try {
+      await api.patchComposioAppBots(app.toolkit_slug, nextIds);
+      setEditingAccessKey(null);
+      await refreshOverview(true);
+      showToast(`已更新 ${app.display_name} 的机器人访问权限`);
+    } catch (err: any) {
+      showToast(err?.message || '更新权限失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  return (
+    <div
+      class="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/65"
+      onClick={() => (showAppCenter.value = false)}
+    >
+      <div
+        class="w-full max-w-[920px] h-[min(730px,88vh)] flex flex-col rounded-2xl border shadow-2xl overflow-hidden"
+        style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-subtle)' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header (MausBot-style) */}
+        <div
+          class="px-5 pt-4 pb-3 border-b shrink-0 space-y-3"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div class="flex items-start justify-between gap-3">
+            <div>
+              <h2 class="text-base font-semibold tracking-tight">应用中心</h2>
+              <p class="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                一键引用精选 Bot 模板，管理 Agent 可用的 MCP 服务器，或对接 Composio 连接云端应用。
+              </p>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <div
+                class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px]"
+                style={{
+                  background: 'var(--bg-card)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <span class="inline-flex -space-x-1 text-xs">
+                  <span>🖥️</span>
+                  <span>🗂️</span>
+                  <span>🔌</span>
+                </span>
+                <span>{totalConnectedCount} 个已就绪</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshOverview()}
+                disabled={loading}
+                class="w-7 h-7 rounded-lg border inline-flex items-center justify-center text-xs cursor-pointer transition hover:opacity-100 opacity-80 disabled:opacity-40"
+                style={{
+                  background: 'var(--bg-card)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+                title="刷新应用中心状态"
+              >
+                ↻
+              </button>
+              <button
+                type="button"
+                onClick={() => (showAppCenter.value = false)}
+                class="w-7 h-7 rounded-lg inline-flex items-center justify-center text-xs cursor-pointer transition hover:opacity-100 opacity-75"
+                style={{ color: 'var(--text-secondary)' }}
+                title="关闭"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+
+          {/* Search bar */}
+          <div class="relative">
+            <span
+              class="absolute left-3 top-1/2 -translate-y-1/2 text-xs pointer-events-none"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              🔍
+            </span>
+            <input
+              type="text"
+              value={search}
+              onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
+              placeholder="搜索 Bot 模板、MCP 服务或 Composio 应用..."
+              class="w-full pl-8 pr-8 py-2 rounded-xl border text-xs outline-none transition"
+              style={{
+                background: 'var(--bg-input)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-primary)',
+              }}
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                ✕
+              </button>
+            )}
+          </div>
+
+          {/* Filter pills + quick actions */}
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: '全部' },
+                  { id: 'templates', label: `Bot 模板 (${templates.length})` },
+                  {
+                    id: 'mcp',
+                    label: `MCP 服务 (${builtinServices.length + customMcpServers.length})`,
+                  },
+                  { id: 'composio', label: `Composio (${composioApps.length})` },
+                ] as const
+              ).map((item) => {
+                const active = tab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => (appCenterTab.value = item.id)}
+                    class="px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer transition border"
+                    style={{
+                      background: active ? 'var(--text-primary)' : 'var(--bg-card)',
+                      color: active ? 'var(--bg-app)' : 'var(--text-secondary)',
+                      borderColor: active ? 'var(--text-primary)' : 'var(--border-subtle)',
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={openNewMcpForm}
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition"
+                style={{
+                  background: 'var(--bg-card)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <span>+</span>
+                <span>添加 MCP 服务器</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  appCenterTab.value = tab === 'all' ? 'all' : 'composio';
+                  setShowComposioKeyForm((v) => !v);
+                }}
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition"
+                style={{
+                  background: composioConfig?.configured ? 'var(--accent-soft)' : 'var(--bg-card)',
+                  borderColor: composioConfig?.configured
+                    ? 'var(--accent)'
+                    : 'var(--border-subtle)',
+                  color: composioConfig?.configured ? 'var(--accent)' : 'var(--text-secondary)',
+                }}
+              >
+                <span>⚡</span>
+                <span>{composioConfig?.configured ? 'Composio 已配置' : '配置 Composio 密钥'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div class="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-6 text-xs">
+          {loading && !overview && (
+            <div class="py-16 text-center" style={{ color: 'var(--text-muted)' }}>
+              正在加载应用中心...
+            </div>
+          )}
+
+          {/* Composio API Key Config Drawer */}
+          {showComposioKeyForm && (
+            <form
+              onSubmit={onSaveComposioConfig}
+              class="p-4 rounded-2xl border space-y-3"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--accent)' }}
+            >
+              <div class="flex items-center justify-between">
+                <div>
+                  <div class="font-semibold text-xs flex items-center gap-1.5">
+                    <span>⚡</span>
+                    <span>对接 Composio（API Key 加密存入 vault.bin，只写不回显）</span>
+                  </div>
+                  <div class="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                    在{' '}
+                    <a
+                      href="https://app.composio.dev/settings"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="underline"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      app.composio.dev/settings
+                    </a>{' '}
+                    获取 Project API Key，保存后即可自动同步已连接账户并一键 OAuth 授权。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowComposioKeyForm(false)}
+                  class="text-xs cursor-pointer px-1.5"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  ✕
+                </button>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div class="sm:col-span-2 space-y-1">
+                  <label class="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                    Composio API Key {composioConfig?.configured ? '（已配置，留空保持不变）' : '*'}
+                  </label>
+                  <input
+                    ref={compKeyInputRef}
+                    type="password"
+                    value={compApiKey}
+                    onInput={(e) => setCompApiKey((e.target as HTMLInputElement).value)}
+                    placeholder={
+                      composioConfig?.configured
+                        ? '输入新密钥以覆盖现有配置...'
+                        : 'ak_xxxxxxxxxxxxxxxxxxxx'
+                    }
+                    class="w-full px-3 py-1.5 rounded-lg border outline-none text-xs"
+                    style={{
+                      background: 'var(--bg-input)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </div>
+                <div class="space-y-1">
+                  <label class="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                    Entity / User ID
+                  </label>
+                  <input
+                    type="text"
+                    value={compEntityId}
+                    onInput={(e) => setCompEntityId((e.target as HTMLInputElement).value)}
+                    placeholder="qnap-owner"
+                    class="w-full px-3 py-1.5 rounded-lg border outline-none text-xs"
+                    style={{
+                      background: 'var(--bg-input)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <input
+                  type="text"
+                  value={compBaseUrl}
+                  onInput={(e) => setCompBaseUrl((e.target as HTMLInputElement).value)}
+                  placeholder="https://backend.composio.dev/api/v3"
+                  class="flex-1 min-w-[220px] px-3 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                  style={{
+                    background: 'var(--bg-input)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                />
+                <div class="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowComposioKeyForm(false)}
+                    class="px-3 py-1.5 rounded-lg border text-[11px] cursor-pointer"
+                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busyKey === 'composio:config'}
+                    class="px-3.5 py-1.5 rounded-lg text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                    style={{ background: 'var(--accent)', color: '#fff' }}
+                  >
+                    {busyKey === 'composio:config' ? '保存并同步中...' : '保存并同步'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          {/* Add / Edit Custom MCP Server Form */}
+          {showMcpForm && (
+            <form
+              onSubmit={onSubmitMcpServer}
+              class="p-4 rounded-2xl border space-y-3"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--accent)' }}
+            >
+              <div class="flex items-center justify-between">
+                <div class="font-semibold text-xs">
+                  {mcpEditId ? '编辑自定义 MCP 服务器' : '添加自定义 MCP 服务器（Streamable HTTP）'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowMcpForm(false)}
+                  class="text-xs cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  ✕
+                </button>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div class="space-y-1">
+                  <label class="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                    服务名称 *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={mcpName}
+                    onInput={(e) => setMcpName((e.target as HTMLInputElement).value)}
+                    placeholder="如：HomeAssistant MCP / Context7"
+                    class="w-full px-3 py-1.5 rounded-lg border outline-none text-xs"
+                    style={{
+                      background: 'var(--bg-input)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </div>
+                <div class="space-y-1">
+                  <label class="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                    MCP Endpoint URL *
+                  </label>
+                  <input
+                    type="url"
+                    required
+                    value={mcpUrl}
+                    onInput={(e) => setMcpUrl((e.target as HTMLInputElement).value)}
+                    placeholder="https://example.com/mcp"
+                    class="w-full px-3 py-1.5 rounded-lg border outline-none text-xs font-mono"
+                    style={{
+                      background: 'var(--bg-input)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </div>
+                <div class="space-y-1">
+                  <label class="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                    Bearer Token / API Key（可选，加密存 vault.bin）
+                  </label>
+                  <input
+                    type="password"
+                    value={mcpToken}
+                    onInput={(e) => setMcpToken((e.target as HTMLInputElement).value)}
+                    placeholder={mcpEditId ? '留空保持原有密钥' : '可选鉴权密钥'}
+                    class="w-full px-3 py-1.5 rounded-lg border outline-none text-xs"
+                    style={{
+                      background: 'var(--bg-input)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </div>
+                <div class="space-y-1">
+                  <label class="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                    服务描述
+                  </label>
+                  <input
+                    type="text"
+                    value={mcpDesc}
+                    onInput={(e) => setMcpDesc((e.target as HTMLInputElement).value)}
+                    placeholder="简述该 MCP 提供的工具用途"
+                    class="w-full px-3 py-1.5 rounded-lg border outline-none text-xs"
+                    style={{
+                      background: 'var(--bg-input)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </div>
+              </div>
+              <div class="space-y-1">
+                <div class="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                  允许使用该 MCP 的机器人
+                </div>
+                <div class="flex flex-wrap gap-1.5">
+                  {visibleBots.map((b) => {
+                    const active = mcpAllowedBots.includes(b.id);
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() =>
+                          setMcpAllowedBots((prev) =>
+                            prev.includes(b.id) ? prev.filter((x) => x !== b.id) : [...prev, b.id],
+                          )
+                        }
+                        class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer"
+                        style={{
+                          background: active ? 'var(--accent-soft)' : 'var(--bg-app)',
+                          borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                          color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        <span>{b.emoji}</span>
+                        <span>{b.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div class="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowMcpForm(false)}
+                  class="px-3 py-1.5 rounded-lg border text-[11px] cursor-pointer"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyKey === 'mcp:save'}
+                  class="px-3.5 py-1.5 rounded-lg text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                  style={{ background: 'var(--accent)', color: '#fff' }}
+                >
+                  {busyKey === 'mcp:save' ? '连接探测中...' : '保存并探测工具'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* SECTION 1: Curated Bot Templates */}
+          {(tab === 'all' || tab === 'templates') && (
+            <section class="space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 class="text-[13px] font-semibold">推荐 Bot 模板</h3>
+                  <p class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    精选代表性角色，预设 SOUL.md 人设与工具权限，点击即可一键创建并开启对话
+                  </p>
+                </div>
+                {tab === 'templates' && (
+                  <div class="flex flex-wrap gap-1">
+                    {templateCategories.map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setTplCategory(cat)}
+                        class="px-2 py-0.5 rounded-full text-[10px] cursor-pointer border"
+                        style={{
+                          background: tplCategory === cat ? 'var(--accent-soft)' : 'transparent',
+                          borderColor:
+                            tplCategory === cat ? 'var(--accent)' : 'var(--border-subtle)',
+                          color: tplCategory === cat ? 'var(--accent)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {filteredTemplates.length === 0 ? (
+                <div
+                  class="py-6 text-center rounded-xl border text-[11px]"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                >
+                  未找到匹配的 Bot 模板
+                </div>
+              ) : (
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {filteredTemplates.map((tpl) => {
+                    const isBusy = busyKey === `tpl:${tpl.id}`;
+                    const isPreview = previewTplId === tpl.id;
+                    return (
+                      <div
+                        key={tpl.id}
+                        class="p-3.5 rounded-2xl border flex flex-col justify-between gap-2.5 transition"
+                        style={{
+                          background: 'var(--bg-card)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div class="flex items-start justify-between gap-3">
+                          <div class="flex items-start gap-2.5 min-w-0">
+                            <div
+                              class="w-10 h-10 rounded-xl flex items-center justify-center text-xl shrink-0 border"
+                              style={{
+                                background: `${tpl.color}1F`,
+                                borderColor: `${tpl.color}55`,
+                              }}
+                            >
+                              {tpl.emoji}
+                            </div>
+                            <div class="min-w-0">
+                              <div class="flex items-center gap-1.5 flex-wrap">
+                                <span class="font-semibold text-xs truncate">{tpl.name}</span>
+                                <span
+                                  class="px-1.5 py-0 rounded text-[10px]"
+                                  style={{
+                                    background: 'var(--bg-app)',
+                                    color: 'var(--text-muted)',
+                                  }}
+                                >
+                                  {tpl.category}
+                                </span>
+                              </div>
+                              <p
+                                class="text-[11px] mt-0.5 leading-relaxed line-clamp-2"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                {tpl.tagline}
+                              </p>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void onInstallTemplate(tpl)}
+                            class="px-3 py-1.5 rounded-xl text-[11px] font-medium shrink-0 cursor-pointer transition disabled:opacity-50"
+                            style={{
+                              background: 'var(--accent)',
+                              color: '#fff',
+                            }}
+                          >
+                            {isBusy ? '创建中...' : '一键引用'}
+                          </button>
+                        </div>
+
+                        <div class="flex items-center justify-between gap-2 text-[10px]">
+                          <div class="flex flex-wrap items-center gap-1">
+                            <span
+                              class="px-1.5 py-0.5 rounded-md"
+                              style={{
+                                background: 'var(--bg-app)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              内置工具 {tpl.recommended_tools.length}
+                            </span>
+                            {tpl.recommended_apps.map((slug) => (
+                              <span
+                                key={slug}
+                                class="px-1.5 py-0.5 rounded-md"
+                                style={{
+                                  background: 'var(--accent-soft)',
+                                  color: 'var(--accent)',
+                                }}
+                              >
+                                +{slug}
+                              </span>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewTplId(isPreview ? null : tpl.id)}
+                            class="underline cursor-pointer shrink-0"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {isPreview ? '收起人设' : '查看人设'}
+                          </button>
+                        </div>
+
+                        {isPreview && (
+                          <pre
+                            class="p-2.5 rounded-xl text-[11px] whitespace-pre-wrap leading-relaxed border"
+                            style={{
+                              background: 'var(--bg-app)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                            }}
+                          >
+                            {tpl.soul_md}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* SECTION 2: Agent Available MCP Services (Built-in + Custom) */}
+          {(tab === 'all' || tab === 'mcp') && (
+            <section class="space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <h3 class="text-[13px] font-semibold">Agent 已可用 MCP 服务</h3>
+                  <p class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    包含内置 NAS / 文件 / 记忆工具服务，以及你接入的外部 Streamable HTTP MCP 服务器
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openNewMcpForm}
+                  class="text-[11px] underline cursor-pointer shrink-0"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  + 添加外部 MCP
+                </button>
+              </div>
+
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {/* Built-in MCP Services */}
+                {filteredBuiltinMcp.map((srv) => {
+                  const accessKey = `builtin:${srv.id}`;
+                  const expanded = expandedServiceId === accessKey;
+                  const editing = editingAccessKey === accessKey;
+                  return (
+                    <div
+                      key={srv.id}
+                      class="p-3.5 rounded-2xl border flex flex-col gap-2"
+                      style={{
+                        background: 'var(--bg-card)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    >
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="flex items-start gap-2.5 min-w-0">
+                          <div
+                            class="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0 border"
+                            style={{
+                              background: 'var(--bg-app)',
+                              borderColor: 'var(--border-subtle)',
+                            }}
+                          >
+                            {srv.icon}
+                          </div>
+                          <div class="min-w-0">
+                            <div class="flex items-center gap-1.5 flex-wrap">
+                              <span class="font-semibold text-xs">{srv.name}</span>
+                              <span style={{ color: 'var(--accent)' }} title="内置就绪">
+                                ✓
+                              </span>
+                              {renderBotEmojiStack(srv.enabled_bot_ids)}
+                            </div>
+                            <p
+                              class="text-[11px] mt-0.5 leading-snug"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              {srv.description}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedServiceId(expanded ? null : accessKey)}
+                          class="px-2 py-1 rounded-lg border text-[10px] shrink-0 cursor-pointer"
+                          style={{
+                            background: 'var(--bg-app)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {srv.tools.length} 个工具 {expanded ? '▴' : '▾'}
+                        </button>
+                      </div>
+
+                      <div class="flex items-center justify-between gap-2 text-[11px] pt-0.5">
+                        <div class="truncate" style={{ color: 'var(--text-muted)' }}>
+                          使用：{renderBotNamesSummary(srv.enabled_bot_ids)}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setEditingAccessKey(editing ? null : accessKey)}
+                          class="underline cursor-pointer shrink-0"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          {editing ? '收起' : '更改'}
+                        </button>
+                      </div>
+
+                      <div
+                        class="flex items-center justify-between text-[10px] pt-1 border-t"
+                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                      >
+                        <span style={{ color: 'var(--accent)' }}>✓ 内置 · active</span>
+                        <span>{srv.category}</span>
+                      </div>
+
+                      {expanded && (
+                        <div
+                          class="p-2.5 rounded-xl border space-y-1.5"
+                          style={{
+                            background: 'var(--bg-app)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          {srv.tools.map((t) => (
+                            <div key={t.name} class="flex items-start justify-between gap-2 text-[11px]">
+                              <div class="min-w-0">
+                                <code class="font-mono text-[10px]" style={{ color: 'var(--accent)' }}>
+                                  {t.name}
+                                </code>
+                                <div class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                  {t.description}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {editing && (
+                        <BotAccessEditor
+                          allBots={visibleBots}
+                          selectedIds={srv.enabled_bot_ids}
+                          busy={busyKey === accessKey}
+                          onSave={(ids) => void onSaveBuiltinBots(srv, ids)}
+                          onCancel={() => setEditingAccessKey(null)}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* Custom MCP Servers */}
+                {filteredCustomMcp.map((srv) => {
+                  const accessKey = `mcp:${srv.id}`;
+                  const expanded = expandedServiceId === accessKey;
+                  const editing = editingAccessKey === accessKey;
+                  const connected = srv.status === 'connected';
+                  return (
+                    <div
+                      key={srv.id}
+                      class="p-3.5 rounded-2xl border flex flex-col gap-2"
+                      style={{
+                        background: 'var(--bg-card)',
+                        borderColor: connected ? 'var(--border-subtle)' : 'var(--warn)',
+                      }}
+                    >
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="flex items-start gap-2.5 min-w-0">
+                          <div
+                            class="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0 border"
+                            style={{
+                              background: 'var(--bg-app)',
+                              borderColor: 'var(--border-subtle)',
+                            }}
+                          >
+                            🔌
+                          </div>
+                          <div class="min-w-0">
+                            <div class="flex items-center gap-1.5 flex-wrap">
+                              <span class="font-semibold text-xs truncate">{srv.name}</span>
+                              {connected && (
+                                <span style={{ color: 'var(--accent)' }} title="已连接">
+                                  ✓
+                                </span>
+                              )}
+                              {renderBotEmojiStack(srv.allowed_bot_ids)}
+                            </div>
+                            <div
+                              class="text-[10px] font-mono truncate mt-0.5"
+                              style={{ color: 'var(--text-muted)' }}
+                              title={srv.endpoint_url}
+                            >
+                              {srv.endpoint_url}
+                            </div>
+                            {srv.description && (
+                              <p
+                                class="text-[11px] mt-0.5 line-clamp-1"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                {srv.description}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setExpandedServiceId(expanded ? null : accessKey)}
+                          class="px-2 py-1 rounded-lg border text-[10px] shrink-0 cursor-pointer"
+                          style={{
+                            background: 'var(--bg-app)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {srv.tools.length} 个工具 {expanded ? '▴' : '▾'}
+                        </button>
+                      </div>
+
+                      {srv.last_error && (
+                        <div
+                          class="px-2.5 py-1.5 rounded-lg text-[10px] break-all"
+                          style={{ background: 'var(--warn-soft)', color: 'var(--warn)' }}
+                        >
+                          {srv.last_error}
+                        </div>
+                      )}
+
+                      <div class="flex items-center justify-between gap-2 text-[11px]">
+                        <div class="truncate" style={{ color: 'var(--text-muted)' }}>
+                          使用：{renderBotNamesSummary(srv.allowed_bot_ids)}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setEditingAccessKey(editing ? null : accessKey)}
+                          class="underline cursor-pointer shrink-0"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          {editing ? '收起' : '更改'}
+                        </button>
+                      </div>
+
+                      <div
+                        class="flex items-center justify-between text-[10px] pt-1 border-t"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        <span style={{ color: connected ? 'var(--accent)' : 'var(--warn)' }}>
+                          {connected ? '✓ MCP · active' : '⚠ 未连接'}
+                        </span>
+                        <div class="flex items-center gap-2.5" style={{ color: 'var(--text-secondary)' }}>
+                          <button
+                            type="button"
+                            disabled={busyKey === `mcp:sync:${srv.id}`}
+                            onClick={() => void onSyncMcp(srv)}
+                            class="hover:underline cursor-pointer disabled:opacity-40"
+                          >
+                            {busyKey === `mcp:sync:${srv.id}` ? '探测中...' : '重新探测'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditMcpForm(srv)}
+                            class="hover:underline cursor-pointer"
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyKey === `mcp:del:${srv.id}`}
+                            onClick={() => void onDeleteMcp(srv)}
+                            class="hover:underline cursor-pointer"
+                            style={{ color: 'var(--danger)' }}
+                          >
+                            移除
+                          </button>
+                        </div>
+                      </div>
+
+                      {expanded && (
+                        <div
+                          class="p-2.5 rounded-xl border space-y-1.5 max-h-40 overflow-y-auto"
+                          style={{
+                            background: 'var(--bg-app)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          {srv.tools.length === 0 ? (
+                            <div class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                              暂无已发现工具，点击「重新探测」刷新。
+                            </div>
+                          ) : (
+                            srv.tools.map((t) => (
+                              <div key={t.name} class="text-[11px]">
+                                <code class="font-mono text-[10px]" style={{ color: 'var(--accent)' }}>
+                                  {t.name}
+                                </code>
+                                {t.description && (
+                                  <div class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                    {t.description}
+                                  </div>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+
+                      {editing && (
+                        <BotAccessEditor
+                          allBots={visibleBots}
+                          selectedIds={srv.allowed_bot_ids}
+                          busy={busyKey === `mcp:bots:${srv.id}`}
+                          onSave={(ids) => void onSaveMcpBots(srv, ids)}
+                          onCancel={() => setEditingAccessKey(null)}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* SECTION 3: Composio Cloud Apps */}
+          {(tab === 'all' || tab === 'composio') && (
+            <section class="space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 class="text-[13px] font-semibold flex items-center gap-1.5">
+                    <span>Composio 云端应用集成</span>
+                    {composioConfig?.configured && (
+                      <span
+                        class="px-1.5 py-0 rounded-full text-[10px] font-normal"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        已配置
+                      </span>
+                    )}
+                  </h3>
+                  <p class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    通过 Composio 统一托管 OAuth 授权，连接一次即可将 Gmail、GitHub、Notion、Google Drive 等能力分配给任意机器人
+                  </p>
+                </div>
+                <div class="flex items-center gap-2">
+                  {composioConfig?.configured && (
+                    <button
+                      type="button"
+                      disabled={busyKey === 'composio:sync'}
+                      onClick={() => void onSyncComposio()}
+                      class="px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer disabled:opacity-40"
+                      style={{
+                        background: 'var(--bg-card)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      {busyKey === 'composio:sync' ? '同步中...' : '↻ 同步账户'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowComposioKeyForm((v) => !v)}
+                    class="text-[11px] underline cursor-pointer"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    {composioConfig?.configured ? '修改 Composio 密钥' : '添加 Composio 密钥'}
+                  </button>
+                </div>
+              </div>
+
+              {tab === 'composio' && (
+                <div class="flex flex-wrap gap-1.5">
+                  {composioCategories.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setComposioCategory(cat)}
+                      class="px-2.5 py-0.5 rounded-full text-[10px] cursor-pointer border"
+                      style={{
+                        background: composioCategory === cat ? 'var(--accent-soft)' : 'transparent',
+                        borderColor:
+                          composioCategory === cat ? 'var(--accent)' : 'var(--border-subtle)',
+                        color: composioCategory === cat ? 'var(--accent)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Connected Composio Apps */}
+              {connectedComposio.length > 0 && (
+                <div class="space-y-2">
+                  <div class="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    已连接 ({connectedComposio.length})
+                  </div>
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {connectedComposio.map((app) => {
+                      const accessKey = `comp:${app.toolkit_slug}`;
+                      const editing = editingAccessKey === accessKey;
+                      return (
+                        <div
+                          key={app.toolkit_slug}
+                          class="p-3.5 rounded-2xl border flex flex-col gap-2"
+                          style={{
+                            background: 'var(--bg-card)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        >
+                          <div class="flex items-start justify-between gap-2">
+                            <div class="flex items-start gap-2.5 min-w-0">
+                              <div
+                                class="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0 border"
+                                style={{
+                                  background: 'var(--bg-app)',
+                                  borderColor: 'var(--border-subtle)',
+                                }}
+                              >
+                                {app.icon}
+                              </div>
+                              <div class="min-w-0">
+                                <div class="flex items-center gap-1.5 flex-wrap">
+                                  <span class="font-semibold text-xs">{app.display_name}</span>
+                                  <span style={{ color: 'var(--accent)' }}>✓</span>
+                                  {renderBotEmojiStack(app.allowed_bot_ids)}
+                                </div>
+                                <p
+                                  class="text-[11px] mt-0.5 line-clamp-1"
+                                  style={{ color: 'var(--text-secondary)' }}
+                                >
+                                  {app.description}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busyKey === `composio:connect:${app.toolkit_slug}`}
+                              onClick={() => void onConnectComposioApp(app)}
+                              class="px-2.5 py-1 rounded-xl border text-[11px] shrink-0 cursor-pointer"
+                              style={{
+                                background: 'var(--bg-app)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              添加账户
+                            </button>
+                          </div>
+
+                          <div class="flex items-center justify-between gap-2 text-[11px]">
+                            <div class="truncate" style={{ color: 'var(--text-muted)' }}>
+                              使用：{renderBotNamesSummary(app.allowed_bot_ids)}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setEditingAccessKey(editing ? null : accessKey)}
+                              class="underline cursor-pointer shrink-0"
+                              style={{ color: 'var(--accent)' }}
+                            >
+                              {editing ? '收起' : '更改'}
+                            </button>
+                          </div>
+
+                          <div
+                            class="flex items-center justify-between text-[10px] pt-1 border-t"
+                            style={{ borderColor: 'var(--border-subtle)' }}
+                          >
+                            <span style={{ color: 'var(--accent)' }}>
+                              ✓ {app.account_label || '个人'} · active
+                              {app.tools.length > 0 ? ` · ${app.tools.length} 个工具` : ''}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={busyKey === `composio:disc:${app.toolkit_slug}`}
+                              onClick={() => void onDisconnectComposioApp(app)}
+                              class="hover:underline cursor-pointer"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              {busyKey === `composio:disc:${app.toolkit_slug}`
+                                ? '断开中...'
+                                : '断开连接'}
+                            </button>
+                          </div>
+
+                          {editing && (
+                            <BotAccessEditor
+                              allBots={visibleBots}
+                              selectedIds={app.allowed_bot_ids}
+                              busy={busyKey === `composio:bots:${app.toolkit_slug}`}
+                              onSave={(ids) => void onSaveComposioBots(app, ids)}
+                              onCancel={() => setEditingAccessKey(null)}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Available / Recommended Composio Apps */}
+              <div class="space-y-2">
+                <div class="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  为你推荐 · 可一键连接 ({availableComposio.length})
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {availableComposio.map((app) => {
+                    const connecting = busyKey === `composio:connect:${app.toolkit_slug}`;
+                    return (
+                      <div
+                        key={app.toolkit_slug}
+                        class="p-3.5 rounded-2xl border flex items-center justify-between gap-3"
+                        style={{
+                          background: 'var(--bg-card)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <div class="flex items-center gap-2.5 min-w-0">
+                          <div
+                            class="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0 border"
+                            style={{
+                              background: 'var(--bg-app)',
+                              borderColor: 'var(--border-subtle)',
+                            }}
+                          >
+                            {app.icon}
+                          </div>
+                          <div class="min-w-0">
+                            <div class="flex items-center gap-1.5">
+                              <span class="font-semibold text-xs truncate">{app.display_name}</span>
+                              <span
+                                class="px-1.5 py-0 rounded text-[10px]"
+                                style={{
+                                  background: 'var(--bg-app)',
+                                  color: 'var(--text-muted)',
+                                }}
+                              >
+                                {app.category}
+                              </span>
+                            </div>
+                            <p
+                              class="text-[11px] mt-0.5 line-clamp-1"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              {app.description}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={connecting}
+                          onClick={() => void onConnectComposioApp(app)}
+                          class="px-3 py-1.5 rounded-xl border text-[11px] font-medium shrink-0 cursor-pointer transition disabled:opacity-50"
+                          style={{
+                            background: 'var(--bg-app)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          {connecting ? '授权中...' : '连接'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

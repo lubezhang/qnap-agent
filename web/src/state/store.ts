@@ -53,6 +53,8 @@ export const toastMessage = signal<{
 // UI overlays
 export const showSettings = signal<boolean>(false);
 export const settingsTab = signal<'providers' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit'>('providers');
+export const showAppCenter = signal<boolean>(false);
+export const appCenterTab = signal<'all' | 'templates' | 'mcp' | 'composio'>('all');
 export const showCreateBot = signal<boolean>(false);
 export const showUndoDrawer = signal<boolean>(false);
 export const desktopRightOpen = signal<boolean>(true);
@@ -123,6 +125,11 @@ export function openSettings(
 ) {
   settingsTab.value = tab;
   showSettings.value = true;
+}
+
+export function openAppCenter(tab: 'all' | 'templates' | 'mcp' | 'composio' = 'all') {
+  appCenterTab.value = tab;
+  showAppCenter.value = true;
 }
 
 export function watchForRestart(previousVersion: string) {
