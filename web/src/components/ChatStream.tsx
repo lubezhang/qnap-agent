@@ -30,7 +30,7 @@ import {
 } from '../state/store';
 import type { ApprovalMode } from '../types';
 import { BotAvatar } from './BotAvatar';
-import { ActivityCapsule, ApprovalOrQuestionCard, UndoReceiptBar } from './InlineCards';
+import { ApprovalOrQuestionCard } from './InlineCards';
 import {
   MentionHighlightedText,
   MentionTextarea,
@@ -190,6 +190,7 @@ export function ChatStream() {
   const bot = activeBot.value;
   const tid = activeThreadId.value;
   const messages = tid ? messagesByThread.value[tid] || [] : [];
+  const visibleMessages = messages.filter((m) => m.role !== 'activity' && m.role !== 'undo');
   const isRunning = tid ? Boolean(runningThreads.value[tid]) : false;
 
   const [input, setInput] = useState('');
@@ -243,7 +244,7 @@ export function ChatStream() {
   const findHits = (() => {
     const q = findQuery.trim().toLowerCase();
     if (!findOpen || !q) return [] as string[];
-    return messages
+    return visibleMessages
       .filter((m) => (m.content || '').toLowerCase().includes(q))
       .map((m) => m.id);
   })();
@@ -1214,7 +1215,7 @@ export function ChatStream() {
       {/* Airy Message Stream */}
       <div class="flex-1 overflow-y-auto px-3 sm:px-6 py-3">
         <div class="max-w-[760px] mx-auto space-y-2.5">
-          {messages.length === 0 && activeDrafts.length === 0 && (
+          {visibleMessages.length === 0 && activeDrafts.length === 0 && (
             <div class="flex flex-col items-center justify-center text-center py-20 px-4">
               {room ? (
                 <BotAvatar isRoom size="xl" />
@@ -1241,8 +1242,8 @@ export function ChatStream() {
             </div>
           )}
 
-          {messages.map((m, idx) => {
-            const prev = idx > 0 ? messages[idx - 1] : null;
+          {visibleMessages.map((m, idx) => {
+            const prev = idx > 0 ? visibleMessages[idx - 1] : null;
             const showDivider = shouldShowDivider(prev?.created_at || null, m.created_at);
 
             const dividerNode = showDivider ? (
@@ -1254,22 +1255,6 @@ export function ChatStream() {
               </div>
             ) : null;
 
-            if (m.role === 'activity') {
-              return (
-                <div key={m.id}>
-                  {dividerNode}
-                  <ActivityCapsule msg={m} />
-                </div>
-              );
-            }
-            if (m.role === 'undo') {
-              return (
-                <div key={m.id}>
-                  {dividerNode}
-                  <UndoReceiptBar msg={m} />
-                </div>
-              );
-            }
             if (m.role === 'approval' || m.role === 'question') {
               return (
                 <div key={m.id}>
