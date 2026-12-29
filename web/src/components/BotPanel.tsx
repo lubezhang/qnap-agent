@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError } from '../api/client';
 import {
   activeBot,
@@ -7,6 +7,7 @@ import {
   activeThreadId,
   allTools,
   allowedRoots,
+  botPanelCommand,
   desktopRightOpen,
   loadBootstrap,
   memoryRevision,
@@ -14,17 +15,40 @@ import {
   openSettings,
   pressure,
   providers,
+  runningThreads,
   selectThread,
+  sendQuickPrompt,
   showToast,
   threads,
 } from '../state/store';
-import type { ApprovalMode, JournalEntry, MemoryFileView } from '../types';
+import type { ApprovalMode, JournalEntry, MemoryFileView, Thread } from '../types';
 import { BotAvatar } from './BotAvatar';
 
 type InspectorView = 'overview' | 'settings';
 type SettingsSubView = 'root' | 'profile' | 'model' | 'tools' | 'roots' | 'access';
 type InspectorMode = 'activity' | 'knowledge';
 type MemTab = 'MEMORY.md' | 'SOUL.md' | 'ABOUT_ME.md' | 'TEAM.md' | 'thread';
+
+const AVATAR_EMOJIS = ['🧭', '🛠️', '📂', '🍁', '🎬', '💰', '📚', '🧠', '🌐', '🤖', '✨', '🌿'];
+const AVATAR_COLORS = ['#14B8A6', '#38BDF8', '#10B981', '#F59E0B', '#EA584D', '#EC4899', '#A855F7', '#818CF8'];
+
+const TRY_ASKING_BY_BOT: Record<string, string[]> = {
+  xiaozhi: [
+    '列出当前所有专职角色和分工',
+    '记住我的偏好：回复尽量简洁给结论',
+    '帮我新建一个专门管理家庭账单的助手',
+  ],
+  xiaowei: [
+    '检查 NAS 当前内存、负载和磁盘空间',
+    '查看硬盘温度与 SMART 健康状态',
+    '列出当前已安装的 QPKG 插件状态',
+  ],
+  xiaozhi_fs: [
+    '列出我已授权的白名单共享目录内容',
+    '扫描共享目录里的重复文件并出报告',
+    '帮我按年份归档文档目录里的散落文件',
+  ],
+};
 
 function formatRelativeTime(iso: string): string {
   const ts = new Date(iso).getTime();
@@ -66,6 +90,7 @@ export function BotPanel() {
   const room = activeRoom.value;
   const thread = activeThread.value;
   const rev = memoryRevision.value;
+  const panelCmd = botPanelCommand.value;
 
   const [view, setView] = useState<InspectorView>('overview');
   const [subView, setSubView] = useState<SettingsSubView>('root');
@@ -73,16 +98,26 @@ export function BotPanel() {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  // OpenMausBot PanelHero inline editing & AvatarEditorCard popover
+  const [avatarEditorOpen, setAvatarEditorOpen] = useState(false);
+  const [inlineNameDraft, setInlineNameDraft] = useState<string | null>(null);
+  const [inlineSummaryDraft, setInlineSummaryDraft] = useState<string | null>(null);
+  const avatarEditorRef = useRef<HTMLDivElement>(null);
+
   // Profile / model quick edit drafts inside settings subviews
   const [editName, setEditName] = useState('');
   const [editEmoji, setEditEmoji] = useState('');
   const [editSummary, setEditSummary] = useState('');
   const [editModel, setEditModel] = useState('');
 
-  // Threads in Activity tab
+  // Threads in Activity tab (+ OpenMausBot ThreadContextMenu & inline rename)
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
   const [threadQuery, setThreadQuery] = useState('');
   const [showAllThreads, setShowAllThreads] = useState(false);
+  const [threadMenu, setThreadMenu] = useState<{ threadId: string; x: number; y: number } | null>(null);
+  const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
+  const [renameThreadDraft, setRenameThreadDraft] = useState('');
+  const threadMenuRef = useRef<HTMLDivElement>(null);
 
   // Knowledge (4-layer memory) state
   const [tab, setTab] = useState<MemTab>('MEMORY.md');
@@ -98,8 +133,19 @@ export function BotPanel() {
   const canThreadNote = Boolean(thread && thread.kind === 'direct' && !thread.is_main);
 
   useEffect(() => {
+    if (!panelCmd) return;
+    setView(panelCmd.view);
+    setSubView('root');
+  }, [panelCmd?.nonce]);
+
+  useEffect(() => {
     setConfirmDelete(false);
     setMoreMenuOpen(false);
+    setAvatarEditorOpen(false);
+    setInlineNameDraft(null);
+    setInlineSummaryDraft(null);
+    setThreadMenu(null);
+    setRenamingThreadId(null);
     setSubView('root');
     if (!bot) return;
     setEditName(bot.name);
@@ -110,6 +156,42 @@ export function BotPanel() {
     void fetchMemoryCount();
     void fetchJournal();
   }, [bot?.id, thread?.id, tab, rev]);
+
+  useEffect(() => {
+    if (!avatarEditorOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (avatarEditorRef.current && !avatarEditorRef.current.contains(e.target as Node)) {
+        setAvatarEditorOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAvatarEditorOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [avatarEditorOpen]);
+
+  useEffect(() => {
+    if (!threadMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (threadMenuRef.current && !threadMenuRef.current.contains(e.target as Node)) {
+        setThreadMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setThreadMenu(null);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [threadMenu]);
 
   async function fetchMemoryCount() {
     if (!bot) return;
@@ -231,6 +313,24 @@ export function BotPanel() {
     }
   }
 
+  async function commitInlineName() {
+    if (!bot || inlineNameDraft === null) return;
+    const next = inlineNameDraft.trim();
+    setInlineNameDraft(null);
+    if (next && next !== bot.name) {
+      await onPatchBot({ name: next }, `已重命名为「${next}」`);
+    }
+  }
+
+  async function commitInlineSummary() {
+    if (!bot || inlineSummaryDraft === null) return;
+    const next = inlineSummaryDraft.trim();
+    setInlineSummaryDraft(null);
+    if (next && next !== bot.role_summary) {
+      await onPatchBot({ role_summary: next }, '职责简介已更新');
+    }
+  }
+
   async function onToggleBotTool(toolName: string) {
     if (!bot) return;
     const has = bot.allowed_tools.includes(toolName);
@@ -247,6 +347,37 @@ export function BotPanel() {
       ? bot.allowed_roots.filter((r) => r !== root)
       : [...bot.allowed_roots, root];
     await onPatchBot({ allowed_roots: next });
+  }
+
+  async function onArchiveBot() {
+    if (!bot || bot.id === 'xiaozhi') return;
+    try {
+      await api.patchBot(bot.id, { hidden: true });
+      setView('overview');
+      setSubView('root');
+      await loadBootstrap();
+      showToast(`已归档「${bot.name}」`, 'info', {
+        label: '撤销',
+        onAction: () => {
+          void api.patchBot(bot.id, { hidden: false }).then(() => loadBootstrap());
+        },
+      });
+    } catch (err: any) {
+      showToast(err?.message || '归档角色失败', 'error');
+    }
+  }
+
+  async function onDuplicateBot() {
+    if (!bot) return;
+    setMoreMenuOpen(false);
+    try {
+      const res = await api.duplicateBot(bot.id);
+      await loadBootstrap();
+      await selectThread(res.main_thread.id);
+      showToast(`已复制新角色：${res.bot.emoji} ${res.bot.name}`);
+    } catch (err: any) {
+      showToast(err?.message || '复制角色失败', 'error');
+    }
   }
 
   async function onDeleteBot() {
@@ -275,8 +406,68 @@ export function BotPanel() {
     }
   }
 
-  async function onDeleteThread(e: Event, threadId: string) {
+  function openThreadMenuAt(e: MouseEvent, threadId: string) {
+    e.preventDefault();
     e.stopPropagation();
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 180));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 190));
+    setThreadMenu({ threadId, x, y });
+  }
+
+  function startRenameThread(t: Thread) {
+    setThreadMenu(null);
+    setRenamingThreadId(t.id);
+    setRenameThreadDraft(t.title);
+  }
+
+  async function commitRenameThread(t: Thread) {
+    const next = renameThreadDraft.trim();
+    setRenamingThreadId(null);
+    if (!next || next === t.title) return;
+    try {
+      await api.patchThread(t.id, { title: next });
+      await loadBootstrap();
+    } catch (err: any) {
+      showToast(err?.message || '重命名线程失败', 'error');
+    }
+  }
+
+  async function onTogglePinThread(t: Thread) {
+    setThreadMenu(null);
+    try {
+      await api.patchThread(t.id, { pinned: !t.pinned });
+      await loadBootstrap();
+    } catch (err: any) {
+      showToast(err?.message || '置顶线程失败', 'error');
+    }
+  }
+
+  async function onArchiveThread(t: Thread) {
+    setThreadMenu(null);
+    if (t.is_main) return;
+    try {
+      await api.patchThread(t.id, { archived: true });
+      await loadBootstrap();
+      if (activeThreadId.value === t.id) {
+        const main = threads.value.find((x) => x.kind === 'direct' && x.bot_id === bot?.id && x.is_main);
+        if (main) await selectThread(main.id);
+      }
+      showToast(`已归档会话「${t.title}」`, 'info', {
+        label: '撤销',
+        onAction: () => {
+          void api
+            .patchThread(t.id, { archived: false })
+            .then(() => loadBootstrap())
+            .then(() => selectThread(t.id));
+        },
+      });
+    } catch (err: any) {
+      showToast(err?.message || '归档线程失败', 'error');
+    }
+  }
+
+  async function onDeleteThread(threadId: string) {
+    setThreadMenu(null);
     try {
       await api.deleteThread(threadId);
       await loadBootstrap();
@@ -310,8 +501,16 @@ export function BotPanel() {
       !threadQuery.trim()
         ? true
         : t.title.toLowerCase().includes(threadQuery.trim().toLowerCase()),
-    );
+    )
+    .sort((a, b) => {
+      if (a.is_main !== b.is_main) return a.is_main ? -1 : 1;
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+    });
   const visibleThreads = showAllThreads ? botThreads : botThreads.slice(0, 4);
+  const contextThread = threadMenu
+    ? botThreads.find((t) => t.id === threadMenu.threadId) || null
+    : null;
 
   const boundProvider = bot.provider_id
     ? providers.value.find((p) => p.id === bot.provider_id)
@@ -328,9 +527,10 @@ export function BotPanel() {
     linePct >= 100 ? 'var(--danger)' : linePct >= 80 ? 'var(--warn)' : 'var(--accent)';
 
   const pInfo = pressure.value;
+  const tryAskingPrompts = TRY_ASKING_BY_BOT[bot.id] || [];
 
   // =========================================================================
-  // OpenMausBot-style Grouped "机器人设置" Drill-down View (Screenshot #2)
+  // OpenMausBot-style Grouped "机器人设置" Drill-down View
   // =========================================================================
   if (view === 'settings') {
     const subTitleMap: Record<SettingsSubView, string> = {
@@ -347,7 +547,7 @@ export function BotPanel() {
         class="w-[300px] shrink-0 h-full flex flex-col select-none"
         style={{ background: 'var(--bg-panel)' }}
       >
-        {/* Header: < 机器人设置  ... */}
+        {/* Header: < 机器人设置 */}
         <div class="px-3.5 pt-2.5 pb-2 flex items-center justify-between gap-2 shrink-0">
           <button
             type="button"
@@ -625,7 +825,7 @@ export function BotPanel() {
                     <line x1="20" y1="21" x2="20" y2="16" />
                     <line x1="20" y1="12" x2="20" y2="3" />
                   </svg>
-                  <span class="font-medium">更多设置在高级模式中</span>
+                  <span class="font-medium">安全审计链与系统设置</span>
                 </span>
                 <ChevronRight />
               </button>
@@ -645,8 +845,24 @@ export function BotPanel() {
 
               <button
                 type="button"
-                onClick={() => onPatchBot({ pinned: !bot.pinned }, bot.pinned ? '已取消置顶' : '已置顶到侧边栏')}
+                onClick={() => void onDuplicateBot()}
                 class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer"
+              >
+                <span class="flex items-center gap-2.5">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <rect x="9" y="9" width="13" height="13" rx="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span class="font-medium">复制机器人</span>
+                </span>
+                <ChevronRight />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onPatchBot({ pinned: !bot.pinned }, bot.pinned ? '已取消置顶' : '已置顶到侧边栏')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer border-t"
+                style={{ borderColor: 'var(--border-subtle)' }}
               >
                 <span class="flex items-center gap-2.5">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
@@ -658,6 +874,22 @@ export function BotPanel() {
                   {bot.pinned ? '已置顶' : '未置顶'}
                 </span>
               </button>
+
+              {bot.id !== 'xiaozhi' && (
+                <button
+                  type="button"
+                  onClick={() => void onArchiveBot()}
+                  class="om-nav-row w-full flex items-center gap-2.5 px-3.5 py-2.5 text-left cursor-pointer border-t"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <polyline points="21 8 21 21 3 21 3 8" />
+                    <rect x="1" y="3" width="22" height="5" />
+                    <line x1="10" y1="12" x2="14" y2="12" />
+                  </svg>
+                  <span class="font-medium">归档</span>
+                </button>
+              )}
 
               {!bot.builtin && (
                 <div class="border-t" style={{ borderColor: 'var(--border-subtle)' }}>
@@ -964,7 +1196,7 @@ export function BotPanel() {
   }
 
   // =========================================================================
-  // OpenMausBot-style Main Right Inspector (Screenshot #1: 活动 | 资料库)
+  // OpenMausBot-style Main Right Inspector (活动 | 资料库) + PanelHero inline edit
   // =========================================================================
   return (
     <aside
@@ -1033,6 +1265,13 @@ export function BotPanel() {
             </button>
             <button
               type="button"
+              onClick={() => void onDuplicateBot()}
+              class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
+            >
+              复制此机器人
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 void onPatchBot({ pinned: !bot.pinned });
                 setMoreMenuOpen(false);
@@ -1051,6 +1290,18 @@ export function BotPanel() {
             >
               编辑人设 SOUL.md
             </button>
+            {bot.id !== 'xiaozhi' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  void onArchiveBot();
+                }}
+                class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
+              >
+                归档隐藏
+              </button>
+            )}
             {!bot.builtin && (
               confirmDelete ? (
                 <div class="px-2 py-1.5 flex items-center gap-1.5">
@@ -1086,32 +1337,182 @@ export function BotPanel() {
         )}
       </div>
 
-      {/* Centered Bot Hero Identity */}
-      <div class="px-5 pt-2 pb-3.5 flex flex-col items-center text-center">
-        <BotAvatar
-          emoji={bot.emoji}
-          color={bot.color}
-          size="xl"
-          isChief={bot.id === 'xiaozhi'}
-          showCrown={bot.id === 'xiaozhi'}
-        />
-        <h3 class="text-[15px] font-semibold mt-2.5 tracking-tight">
-          {bot.name}
-          {room && (
-            <span
-              class="ml-1.5 text-[11px] font-normal px-1.5 py-0.5 rounded-full"
-              style={{ background: 'var(--bg-card)', color: 'var(--text-secondary)' }}
-            >
-              主管
-            </span>
-          )}
-        </h3>
-        <p
-          class="text-xs mt-1 leading-relaxed line-clamp-2"
-          style={{ color: 'var(--text-secondary)' }}
+      {/* Centered Bot Hero with OpenMausBot Inline Avatar/Color/Name/Summary Editing */}
+      <div class="px-5 pt-2 pb-3.5 flex flex-col items-center text-center relative">
+        <button
+          type="button"
+          onClick={() => setAvatarEditorOpen(!avatarEditorOpen)}
+          class="group relative rounded-2xl p-1 cursor-pointer transition"
+          title="点击自定义图标与主题色"
         >
-          {bot.role_summary}
-        </p>
+          <BotAvatar
+            emoji={bot.emoji}
+            color={bot.color}
+            size="xl"
+            isChief={bot.id === 'xiaozhi'}
+            showCrown={bot.id === 'xiaozhi'}
+          />
+          <span
+            class="absolute inset-0 rounded-2xl flex items-center justify-center bg-black/0 group-hover:bg-black/45 text-white opacity-0 group-hover:opacity-100 transition"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M12 20h9" />
+              <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+            </svg>
+          </span>
+        </button>
+
+        {/* Inline Avatar & Color Editor Popover (OpenMausBot AvatarEditorCard) */}
+        {avatarEditorOpen && (
+          <div
+            ref={avatarEditorRef}
+            class="absolute left-3 right-3 top-[74px] z-40 rounded-2xl border p-3 shadow-2xl text-left text-xs space-y-3"
+            style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-strong)' }}
+          >
+            <div class="flex items-center justify-between">
+              <span class="font-medium">外观与配色</span>
+              <button
+                type="button"
+                onClick={() => setAvatarEditorOpen(false)}
+                class="text-[11px] cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                完成
+              </button>
+            </div>
+            <div class="grid grid-cols-6 gap-1.5">
+              {AVATAR_EMOJIS.map((em) => (
+                <button
+                  key={em}
+                  type="button"
+                  onClick={() => void onPatchBot({ emoji: em })}
+                  class="h-8 rounded-xl border flex items-center justify-center text-base cursor-pointer transition"
+                  style={{
+                    background: bot.emoji === em ? 'var(--accent-soft)' : 'var(--bg-card)',
+                    borderColor: bot.emoji === em ? 'var(--accent)' : 'var(--border-subtle)',
+                  }}
+                >
+                  {em}
+                </button>
+              ))}
+            </div>
+            <div class="flex items-center justify-between gap-2 pt-1">
+              <div class="flex items-center gap-1.5">
+                {AVATAR_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => void onPatchBot({ color: c })}
+                    class="w-5 h-5 rounded-full cursor-pointer transition"
+                    style={{
+                      background: c,
+                      outline: bot.color.toLowerCase() === c.toLowerCase() ? '2px solid var(--text-primary)' : 'none',
+                      outlineOffset: '2px',
+                    }}
+                    title={c}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Inline Editable Bot Name */}
+        <div class="mt-2 max-w-full flex items-center justify-center">
+          {inlineNameDraft !== null ? (
+            <input
+              autoFocus
+              maxLength={32}
+              value={inlineNameDraft}
+              onInput={(e) => setInlineNameDraft((e.target as HTMLInputElement).value)}
+              onBlur={() => void commitInlineName()}
+              onKeyDown={(e) => {
+                if ((e as any).isComposing) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void commitInlineName();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setInlineNameDraft(null);
+                }
+              }}
+              class="w-44 text-center px-2 py-0.5 rounded-lg border text-[15px] font-semibold outline-none"
+              style={{
+                background: 'var(--bg-input)',
+                borderColor: 'var(--accent)',
+                color: 'var(--text-primary)',
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => setInlineNameDraft(bot.name)}
+              class="group/name inline-flex items-center gap-1 px-2 py-0.5 rounded-lg cursor-pointer transition hover:opacity-90 max-w-full"
+              title="点击直接重命名"
+            >
+              <span class="text-[15px] font-semibold tracking-tight truncate">{bot.name}</span>
+              {room && (
+                <span
+                  class="text-[11px] font-normal px-1.5 py-0.5 rounded-full shrink-0"
+                  style={{ background: 'var(--bg-card)', color: 'var(--text-secondary)' }}
+                >
+                  主管
+                </span>
+              )}
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                class="opacity-0 group-hover/name:opacity-70 shrink-0 transition"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+              </svg>
+            </button>
+          )}
+        </div>
+
+        {/* Inline Editable Role Summary */}
+        <div class="mt-0.5 max-w-full w-full flex justify-center">
+          {inlineSummaryDraft !== null ? (
+            <input
+              autoFocus
+              value={inlineSummaryDraft}
+              onInput={(e) => setInlineSummaryDraft((e.target as HTMLInputElement).value)}
+              onBlur={() => void commitInlineSummary()}
+              onKeyDown={(e) => {
+                if ((e as any).isComposing) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void commitInlineSummary();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setInlineSummaryDraft(null);
+                }
+              }}
+              class="w-full text-center px-2 py-0.5 rounded-lg border text-xs outline-none"
+              style={{
+                background: 'var(--bg-input)',
+                borderColor: 'var(--accent)',
+                color: 'var(--text-primary)',
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => setInlineSummaryDraft(bot.role_summary)}
+              class="px-2 py-0.5 rounded-lg text-xs leading-relaxed line-clamp-2 cursor-pointer transition hover:opacity-90"
+              style={{ color: 'var(--text-secondary)' }}
+              title="点击编辑职责简介"
+            >
+              {bot.role_summary}
+            </button>
+          )}
+        </div>
 
         {/* Segmented Pill Switcher: 活动 | 资料库 */}
         <div
@@ -1143,7 +1544,7 @@ export function BotPanel() {
       {/* Main Content Area: Activity vs Knowledge */}
       {mode === 'activity' ? (
         <div class="flex-1 overflow-y-auto px-3.5 pb-4 space-y-4">
-          {/* 对话 (Threads) Section */}
+          {/* 对话 (Threads) Section with Right-click / Inline Rename / Pin / Archive */}
           <section class="space-y-1.5">
             <div class="flex items-center justify-between px-1">
               <span class="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
@@ -1200,47 +1601,95 @@ export function BotPanel() {
             >
               {visibleThreads.map((t, i) => {
                 const active = activeThreadId.value === t.id;
+                const working = Boolean(runningThreads.value[t.id]);
+                const isRenaming = renamingThreadId === t.id;
+
                 return (
                   <div
                     key={t.id}
-                    onClick={() => selectThread(t.id)}
+                    onClick={() => {
+                      if (!isRenaming) void selectThread(t.id);
+                    }}
+                    onContextMenu={(e) => openThreadMenuAt(e as unknown as MouseEvent, t.id)}
                     data-active={active ? 'true' : 'false'}
                     class="om-nav-row group flex items-center justify-between gap-2 px-3 py-2.5 text-xs cursor-pointer"
                     style={{
                       borderTop: i > 0 ? '1px solid var(--border-subtle)' : 'none',
                     }}
                   >
-                    <div class="flex items-center gap-2 min-w-0">
-                      <svg
-                        width="13"
-                        height="13"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.8"
-                        class="shrink-0"
-                        style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
-                      >
-                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                      </svg>
-                      <span class="truncate font-medium">{t.is_main ? '主线程' : t.title}</span>
-                    </div>
-                    <div class="flex items-center gap-1.5 shrink-0">
-                      <span class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        {formatRelativeTime(t.updated_at)}
-                      </span>
-                      {!t.is_main && (
-                        <button
-                          type="button"
-                          onClick={(e) => onDeleteThread(e, t.id)}
-                          class="opacity-0 group-hover:opacity-100 text-[11px] px-1 cursor-pointer"
-                          style={{ color: 'var(--text-muted)' }}
-                          title="删除线程"
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                      {working ? (
+                        <span
+                          class="w-2 h-2 rounded-full animate-pulse shrink-0"
+                          style={{ background: 'var(--accent)' }}
+                        />
+                      ) : (
+                        <svg
+                          width="13"
+                          height="13"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          class="shrink-0"
+                          style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
                         >
-                          ✕
-                        </button>
+                          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                        </svg>
+                      )}
+
+                      {isRenaming ? (
+                        <input
+                          autoFocus
+                          value={renameThreadDraft}
+                          onClick={(e) => e.stopPropagation()}
+                          onInput={(e) => setRenameThreadDraft((e.target as HTMLInputElement).value)}
+                          onBlur={() => void commitRenameThread(t)}
+                          onKeyDown={(e) => {
+                            if ((e as any).isComposing) return;
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void commitRenameThread(t);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setRenamingThreadId(null);
+                            }
+                          }}
+                          class="w-full px-1.5 py-0.5 rounded border text-xs outline-none"
+                          style={{
+                            background: 'var(--bg-input)',
+                            borderColor: 'var(--accent)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                      ) : (
+                        <span class="truncate font-medium">
+                          {t.is_main ? '主线程' : t.title}
+                        </span>
                       )}
                     </div>
+
+                    {!isRenaming && (
+                      <div class="flex items-center gap-1 shrink-0">
+                        {t.pinned && !t.is_main && (
+                          <span class="text-[10px]" style={{ color: 'var(--text-muted)' }} title="已置顶">
+                            📌
+                          </span>
+                        )}
+                        <span class="text-[11px] group-hover:hidden" style={{ color: 'var(--text-muted)' }}>
+                          {formatRelativeTime(t.updated_at)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => openThreadMenuAt(e as unknown as MouseEvent, t.id)}
+                          class="hidden group-hover:inline-flex w-5 h-5 rounded items-center justify-center cursor-pointer"
+                          style={{ color: 'var(--text-secondary)' }}
+                          title="会话操作"
+                        >
+                          ⋯
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1260,6 +1709,39 @@ export function BotPanel() {
               )}
             </div>
           </section>
+
+          {/* OpenMausBot TryAsking Card (for builtin specialist bots) */}
+          {tryAskingPrompts.length > 0 && activeThreadId.value && (
+            <section class="space-y-1.5">
+              <div class="px-1 text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                试试这样问
+              </div>
+              <div
+                class="rounded-2xl border overflow-hidden"
+                style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+              >
+                {tryAskingPrompts.map((promptText, idx) => (
+                  <button
+                    key={promptText}
+                    type="button"
+                    onClick={() => {
+                      if (activeThreadId.value) {
+                        void sendQuickPrompt(activeThreadId.value, promptText);
+                      }
+                    }}
+                    class="om-nav-row w-full px-3 py-2 text-left text-xs cursor-pointer truncate"
+                    style={{
+                      borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
+                      color: 'var(--text-primary)',
+                    }}
+                    title={`点击发送：${promptText}`}
+                  >
+                    {promptText}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Quick Settings Entry */}
           <section class="space-y-1.5">
@@ -1510,6 +1992,67 @@ export function BotPanel() {
                   </div>
                 ))
               )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Floating Thread Context Menu (OpenMausBot ThreadContextMenu) */}
+      {threadMenu && contextThread && (
+        <div
+          ref={threadMenuRef}
+          style={{
+            left: `${threadMenu.x}px`,
+            top: `${threadMenu.y}px`,
+            background: 'var(--bg-modal)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-primary)',
+          }}
+          class="fixed z-50 w-44 rounded-2xl border p-1.5 shadow-2xl text-xs space-y-0.5"
+        >
+          {!contextThread.is_main && (
+            <button
+              type="button"
+              onClick={() => startRenameThread(contextThread)}
+              class="om-nav-row w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+            >
+              <span>✎</span>
+              <span>重命名</span>
+            </button>
+          )}
+          {!contextThread.is_main && (
+            <button
+              type="button"
+              onClick={() => void onTogglePinThread(contextThread)}
+              class="om-nav-row w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+            >
+              <span>📌</span>
+              <span>{contextThread.pinned ? '取消置顶' : '置顶会话'}</span>
+            </button>
+          )}
+          {!contextThread.is_main && (
+            <button
+              type="button"
+              onClick={() => void onArchiveThread(contextThread)}
+              class="om-nav-row w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+            >
+              <span>📦</span>
+              <span>归档会话</span>
+            </button>
+          )}
+          {!contextThread.is_main ? (
+            <button
+              type="button"
+              onClick={() => void onDeleteThread(contextThread.id)}
+              class="om-nav-row w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+              style={{ color: 'var(--danger)' }}
+            >
+              <span>🗑️</span>
+              <span>删除会话</span>
+            </button>
+          ) : (
+            <div class="px-2.5 py-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              主线程不可归档或删除
             </div>
           )}
         </div>

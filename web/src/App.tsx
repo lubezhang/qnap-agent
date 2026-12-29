@@ -223,10 +223,10 @@ export function App() {
       <CreateBotModal />
       <SettingsModal />
 
-      {/* Toast */}
+      {/* Toast (with optional Undo action) */}
       {toastMessage.value && (
         <div
-          class="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-2xl border shadow-2xl text-xs max-w-sm"
+          class="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-2xl border shadow-2xl text-xs max-w-sm flex items-center gap-3"
           style={{
             background:
               toastMessage.value.kind === 'error'
@@ -242,7 +242,21 @@ export function App() {
                   : 'var(--border-strong)',
           }}
         >
-          {toastMessage.value.text}
+          <span class="leading-snug">{toastMessage.value.text}</span>
+          {toastMessage.value.actionLabel && toastMessage.value.onAction && (
+            <button
+              type="button"
+              onClick={() => {
+                const fn = toastMessage.value?.onAction;
+                toastMessage.value = null;
+                fn?.();
+              }}
+              class="shrink-0 px-2.5 py-1 rounded-full font-medium cursor-pointer"
+              style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+            >
+              {toastMessage.value.actionLabel}
+            </button>
+          )}
         </div>
       )}
     </div>

@@ -640,6 +640,19 @@ pub async fn patch_bot(
         bot.pinned = v;
     }
     if let Some(v) = patch.hidden {
+        if v && !bot.hidden {
+            if bot.id == "xiaozhi" {
+                return json_err(StatusCode::BAD_REQUEST, "默认总协调角色不可归档隐藏");
+            }
+            let visible_count = state
+                .storage
+                .with_core_read(core_repo::list_bots)
+                .map(|list| list.into_iter().filter(|b| !b.hidden).count())
+                .unwrap_or(2);
+            if visible_count <= 1 {
+                return json_err(StatusCode::BAD_REQUEST, "至少需要保留 1 个可见角色");
+            }
+        }
         bot.hidden = v;
     }
     bot.updated_at = Utc::now();
@@ -698,6 +711,39 @@ pub async fn delete_bot(
     }
 }
 
+pub async fn duplicate_bot(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+) -> Response {
+    let valid_tools: Vec<String> = state
+        .tools
+        .all_specs()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    match bot_ops::duplicate_bot_flow(
+        &state.storage,
+        &state.memory,
+        &state.undo,
+        &state.bus,
+        &valid_tools,
+        &bot_id,
+    ) {
+        Ok(outcome) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "bot": outcome.bot,
+                "main_thread": outcome.main_thread,
+                "undo_id": outcome.undo_id,
+            })),
+        )
+            .into_response(),
+        Err(BotCreateError::BadRequest(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
+        Err(BotCreateError::Forbidden(msg)) => json_err(StatusCode::FORBIDDEN, msg),
+        Err(BotCreateError::Internal(msg)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
 // --- Rooms ---
 
 pub async fn list_rooms(State(state): State<AppState>) -> Response {
@@ -730,7 +776,7 @@ pub async fn create_room(
         return json_err(StatusCode::BAD_REQUEST, "主管 Bot 必须在成员列表内");
     }
 
-    let id = format!("room-{}", &Uuid::now_v7().to_string()[..8]);
+    let id = format!("room-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let thread_id = format!("thread-{id}");
     let now = Utc::now();
     let room = Room {

@@ -145,6 +145,11 @@ export const api = {
     }),
   deleteBot: (botId: string) =>
     request<{ deleted: boolean }>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
+  duplicateBot: (botId: string) =>
+    request<{ bot: BotProfile; main_thread: Thread; undo_id?: string }>(
+      `/api/bots/${encodeURIComponent(botId)}/duplicate`,
+      { method: 'POST' },
+    ),
 
   createRoom: (input: {
     name: string;

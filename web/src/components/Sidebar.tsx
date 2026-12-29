@@ -4,8 +4,10 @@ import {
   activeBot,
   activeThreadId,
   bots,
+  getBotLiveStatus,
   loadBootstrap,
   mobileLeftOpen,
+  openBotInspector,
   openSettings,
   pendingRequests,
   quickCreateBot,
@@ -16,8 +18,14 @@ import {
   threads,
   undoEntries,
 } from '../state/store';
-import type { RoutingMode } from '../types';
+import type { BotProfile, RoutingMode } from '../types';
 import { BotAvatar } from './BotAvatar';
+
+interface BotMenuState {
+  botId: string;
+  x: number;
+  y: number;
+}
 
 export function Sidebar() {
   const [search, setSearch] = useState('');
@@ -30,7 +38,13 @@ export function Sidebar() {
   const [roomMode, setRoomMode] = useState<RoutingMode>('lead');
   const [roomMembers, setRoomMembers] = useState<string[]>(['xiaozhi', 'xiaowei', 'xiaozhi_fs']);
 
+  // OpenMausBot-style right-click Bot context menu & archived bots drawer
+  const [botMenu, setBotMenu] = useState<BotMenuState | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+
   const menuRef = useRef<HTMLDivElement>(null);
+  const botMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!plusMenuOpen) return;
@@ -50,7 +64,30 @@ export function Sidebar() {
     };
   }, [plusMenuOpen]);
 
+  useEffect(() => {
+    if (!botMenu) return;
+    function onDocMouseDown(e: MouseEvent) {
+      if (botMenuRef.current && !botMenuRef.current.contains(e.target as Node)) {
+        setBotMenu(null);
+        setConfirmDeleteId(null);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setBotMenu(null);
+        setConfirmDeleteId(null);
+      }
+    }
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [botMenu]);
+
   const allVisibleBots = bots.value.filter((b) => !b.hidden);
+  const archivedBots = bots.value.filter((b) => b.hidden);
   const q = search.trim().toLowerCase();
 
   const chiefBot = allVisibleBots.find((b) => b.id === 'xiaozhi') || allVisibleBots[0] || null;
@@ -70,8 +107,6 @@ export function Sidebar() {
       );
     })
     .sort((a, b) => {
-      // Place custom bots created via quick-create right below the hub room (newest first),
-      // keeping builtin bots in their canonical order underneath.
       if (a.builtin !== b.builtin) return a.builtin ? 1 : -1;
       if (!a.builtin && !b.builtin) {
         return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
@@ -104,16 +139,96 @@ export function Sidebar() {
     mobileLeftOpen.value = false;
   }
 
-  async function onNewThreadForCurrentBot() {
-    if (!currentTargetBot) return;
+  async function onNewThreadForBot(botId: string) {
     setPlusMenuOpen(false);
+    setBotMenu(null);
     try {
-      const th = await api.createThread(currentTargetBot.id);
+      const th = await api.createThread(botId);
       await loadBootstrap();
       await selectThread(th.id);
       mobileLeftOpen.value = false;
     } catch (err: any) {
       showToast(err?.message || '新建对话失败', 'error');
+    }
+  }
+
+  function openBotContextMenu(e: MouseEvent, botId: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    setConfirmDeleteId(null);
+    const menuW = 204;
+    const menuH = 260;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    setBotMenu({ botId, x, y });
+  }
+
+  async function onDuplicateBot(bot: BotProfile) {
+    setBotMenu(null);
+    try {
+      const res = await api.duplicateBot(bot.id);
+      await loadBootstrap();
+      await selectThread(res.main_thread.id);
+      showToast(`已复制新角色：${res.bot.emoji} ${res.bot.name}`);
+    } catch (err: any) {
+      showToast(err?.message || '复制角色失败', 'error');
+    }
+  }
+
+  async function onTogglePinBot(bot: BotProfile) {
+    setBotMenu(null);
+    try {
+      await api.patchBot(bot.id, { pinned: !bot.pinned });
+      await loadBootstrap();
+      showToast(bot.pinned ? `已取消置顶「${bot.name}」` : `已置顶「${bot.name}」`);
+    } catch (err: any) {
+      showToast(err?.message || '更新置顶状态失败', 'error');
+    }
+  }
+
+  async function onArchiveBot(bot: BotProfile) {
+    setBotMenu(null);
+    try {
+      await api.patchBot(bot.id, { hidden: true });
+      await loadBootstrap();
+      if (currentThread?.kind === 'direct' && currentThread.bot_id === bot.id) {
+        const fallback =
+          threads.value.find((t) => t.id === 'thread-main-xiaozhi') ||
+          threads.value.find((t) => t.bot_id !== bot.id) ||
+          null;
+        if (fallback) await selectThread(fallback.id);
+      }
+      showToast(`已归档「${bot.name}」`, 'info', {
+        label: '撤销',
+        onAction: () => {
+          void api.patchBot(bot.id, { hidden: false }).then(() => loadBootstrap());
+        },
+      });
+    } catch (err: any) {
+      showToast(err?.message || '归档角色失败', 'error');
+    }
+  }
+
+  async function onRestoreBot(bot: BotProfile) {
+    try {
+      await api.patchBot(bot.id, { hidden: false });
+      await loadBootstrap();
+      await onSelectBot(bot.id);
+      showToast(`已恢复角色：${bot.emoji} ${bot.name}`);
+    } catch (err: any) {
+      showToast(err?.message || '恢复角色失败', 'error');
+    }
+  }
+
+  async function onDeleteBot(bot: BotProfile) {
+    setBotMenu(null);
+    setConfirmDeleteId(null);
+    try {
+      await api.deleteBot(bot.id);
+      await loadBootstrap();
+      showToast(`已删除角色：${bot.emoji} ${bot.name}`);
+    } catch (err: any) {
+      showToast(err?.message || '删除角色失败', 'error');
     }
   }
 
@@ -152,6 +267,8 @@ export function Sidebar() {
 
   const chiefSelected =
     Boolean(chiefBot) && currentThread?.kind === 'direct' && currentThread.bot_id === chiefBot?.id;
+  const chiefStatus = chiefBot ? getBotLiveStatus(chiefBot.id) : 'idle';
+  const contextBot = botMenu ? bots.value.find((b) => b.id === botMenu.botId) || null : null;
 
   return (
     <aside
@@ -259,7 +376,7 @@ export function Sidebar() {
               <>
                 <button
                   type="button"
-                  onClick={onNewThreadForCurrentBot}
+                  onClick={() => void onNewThreadForBot(currentTargetBot.id)}
                   class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" class="shrink-0" style={{ color: 'var(--text-secondary)' }}>
@@ -412,11 +529,12 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => onSelectBot(chiefBot.id)}
-              class="group flex flex-col items-center gap-1.5 px-4 py-2 rounded-2xl transition cursor-pointer"
+              onContextMenu={(e) => openBotContextMenu(e as unknown as MouseEvent, chiefBot.id)}
+              class="group relative flex flex-col items-center gap-1.5 px-4 py-2 rounded-2xl transition cursor-pointer"
               style={{
                 background: chiefSelected ? 'var(--bg-elevated)' : 'transparent',
               }}
-              title={chiefBot.role_summary}
+              title={`${chiefBot.role_summary}（右键打开菜单）`}
             >
               <BotAvatar
                 emoji={chiefBot.emoji}
@@ -426,10 +544,16 @@ export function Sidebar() {
                 showCrown
               />
               <span
-                class="text-xs font-medium tracking-wide"
+                class="flex items-center gap-1 text-xs font-medium tracking-wide"
                 style={{ color: chiefSelected ? 'var(--text-primary)' : 'var(--text-secondary)' }}
               >
-                {chiefBot.name}
+                {chiefStatus !== 'idle' && (
+                  <span
+                    class={`w-1.5 h-1.5 rounded-full ${chiefStatus === 'working' ? 'animate-pulse' : ''}`}
+                    style={{ background: chiefStatus === 'waiting' ? 'var(--warn)' : 'var(--accent)' }}
+                  />
+                )}
+                <span>{chiefBot.name}</span>
               </span>
             </button>
           </div>
@@ -460,27 +584,62 @@ export function Sidebar() {
         <div class="space-y-0.5 pt-0.5">
           {filteredBots.map((b) => {
             const isSelected = currentThread?.kind === 'direct' && currentThread.bot_id === b.id;
+            const status = getBotLiveStatus(b.id);
             return (
-              <button
+              <div
                 key={b.id}
-                type="button"
                 onClick={() => onSelectBot(b.id)}
+                onContextMenu={(e) => openBotContextMenu(e as unknown as MouseEvent, b.id)}
                 data-active={isSelected ? 'true' : 'false'}
-                class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+                class="om-nav-row group relative w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
               >
-                <BotAvatar emoji={b.emoji} color={b.color} size="md" />
+                <div class="relative shrink-0">
+                  <BotAvatar emoji={b.emoji} color={b.color} size="md" />
+                  {status !== 'idle' && (
+                    <span
+                      class={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ${
+                        status === 'working' ? 'animate-pulse' : ''
+                      }`}
+                      style={{
+                        background: status === 'waiting' ? 'var(--warn)' : 'var(--accent)',
+                        '--tw-ring-color': 'var(--bg-sidebar)',
+                      } as any}
+                      title={status === 'waiting' ? '等待你的确认' : '正在处理中'}
+                    />
+                  )}
+                </div>
                 <div class="min-w-0 flex-1">
-                  <div class="flex items-center gap-1.5">
+                  <div class="flex items-center justify-between gap-1">
                     <span class="text-[13px] font-medium truncate">{b.name}</span>
+                    <button
+                      type="button"
+                      onClick={(e) => openBotContextMenu(e as unknown as MouseEvent, b.id)}
+                      class="opacity-0 group-hover:opacity-100 w-5 h-5 rounded-md inline-flex items-center justify-center shrink-0 cursor-pointer transition"
+                      style={{ color: 'var(--text-muted)' }}
+                      title="角色操作菜单"
+                    >
+                      ⋯
+                    </button>
                   </div>
                   <div
                     class="text-[11px] truncate mt-0.5"
-                    style={{ color: 'var(--text-muted)' }}
+                    style={{
+                      color:
+                        status === 'waiting'
+                          ? 'var(--warn)'
+                          : status === 'working'
+                            ? 'var(--accent)'
+                            : 'var(--text-muted)',
+                    }}
                   >
-                    {b.role_summary}
+                    {status === 'waiting'
+                      ? '等待你的确认…'
+                      : status === 'working'
+                        ? '正在处理中…'
+                        : b.role_summary}
                   </div>
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>
@@ -520,6 +679,52 @@ export function Sidebar() {
                 </button>
               );
             })}
+          </div>
+        )}
+
+        {/* Archived / Hidden Bots Recovery Section (OpenMausBot ArchivedBotsPanel) */}
+        {archivedBots.length > 0 && (
+          <div class="pt-3 space-y-1">
+            <button
+              type="button"
+              onClick={() => setShowArchived(!showArchived)}
+              class="w-full flex items-center justify-between px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <span class="flex items-center gap-1.5">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                  <polyline points="21 8 21 21 3 21 3 8" />
+                  <rect x="1" y="3" width="22" height="5" />
+                  <line x1="10" y1="12" x2="14" y2="12" />
+                </svg>
+                <span>已归档机器人 ({archivedBots.length})</span>
+              </span>
+              <span>{showArchived ? '▾' : '▸'}</span>
+            </button>
+            {showArchived && (
+              <div class="space-y-1 px-1">
+                {archivedBots.map((b) => (
+                  <div
+                    key={b.id}
+                    class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl border text-xs"
+                    style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div class="flex items-center gap-2 min-w-0 opacity-75">
+                      <BotAvatar emoji={b.emoji} color={b.color} size="xs" />
+                      <span class="truncate">{b.name}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void onRestoreBot(b)}
+                      class="shrink-0 px-2 py-0.5 rounded-lg text-[11px] cursor-pointer"
+                      style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                    >
+                      恢复
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -591,6 +796,115 @@ export function Sidebar() {
           </svg>
         </button>
       </div>
+
+      {/* Floating Right-Click Bot Context Menu (OpenMausBot SidebarBotMenu) */}
+      {botMenu && contextBot && (
+        <div
+          ref={botMenuRef}
+          style={{
+            left: `${botMenu.x}px`,
+            top: `${botMenu.y}px`,
+            background: 'var(--bg-modal)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-primary)',
+          }}
+          class="fixed z-50 w-52 rounded-2xl border p-1.5 shadow-2xl text-xs space-y-0.5"
+        >
+          <button
+            type="button"
+            onClick={() => void onTogglePinBot(contextBot)}
+            class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+          >
+            <span>📌</span>
+            <span>{contextBot.pinned ? '取消置顶' : '置顶角色'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void onNewThreadForBot(contextBot.id)}
+            class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+          >
+            <span>✎</span>
+            <span>新建独立对话</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void onDuplicateBot(contextBot)}
+            class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+          >
+            <span>📋</span>
+            <span>复制此角色</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={async () => {
+              setBotMenu(null);
+              await onSelectBot(contextBot.id);
+              openBotInspector('settings');
+            }}
+            class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+          >
+            <span>⚙️</span>
+            <span>机器人设置</span>
+          </button>
+
+          {contextBot.id !== 'xiaozhi' && (
+            <>
+              <div class="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+
+              <button
+                type="button"
+                disabled={allVisibleBots.length <= 1}
+                onClick={() => void onArchiveBot(contextBot)}
+                class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer disabled:opacity-40"
+              >
+                <span>📦</span>
+                <span>归档隐藏</span>
+              </button>
+
+              {!contextBot.builtin && (
+                confirmDeleteId === contextBot.id ? (
+                  <div class="px-2 py-1.5 flex items-center justify-between gap-1.5">
+                    <span class="text-[11px]" style={{ color: 'var(--danger)' }}>
+                      确认删除？
+                    </span>
+                    <div class="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void onDeleteBot(contextBot)}
+                        class="px-2 py-0.5 rounded-lg text-[11px] font-medium cursor-pointer"
+                        style={{ background: 'var(--danger)', color: '#fff' }}
+                      >
+                        删除
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        class="px-1.5 py-0.5 rounded-lg border text-[11px] cursor-pointer"
+                        style={{ borderColor: 'var(--border-strong)' }}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(contextBot.id)}
+                    class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+                    style={{ color: 'var(--danger)' }}
+                  >
+                    <span>🗑️</span>
+                    <span>删除角色</span>
+                  </button>
+                )
+              )}
+            </>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

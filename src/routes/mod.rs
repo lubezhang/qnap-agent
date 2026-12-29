@@ -65,6 +65,7 @@ pub fn build_router(state: AppState) -> Router {
         // Bots
         .route("/api/bots", get(handlers::list_bots).post(handlers::create_bot))
         .route("/api/bots/{bot_id}", patch(handlers::patch_bot).delete(handlers::delete_bot))
+        .route("/api/bots/{bot_id}/duplicate", post(handlers::duplicate_bot))
         .route("/api/bots/{bot_id}/threads", post(handlers::create_bot_thread))
         // Rooms
         .route("/api/rooms", get(handlers::list_rooms).post(handlers::create_room))

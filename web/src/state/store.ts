@@ -39,7 +39,12 @@ export const streamingDrafts = signal<
   Record<string, { message_id: string; bot_id: string; text: string; reasoning: string }>
 >({});
 export const memoryRevision = signal<number>(0);
-export const toastMessage = signal<{ text: string; kind: 'info' | 'error' | 'warn' } | null>(null);
+export const toastMessage = signal<{
+  text: string;
+  kind: 'info' | 'error' | 'warn';
+  actionLabel?: string;
+  onAction?: () => void;
+} | null>(null);
 
 // UI overlays
 export const showSettings = signal<boolean>(false);
@@ -49,6 +54,7 @@ export const showUndoDrawer = signal<boolean>(false);
 export const desktopRightOpen = signal<boolean>(true);
 export const mobileLeftOpen = signal<boolean>(false);
 export const mobileRightOpen = signal<boolean>(false);
+export const botPanelCommand = signal<{ view: 'overview' | 'settings'; nonce: number } | null>(null);
 export const dismissedStarterThreads = signal<Record<string, boolean>>({});
 export const quickCreatingBot = signal<boolean>(false);
 
@@ -164,13 +170,63 @@ export const activeRoom = computed(() => {
   return rooms.value.find((r) => r.id === th.room_id) ?? null;
 });
 
-export function showToast(text: string, kind: 'info' | 'error' | 'warn' = 'info') {
-  toastMessage.value = { text, kind };
-  setTimeout(() => {
-    if (toastMessage.value?.text === text) {
-      toastMessage.value = null;
+export function showToast(
+  text: string,
+  kind: 'info' | 'error' | 'warn' = 'info',
+  action?: { label: string; onAction: () => void },
+) {
+  toastMessage.value = {
+    text,
+    kind,
+    actionLabel: action?.label,
+    onAction: action?.onAction,
+  };
+  setTimeout(
+    () => {
+      if (toastMessage.value?.text === text) {
+        toastMessage.value = null;
+      }
+    },
+    action ? 6500 : 4200,
+  );
+}
+
+export function openBotInspector(view: 'overview' | 'settings' = 'settings') {
+  if (window.innerWidth >= 1024) {
+    desktopRightOpen.value = true;
+  } else {
+    mobileRightOpen.value = true;
+  }
+  botPanelCommand.value = { view, nonce: Date.now() };
+}
+
+export function getBotLiveStatus(botId: string): 'waiting' | 'working' | 'idle' {
+  if (pendingRequests.value.some((r) => r.bot_id === botId)) {
+    return 'waiting';
+  }
+  const hasRunningDirect = threads.value.some(
+    (t) => t.kind === 'direct' && t.bot_id === botId && Boolean(runningThreads.value[t.id]),
+  );
+  if (hasRunningDirect) return 'working';
+  const hasDraft = Object.values(streamingDrafts.value).some((d) => d.bot_id === botId);
+  if (hasDraft) return 'working';
+  return 'idle';
+}
+
+export async function sendQuickPrompt(threadId: string, text: string) {
+  const trimmed = text.trim();
+  if (!threadId || !trimmed) return;
+  try {
+    const res = await api.submitTurn(threadId, trimmed);
+    if (res?.message) {
+      appendLocalMessage(threadId, res.message);
     }
-  }, 4200);
+    if (res?.mode === 'steered') {
+      showToast('已加入插话队列，将在当前工具步骤后融入');
+    }
+  } catch (err: any) {
+    showToast(err?.message || '发送失败', 'error');
+  }
 }
 
 export function applyTheme(t: 'midnight' | 'daylight') {

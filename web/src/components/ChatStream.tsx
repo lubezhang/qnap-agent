@@ -161,12 +161,19 @@ export function ChatStream() {
   const [input, setInput] = useState('');
   const [mentionOpen, setMentionOpen] = useState(false);
   const [threadMenuOpen, setThreadMenuOpen] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [modelScope, setModelScope] = useState<'thread' | 'bot'>('thread');
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findIdx, setFindIdx] = useState(0);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const [applyingStarter, setApplyingStarter] = useState<string | null>(null);
   const [appliedStarterLabel, setAppliedStarterLabel] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const msgNodesRef = useRef<Record<string, HTMLDivElement | null>>({});
 
   const activeDrafts = tid
     ? Object.entries(streamingDrafts.value)
@@ -180,9 +187,67 @@ export function ChatStream() {
 
   useEffect(() => {
     setThreadMenuOpen(false);
+    setModelMenuOpen(false);
     setPlusMenuOpen(false);
+    setFindOpen(false);
+    setFindQuery('');
+    setFindIdx(0);
     setAppliedStarterLabel(null);
   }, [tid]);
+
+  // OpenMausBot-style Cmd/Ctrl+F in-chat search bar
+  const findHits = (() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!findOpen || !q) return [] as string[];
+    return messages
+      .filter((m) => (m.content || '').toLowerCase().includes(q))
+      .map((m) => m.id);
+  })();
+  const activeHitId = findHits.length > 0 ? findHits[findIdx % findHits.length] : null;
+
+  useEffect(() => {
+    setFindIdx(0);
+  }, [findQuery]);
+
+  useEffect(() => {
+    if (!activeHitId) return;
+    msgNodesRef.current[activeHitId]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [activeHitId, findIdx]);
+
+  useEffect(() => {
+    function onGlobalKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setFindOpen(true);
+        requestAnimationFrame(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        });
+      }
+    }
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, []);
+
+  async function onPickModel(providerId: string | null, modelName: string | null) {
+    if (!thread) return;
+    setModelMenuOpen(false);
+    try {
+      if (modelScope === 'bot' && bot && !room) {
+        await api.patchBot(bot.id, { provider_id: providerId, model: modelName });
+        showToast(providerId ? `已设为 ${bot.name} 默认模型` : `已恢复 ${bot.name} 跟随默认服务商`);
+      } else {
+        await api.patchThread(thread.id, {
+          provider_override: providerId,
+          model_override: modelName,
+        });
+        showToast(providerId ? '已切换当前会话模型' : '已恢复跟随角色默认模型');
+      }
+      await loadBootstrap();
+    } catch (err: any) {
+      showToast(err?.message || '切换模型失败', 'error');
+    }
+  }
 
   const showStarterCard = Boolean(
     thread &&
@@ -414,11 +479,22 @@ export function ChatStream() {
               {room ? room.name : bot?.name || thread.title}
             </span>
             {!room && !thread.is_main && (
+              <>
+                <span class="text-xs" style={{ color: 'var(--text-muted)' }}>›</span>
+                <span
+                  class="text-[12px] truncate max-w-[130px] hidden sm:inline"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {thread.title}
+                </span>
+              </>
+            )}
+            {isRunning && (
               <span
-                class="text-[11px] truncate max-w-[110px] hidden sm:inline"
-                style={{ color: 'var(--text-muted)' }}
+                class="text-[11px] hidden sm:inline shrink-0"
+                style={{ color: 'var(--accent)' }}
               >
-                · {thread.title}
+                · 工作中
               </span>
             )}
             <svg
@@ -509,20 +585,153 @@ export function ChatStream() {
           )}
         </div>
 
-        {/* Right Model Pill + Quick Controls */}
-        <div class="flex items-center gap-1.5 shrink-0">
+        {/* Right Model Pill (Inline Switcher) + Search + Quick Controls */}
+        <div class="flex items-center gap-1.5 shrink-0 relative">
+          <div class="relative hidden md:block">
+            <button
+              type="button"
+              onClick={() => setModelMenuOpen(!modelMenuOpen)}
+              class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
+              style={{
+                background: modelMenuOpen ? 'var(--bg-card)' : 'transparent',
+                color: 'var(--text-secondary)',
+              }}
+              title="点击切换当前会话或角色模型"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                <rect x="4" y="4" width="16" height="16" rx="2" />
+                <path d="M9 9h6v6H9z" />
+              </svg>
+              <span class="truncate max-w-[160px]">{resolvedProvider || '未配置模型'}</span>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+
+            {/* OpenMausBot-style SimpleModelMenu Popover */}
+            {modelMenuOpen && (
+              <div
+                class="absolute right-0 top-full mt-2 w-72 rounded-2xl border p-2.5 shadow-2xl z-30 text-xs space-y-2"
+                style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-strong)' }}
+              >
+                {!room && bot && (
+                  <div
+                    class="flex p-0.5 rounded-full border text-[11px]"
+                    style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setModelScope('thread')}
+                      class="flex-1 py-1 rounded-full cursor-pointer font-medium"
+                      style={{
+                        background: modelScope === 'thread' ? 'var(--bg-elevated)' : 'transparent',
+                        color: modelScope === 'thread' ? 'var(--text-primary)' : 'var(--text-muted)',
+                      }}
+                    >
+                      仅当前会话
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setModelScope('bot')}
+                      class="flex-1 py-1 rounded-full cursor-pointer font-medium"
+                      style={{
+                        background: modelScope === 'bot' ? 'var(--bg-elevated)' : 'transparent',
+                        color: modelScope === 'bot' ? 'var(--text-primary)' : 'var(--text-muted)',
+                      }}
+                    >
+                      {bot.name} 默认
+                    </button>
+                  </div>
+                )}
+
+                <div class="max-h-60 overflow-y-auto space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => void onPickModel(null, null)}
+                    class="om-nav-row w-full flex items-center justify-between px-2.5 py-1.5 rounded-xl text-left cursor-pointer"
+                  >
+                    <span>{modelScope === 'thread' ? '跟随角色默认模型' : '跟随系统默认服务商'}</span>
+                    {!(modelScope === 'thread' ? thread.provider_override : bot?.provider_id) && (
+                      <span style={{ color: 'var(--accent)' }}>✓</span>
+                    )}
+                  </button>
+
+                  {providers.value.filter((p) => p.enabled).length === 0 ? (
+                    <div class="px-2.5 py-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      尚未配置可用模型服务商
+                    </div>
+                  ) : (
+                    providers.value
+                      .filter((p) => p.enabled)
+                      .map((p) => {
+                        const modelList = Array.from(
+                          new Set([p.default_model, ...(p.models || [])].filter(Boolean)),
+                        );
+                        const curPid =
+                          modelScope === 'thread' ? thread.provider_override : bot?.provider_id;
+                        const curModel =
+                          modelScope === 'thread' ? thread.model_override : bot?.model;
+                        return (
+                          <div key={p.id} class="pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                            <div
+                              class="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {p.name}
+                            </div>
+                            {modelList.map((mName) => {
+                              const selected =
+                                curPid === p.id && (curModel || p.default_model) === mName;
+                              return (
+                                <button
+                                  key={`${p.id}:${mName}`}
+                                  type="button"
+                                  onClick={() => void onPickModel(p.id, mName)}
+                                  class="om-nav-row w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-left cursor-pointer"
+                                >
+                                  <span class="font-mono text-[11px] truncate">{mName}</span>
+                                  {selected && <span style={{ color: 'var(--accent)' }}>✓</span>}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModelMenuOpen(false);
+                    openSettings('providers');
+                  }}
+                  class="w-full py-1.5 rounded-xl border text-[11px] text-center cursor-pointer"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                >
+                  管理服务商与 API Key →
+                </button>
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
-            onClick={() => openSettings('providers')}
-            class="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
-            style={{ color: 'var(--text-secondary)' }}
-            title="点击配置模型服务商"
+            onClick={() => {
+              const next = !findOpen;
+              setFindOpen(next);
+              if (next) {
+                requestAnimationFrame(() => findInputRef.current?.focus());
+              }
+            }}
+            data-active={findOpen ? 'true' : 'false'}
+            class="om-icon-btn w-7 h-7"
+            title="在当前对话中搜索（Ctrl/Cmd + F）"
           >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-              <rect x="4" y="4" width="16" height="16" rx="2" />
-              <path d="M9 9h6v6H9z" />
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
             </svg>
-            <span class="truncate max-w-[160px]">{resolvedProvider || '未配置模型'}</span>
           </button>
 
           <button
@@ -572,6 +781,75 @@ export function ChatStream() {
           </button>
         </div>
       </header>
+
+      {/* OpenMausBot-style In-Chat Find Bar (Cmd/Ctrl+F) */}
+      {findOpen && (
+        <div class="px-4 pb-2 shrink-0">
+          <div
+            class="max-w-[740px] mx-auto flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border-strong)' }}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ color: 'var(--text-muted)' }}>
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            <input
+              ref={findInputRef}
+              type="text"
+              value={findQuery}
+              onInput={(e) => setFindQuery((e.target as HTMLInputElement).value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setFindOpen(false);
+                } else if (e.key === 'Enter' && findHits.length > 0) {
+                  e.preventDefault();
+                  setFindIdx((prev) => (prev + (e.shiftKey ? -1 : 1) + findHits.length) % findHits.length);
+                }
+              }}
+              placeholder="搜索当前对话中的消息..."
+              class="flex-1 bg-transparent outline-none"
+              style={{ color: 'var(--text-primary)' }}
+            />
+            <span class="font-mono text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+              {findQuery.trim()
+                ? findHits.length > 0
+                  ? `${(findIdx % findHits.length) + 1} / ${findHits.length}`
+                  : '无匹配'
+                : ''}
+            </span>
+            <button
+              type="button"
+              disabled={findHits.length === 0}
+              onClick={() => setFindIdx((prev) => (prev - 1 + findHits.length) % findHits.length)}
+              class="w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer disabled:opacity-35"
+              style={{ color: 'var(--text-secondary)' }}
+              title="上一条"
+            >
+              ↑
+            </button>
+            <button
+              type="button"
+              disabled={findHits.length === 0}
+              onClick={() => setFindIdx((prev) => (prev + 1) % findHits.length)}
+              class="w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer disabled:opacity-35"
+              style={{ color: 'var(--text-secondary)' }}
+              title="下一条"
+            >
+              ↓
+            </button>
+            <button
+              type="button"
+              onClick={() => setFindOpen(false)}
+              class="w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+              title="关闭搜索 (Esc)"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Airy Message Stream */}
       <div class="flex-1 overflow-y-auto px-3 sm:px-6 py-3">
@@ -660,9 +938,15 @@ export function ChatStream() {
 
             const isUser = m.role === 'user';
             const senderBot = m.bot_id ? bots.value.find((b) => b.id === m.bot_id) : null;
+            const isFindMatch = activeHitId === m.id;
 
             return (
-              <div key={m.id}>
+              <div
+                key={m.id}
+                ref={(el) => {
+                  msgNodesRef.current[m.id] = el;
+                }}
+              >
                 {dividerNode}
                 <div class={`group flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
                   {!isUser && room && senderBot && (
@@ -676,10 +960,12 @@ export function ChatStream() {
                     <div
                       class={`${
                         isUser ? 'max-w-[78%] sm:max-w-[72%]' : 'max-w-[88%] sm:max-w-[82%]'
-                      } rounded-[18px] px-4 py-2.5`}
+                      } rounded-[18px] px-4 py-2.5 transition`}
                       style={{
                         background: isUser ? 'var(--bg-bubble-user)' : 'var(--bg-bubble-bot)',
                         color: isUser ? 'var(--text-bubble-user)' : 'var(--text-primary)',
+                        outline: isFindMatch ? '2px solid var(--accent)' : 'none',
+                        outlineOffset: '2px',
                       }}
                     >
                       {m.reasoning && (

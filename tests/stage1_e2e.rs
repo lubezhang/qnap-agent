@@ -825,6 +825,64 @@ async fn agent_and_rest_create_bot_with_undo_approval_and_guardrails() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
+    // 5. Duplicate Bot API clones profile + SOUL.md with auto-deduped name, and Chief hide guard
+    let (st, dup1) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/bots/{rest_bot_id}/duplicate"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(dup1["bot"]["name"], "家庭账房 副本");
+    let dup1_id = dup1["bot"]["id"].as_str().unwrap().to_string();
+
+    let (st, dup2) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/bots/{rest_bot_id}/duplicate"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(dup2["bot"]["name"], "家庭账房 副本 2");
+
+    // Archiving xiaozhi (Chief) is blocked
+    let (st, _) = req_json(
+        &app,
+        Method::PATCH,
+        "/api/bots/xiaozhi",
+        Some(&token),
+        Some(json!({ "hidden": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Archiving & restoring a custom bot works
+    let (st, hidden_bot) = req_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/bots/{dup1_id}"),
+        Some(&token),
+        Some(json!({ "hidden": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hidden_bot["hidden"], true);
+
+    let (st, restored_bot) = req_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/bots/{dup1_id}"),
+        Some(&token),
+        Some(json!({ "hidden": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(restored_bot["hidden"], false);
+
     // Deleting custom bot removes its main thread & room membership cleanly
     let (st, del_res) = req_json(
         &app,

@@ -219,7 +219,7 @@ pub fn create_bot_flow(
         }
     }
 
-    let id = format!("bot-{}", &Uuid::now_v7().to_string()[..8]);
+    let id = format!("bot-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let now = Utc::now();
     let bot = BotProfile {
         id: id.clone(),
@@ -350,6 +350,76 @@ pub fn create_bot_flow(
         joined_rooms: join_room_ids,
         undo_id: undo_entry.id,
     })
+}
+
+/// Duplicates an existing Bot (profile, tools, allowed roots, and SOUL.md) into a new
+/// non-builtin custom Bot with an automatically deduplicated name (`{name} 副本`).
+pub fn duplicate_bot_flow(
+    storage: &Arc<Storage>,
+    memory: &Arc<MemoryLayers>,
+    undo: &Arc<UndoManager>,
+    bus: &Arc<EventBus>,
+    valid_tools: &[String],
+    source_bot_id: &str,
+) -> Result<CreatedBotOutcome, BotCreateError> {
+    let source = storage
+        .with_core_read(|c| core_repo::get_bot(c, source_bot_id))
+        .map_err(|e| BotCreateError::Internal(e.to_string()))?
+        .ok_or_else(|| BotCreateError::BadRequest(format!("未找到要复制的角色 `{source_bot_id}`")))?;
+
+    let existing = storage
+        .with_core_read(core_repo::list_bots)
+        .map_err(|e| BotCreateError::Internal(e.to_string()))?;
+
+    let mut copy_name = format!("{} 副本", source.name);
+    let mut seq = 2usize;
+    while existing
+        .iter()
+        .any(|b| !b.hidden && b.name.trim().eq_ignore_ascii_case(&copy_name))
+    {
+        copy_name = format!("{} 副本 {seq}", source.name);
+        seq += 1;
+    }
+
+    let soul_md = memory.read_soul(&source.id).ok().filter(|s| !s.trim().is_empty());
+    let global_roots = storage
+        .with_core_read(core_repo::get_allowed_roots)
+        .unwrap_or_default();
+    let valid_roots: Vec<String> = source
+        .allowed_roots
+        .into_iter()
+        .filter(|r| global_roots.contains(r))
+        .collect();
+    let valid_bot_tools: Vec<String> = source
+        .allowed_tools
+        .into_iter()
+        .filter(|t| valid_tools.iter().any(|v| v == t))
+        .collect();
+
+    create_bot_flow(
+        storage,
+        memory,
+        undo,
+        bus,
+        valid_tools,
+        CreateBotActor::Owner,
+        CreateBotParams {
+            name: copy_name,
+            emoji: Some(source.emoji),
+            color: Some(source.color),
+            role_summary: Some(source.role_summary),
+            soul_md,
+            provider_id: source.provider_id,
+            model: source.model,
+            approval_mode: Some(source.approval_mode),
+            allowed_tools: valid_bot_tools,
+            allowed_roots: valid_roots,
+            memory_grants: source.memory_grants,
+            pinned: source.pinned,
+            join_room_ids: Vec::new(),
+            onboarding: false,
+        },
+    )
 }
 
 fn is_valid_hex_color(s: &str) -> bool {
