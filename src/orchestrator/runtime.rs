@@ -1002,6 +1002,11 @@ impl RuntimeEngine {
                 });
             }
 
+            let effective_thinking = thread
+                .thinking_override
+                .clone()
+                .or_else(|| bot.thinking_level.clone());
+
             let req = LlmRequest {
                 provider: provider.clone(),
                 api_key: api_key.clone(),
@@ -1011,6 +1016,7 @@ impl RuntimeEngine {
                 messages: llm_messages.clone(),
                 tools: tool_specs.clone(),
                 max_tokens: 4096,
+                thinking_level: effective_thinking,
             };
 
             let (tx, mut rx) = mpsc::channel::<LlmStreamDelta>(64);

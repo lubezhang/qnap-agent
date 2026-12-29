@@ -52,6 +52,7 @@ pub struct LlmRequest {
     pub messages: Vec<LlmMessage>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
+    pub thinking_level: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +158,18 @@ impl HttpLlmGateway {
             "stream": true,
             "max_tokens": req.max_tokens,
         });
+
+        if let Some(level) = req.thinking_level.as_deref() {
+            match level {
+                "off" => {
+                    body["reasoning_effort"] = json!("none");
+                }
+                "low" | "medium" | "high" | "xhigh" => {
+                    body["reasoning_effort"] = json!(level);
+                }
+                _ => {}
+            }
+        }
 
         if !req.tools.is_empty() {
             let tools_val: Vec<Value> = req
@@ -369,12 +382,37 @@ impl HttpLlmGateway {
             }
         }
 
+        let mut max_tokens = req.max_tokens.max(1024);
+        let thinking_payload = match req.thinking_level.as_deref() {
+            Some("off") => Some(json!({ "type": "disabled" })),
+            Some("low") => {
+                max_tokens = max_tokens.max(6144);
+                Some(json!({ "type": "enabled", "budget_tokens": 2048 }))
+            }
+            Some("medium") => {
+                max_tokens = max_tokens.max(12288);
+                Some(json!({ "type": "enabled", "budget_tokens": 8192 }))
+            }
+            Some("high") => {
+                max_tokens = max_tokens.max(20480);
+                Some(json!({ "type": "enabled", "budget_tokens": 16384 }))
+            }
+            Some("xhigh") => {
+                max_tokens = max_tokens.max(36864);
+                Some(json!({ "type": "enabled", "budget_tokens": 32768 }))
+            }
+            _ => None,
+        };
+
         let mut body = json!({
             "model": req.model,
-            "max_tokens": req.max_tokens.max(1024),
+            "max_tokens": max_tokens,
             "stream": true,
             "messages": messages,
         });
+        if let Some(tp) = thinking_payload {
+            body["thinking"] = tp;
+        }
         if !system_blocks.is_empty() {
             body["system"] = Value::Array(system_blocks);
         }

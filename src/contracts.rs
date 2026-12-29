@@ -91,6 +91,8 @@ pub struct BotProfile {
     pub group_name: Option<String>,
     pub provider_id: Option<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub thinking_level: Option<String>,
     pub approval_mode: ApprovalMode,
     pub allowed_tools: Vec<String>,
     pub allowed_roots: Vec<String>,
@@ -162,6 +164,8 @@ pub struct Thread {
     pub archived: bool,
     pub provider_override: Option<String>,
     pub model_override: Option<String>,
+    #[serde(default)]
+    pub thinking_override: Option<String>,
     pub approval_override: Option<ApprovalMode>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

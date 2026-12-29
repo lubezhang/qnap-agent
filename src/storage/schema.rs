@@ -308,6 +308,17 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 5 {
+        // Schema v5: Reasoning / Thinking level on bots (default) and threads (override)
+        let _ = conn.execute("ALTER TABLE bots ADD COLUMN thinking_level TEXT", []);
+        let _ = conn.execute("ALTER TABLE threads ADD COLUMN thinking_override TEXT", []);
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+            params![now],
+        )?;
+    }
+
     seed_defaults(conn)?;
 
     Ok(())

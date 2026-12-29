@@ -619,6 +619,7 @@ pub struct PatchBotInput {
     pub group_name: Option<String>,
     pub provider_id: Option<Option<String>>,
     pub model: Option<Option<String>>,
+    pub thinking_level: Option<Option<String>>,
     pub approval_mode: Option<ApprovalMode>,
     pub allowed_tools: Option<Vec<String>>,
     pub allowed_roots: Option<Vec<String>>,
@@ -678,6 +679,9 @@ pub async fn patch_bot(
     }
     if let Some(v) = patch.provider_id {
         bot.provider_id = v;
+    }
+    if let Some(v) = patch.thinking_level {
+        bot.thinking_level = normalize_thinking_level(v);
     }
     if let Some(v) = patch.model {
         bot.model = v;
@@ -966,6 +970,7 @@ pub async fn create_room(
         archived: false,
         provider_override: None,
         model_override: None,
+        thinking_override: None,
         approval_override: None,
         created_at: now,
         updated_at: now,
@@ -1091,6 +1096,7 @@ pub async fn create_bot_thread(
         archived: false,
         provider_override: None,
         model_override: None,
+        thinking_override: None,
         approval_override: None,
         created_at: now,
         updated_at: now,
@@ -1102,6 +1108,14 @@ pub async fn create_bot_thread(
     (StatusCode::CREATED, Json(thread)).into_response()
 }
 
+fn normalize_thinking_level(raw: Option<String>) -> Option<String> {
+    let val = raw?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "off" | "low" | "medium" | "high" | "xhigh" => Some(val.trim().to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 #[derive(Deserialize)]
 pub struct PatchThreadInput {
     pub title: Option<String>,
@@ -1109,6 +1123,7 @@ pub struct PatchThreadInput {
     pub archived: Option<bool>,
     pub provider_override: Option<Option<String>>,
     pub model_override: Option<Option<String>>,
+    pub thinking_override: Option<Option<String>>,
     pub approval_override: Option<Option<ApprovalMode>>,
 }
 
@@ -1140,6 +1155,9 @@ pub async fn patch_thread(
     }
     if let Some(v) = patch.model_override {
         thread.model_override = v;
+    }
+    if let Some(v) = patch.thinking_override {
+        thread.thinking_override = normalize_thinking_level(v);
     }
     if let Some(v) = patch.approval_override {
         thread.approval_override = v;

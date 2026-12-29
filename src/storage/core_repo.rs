@@ -156,6 +156,7 @@ fn map_bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
         created_at: parse_dt(&r.get::<_, String>(14)?),
         updated_at: parse_dt(&r.get::<_, String>(15)?),
         group_name: r.get(16)?,
+        thinking_level: r.get(17)?,
     })
 }
 
@@ -163,7 +164,7 @@ pub fn list_bots(conn: &Connection) -> Result<Vec<BotProfile>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, emoji, color, role_summary, provider_id, model, approval_mode,
                 allowed_tools_json, allowed_roots_json, memory_grants_json,
-                pinned, hidden, builtin, created_at, updated_at, group_name
+                pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level
          FROM bots ORDER BY pinned DESC, builtin DESC, created_at ASC",
     )?;
     let rows = stmt.query_map([], map_bot_row)?;
@@ -178,7 +179,7 @@ pub fn get_bot(conn: &Connection, id: &str) -> Result<Option<BotProfile>> {
     conn.query_row(
         "SELECT id, name, emoji, color, role_summary, provider_id, model, approval_mode,
                 allowed_tools_json, allowed_roots_json, memory_grants_json,
-                pinned, hidden, builtin, created_at, updated_at, group_name
+                pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level
          FROM bots WHERE id = ?1",
         params![id],
         map_bot_row,
@@ -192,8 +193,8 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
         "INSERT INTO bots
             (id, name, emoji, color, role_summary, provider_id, model, approval_mode,
              allowed_tools_json, allowed_roots_json, memory_grants_json,
-             pinned, hidden, builtin, created_at, updated_at, group_name)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             emoji = excluded.emoji,
@@ -208,6 +209,7 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
             pinned = excluded.pinned,
             hidden = excluded.hidden,
             group_name = excluded.group_name,
+            thinking_level = excluded.thinking_level,
             updated_at = excluded.updated_at",
         params![
             bot.id,
@@ -227,6 +229,7 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
             bot.created_at.to_rfc3339(),
             bot.updated_at.to_rfc3339(),
             bot.group_name,
+            bot.thinking_level,
         ],
     )?;
     Ok(())
@@ -537,13 +540,15 @@ fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         approval_override: approval_opt.as_deref().map(ApprovalMode::from_str_lossy),
         created_at: parse_dt(&r.get::<_, String>(11)?),
         updated_at: parse_dt(&r.get::<_, String>(12)?),
+        thinking_override: r.get(13)?,
     })
 }
 
 pub fn list_threads(conn: &Connection) -> Result<Vec<Thread>> {
     let mut stmt = conn.prepare(
         "SELECT id, kind, bot_id, room_id, title, is_main, pinned, archived,
-                provider_override, model_override, approval_override, created_at, updated_at
+                provider_override, model_override, approval_override, created_at, updated_at,
+                thinking_override
          FROM threads ORDER BY pinned DESC, updated_at DESC",
     )?;
     let rows = stmt.query_map([], map_thread_row)?;
@@ -557,7 +562,8 @@ pub fn list_threads(conn: &Connection) -> Result<Vec<Thread>> {
 pub fn get_thread(conn: &Connection, id: &str) -> Result<Option<Thread>> {
     conn.query_row(
         "SELECT id, kind, bot_id, room_id, title, is_main, pinned, archived,
-                provider_override, model_override, approval_override, created_at, updated_at
+                provider_override, model_override, approval_override, created_at, updated_at,
+                thinking_override
          FROM threads WHERE id = ?1",
         params![id],
         map_thread_row,
@@ -574,8 +580,9 @@ pub fn upsert_thread(conn: &Connection, thread: &Thread) -> Result<()> {
     conn.execute(
         "INSERT INTO threads
             (id, kind, bot_id, room_id, title, is_main, pinned, archived,
-             provider_override, model_override, approval_override, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             provider_override, model_override, approval_override, created_at, updated_at,
+             thinking_override)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             pinned = excluded.pinned,
@@ -583,6 +590,7 @@ pub fn upsert_thread(conn: &Connection, thread: &Thread) -> Result<()> {
             provider_override = excluded.provider_override,
             model_override = excluded.model_override,
             approval_override = excluded.approval_override,
+            thinking_override = excluded.thinking_override,
             updated_at = excluded.updated_at",
         params![
             thread.id,
@@ -598,6 +606,7 @@ pub fn upsert_thread(conn: &Connection, thread: &Thread) -> Result<()> {
             thread.approval_override.map(|m| m.as_str().to_string()),
             thread.created_at.to_rfc3339(),
             thread.updated_at.to_rfc3339(),
+            thread.thinking_override,
         ],
     )?;
     Ok(())

@@ -1,5 +1,6 @@
 export type ProviderKind = 'openai_compat' | 'anthropic';
 export type ApprovalMode = 'full' | 'ask';
+export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh';
 export type RoutingMode = 'lead' | 'mention_only' | 'auto';
 export type ThreadKind = 'direct' | 'room';
 export type MessageRole = 'user' | 'assistant' | 'system' | 'activity' | 'approval' | 'question' | 'undo';
@@ -36,6 +37,7 @@ export interface BotProfile {
   group_name?: string | null;
   provider_id: string | null;
   model: string | null;
+  thinking_level?: ThinkingLevel | null;
   approval_mode: ApprovalMode;
   allowed_tools: string[];
   allowed_roots: string[];
@@ -71,6 +73,7 @@ export interface Thread {
   archived: boolean;
   provider_override: string | null;
   model_override: string | null;
+  thinking_override?: ThinkingLevel | null;
   approval_override: ApprovalMode | null;
   created_at: string;
   updated_at: string;

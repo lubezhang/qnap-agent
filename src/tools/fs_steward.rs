@@ -522,6 +522,7 @@ mod tests {
             group_name: None,
             provider_id: None,
             model: None,
+            thinking_level: None,
             approval_mode: ApprovalMode::Full,
             allowed_tools: vec![
                 "fs_list_search".into(),

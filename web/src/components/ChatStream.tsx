@@ -30,7 +30,7 @@ import {
   streamingDrafts,
   threads,
 } from '../state/store';
-import type { ApprovalMode } from '../types';
+import type { ApprovalMode, ThinkingLevel } from '../types';
 import { BotAvatar } from './BotAvatar';
 import { ApprovalOrQuestionCard } from './InlineCards';
 import {
@@ -328,6 +328,44 @@ export function ChatStream() {
       await loadBootstrap();
     } catch (err: any) {
       showToast(err?.message || '切换模型失败', 'error');
+    }
+  }
+
+  const THINKING_OPTIONS: Array<{ value: ThinkingLevel | null; label: string; short: string }> = [
+    { value: null, label: '默认', short: '默认' },
+    { value: 'off', label: '关闭', short: '关' },
+    { value: 'low', label: '低', short: '低' },
+    { value: 'medium', label: '中', short: '中' },
+    { value: 'high', label: '高', short: '高' },
+    { value: 'xhigh', label: '极高', short: '极高' },
+  ];
+
+  const effectiveThinking: ThinkingLevel | null =
+    (thread?.thinking_override ?? bot?.thinking_level ?? null) as ThinkingLevel | null;
+
+  const effectiveThinkingLabel = effectiveThinking
+    ? THINKING_OPTIONS.find((o) => o.value === effectiveThinking)?.label || effectiveThinking
+    : null;
+
+  const scopedThinking: ThinkingLevel | null =
+    modelScope === 'bot' && bot && !room
+      ? ((bot.thinking_level ?? null) as ThinkingLevel | null)
+      : ((thread?.thinking_override ?? null) as ThinkingLevel | null);
+
+  async function onPickThinking(level: ThinkingLevel | null) {
+    if (!thread) return;
+    const label = THINKING_OPTIONS.find((o) => o.value === level)?.label || '默认';
+    try {
+      if (modelScope === 'bot' && bot && !room) {
+        await api.patchBot(bot.id, { thinking_level: level });
+        showToast(level ? `已将 ${bot.name} 默认思考等级设为「${label}」` : `已恢复 ${bot.name} 默认思考等级`);
+      } else {
+        await api.patchThread(thread.id, { thinking_override: level });
+        showToast(level ? `已将当前会话思考等级设为「${label}」` : '已恢复跟随角色默认思考等级');
+      }
+      await loadBootstrap();
+    } catch (err: any) {
+      showToast(err?.message || '切换思考等级失败', 'error');
     }
   }
 
@@ -847,8 +885,8 @@ export function ChatStream() {
               }}
               title={
                 resolvedProvider
-                  ? `当前模型：${resolvedProvider}（点击切换）`
-                  : '点击切换当前会话或角色模型'
+                  ? `当前模型：${resolvedProvider}${effectiveThinkingLabel ? ` · 思考：${effectiveThinkingLabel}` : ''}（点击切换）`
+                  : '点击切换当前会话或角色模型与思考等级'
               }
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
@@ -856,6 +894,14 @@ export function ChatStream() {
                 <path d="M9 9h6v6H9z" />
               </svg>
               <span class="hidden md:inline truncate max-w-[160px]">{resolvedProvider || '未配置模型'}</span>
+              {effectiveThinkingLabel && (
+                <span
+                  class="hidden md:inline-flex items-center px-1.5 py-0 rounded-full text-[10px] font-medium shrink-0"
+                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                >
+                  思考·{effectiveThinkingLabel}
+                </span>
+              )}
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" class="hidden md:inline">
                 <path d="m6 9 6 6 6-6" />
               </svg>
@@ -951,6 +997,43 @@ export function ChatStream() {
                         );
                       })
                   )}
+                </div>
+
+                {/* Thinking / Reasoning Effort Selector */}
+                <div class="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div class="flex items-center justify-between px-1">
+                    <span class="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                      思考等级
+                    </span>
+                    <span class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                      {modelScope === 'bot' && bot && !room
+                        ? `${bot.name} 默认`
+                        : effectiveThinkingLabel
+                          ? `当前生效：${effectiveThinkingLabel}`
+                          : '跟随模型默认'}
+                    </span>
+                  </div>
+                  <div class="grid grid-cols-6 gap-1">
+                    {THINKING_OPTIONS.map((opt) => {
+                      const active = scopedThinking === opt.value;
+                      return (
+                        <button
+                          key={opt.value ?? 'default'}
+                          type="button"
+                          onClick={() => void onPickThinking(opt.value)}
+                          class="py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition text-center"
+                          style={{
+                            background: active ? 'var(--accent-soft)' : 'var(--bg-card)',
+                            borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                            color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                          }}
+                          title={`思考等级：${opt.label}`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 <button
