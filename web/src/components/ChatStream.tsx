@@ -18,6 +18,7 @@ import {
   memoryRevision,
   messagesByThread,
   mobileRightOpen,
+  openBotInspector,
   openSettings,
   providers,
   rightPanelMode,
@@ -198,7 +199,6 @@ export function ChatStream() {
   const [caretPos, setCaretPos] = useState(0);
   const [dismissedMentionAt, setDismissedMentionAt] = useState<number | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
-  const [threadMenuOpen, setThreadMenuOpen] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelScope, setModelScope] = useState<'thread' | 'bot'>('thread');
   const [findOpen, setFindOpen] = useState(false);
@@ -212,7 +212,6 @@ export function ChatStream() {
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
-  const threadMenuRef = useRef<HTMLDivElement>(null);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const mentionBoxRef = useRef<HTMLDivElement>(null);
@@ -230,7 +229,6 @@ export function ChatStream() {
   }, [messages.length, activeDrafts.length, activeDrafts.map((d) => d.text.length).join(',')]);
 
   useEffect(() => {
-    setThreadMenuOpen(false);
     setModelMenuOpen(false);
     setPlusMenuOpen(false);
     setDismissedMentionAt(null);
@@ -273,25 +271,6 @@ export function ChatStream() {
       document.removeEventListener('keydown', onDocKeyDown);
     };
   }, [plusMenuOpen]);
-
-  useEffect(() => {
-    if (!threadMenuOpen) return;
-    function onDocPointerDown(e: MouseEvent) {
-      const target = e.target as Node | null;
-      if (threadMenuRef.current && target && !threadMenuRef.current.contains(target)) {
-        setThreadMenuOpen(false);
-      }
-    }
-    function onDocKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') setThreadMenuOpen(false);
-    }
-    document.addEventListener('mousedown', onDocPointerDown);
-    document.addEventListener('keydown', onDocKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onDocPointerDown);
-      document.removeEventListener('keydown', onDocKeyDown);
-    };
-  }, [threadMenuOpen]);
 
   useEffect(() => {
     if (!modelMenuOpen) return;
@@ -641,11 +620,6 @@ export function ChatStream() {
     return () => document.removeEventListener('mousedown', onDocMouseDown);
   }, [mentionOpen, activeMentionTrigger?.atPos]);
 
-  const botThreads =
-    !room && bot
-      ? threads.value.filter((t) => !t.archived && t.kind === 'direct' && t.bot_id === bot.id)
-      : [];
-
   const resolvedProvider = (() => {
     const pid = thread?.provider_override || bot?.provider_id;
     const found = pid
@@ -726,7 +700,6 @@ export function ChatStream() {
       const th = await api.createThread(bot.id);
       await loadBootstrap();
       await selectThread(th.id);
-      setThreadMenuOpen(false);
       setPlusMenuOpen(false);
     } catch (err: any) {
       showToast(err?.message || '新建会话失败', 'error');
@@ -808,20 +781,21 @@ export function ChatStream() {
       <header class="h-14 px-4 flex items-center justify-between gap-2 shrink-0 relative z-10">
         <div class="w-8 hidden sm:block" />
 
-        {/* Center Identity & Thread Switcher Pill */}
-        <div class="relative flex items-center justify-center min-w-0" ref={threadMenuRef}>
+        {/* Center Identity Pill -> opens Bot/Room details directly in right inspector */}
+        <div class="relative flex items-center justify-center min-w-0">
           <button
             type="button"
             onClick={() => {
               setModelMenuOpen(false);
-              setThreadMenuOpen(!threadMenuOpen);
+              openBotInspector('overview');
             }}
-            class="inline-flex items-center gap-2 pl-2 pr-3 py-1 rounded-full border cursor-pointer transition max-w-full"
+            class="inline-flex items-center gap-2 pl-2 pr-3 py-1 rounded-full border cursor-pointer transition max-w-full hover:opacity-100"
             style={{
               background: 'var(--bg-card)',
               borderColor: 'var(--border-subtle)',
               color: 'var(--text-primary)',
             }}
+            title={room ? '在右侧查看群聊详情' : '在右侧查看 Bot 详情'}
           >
             {room ? (
               <BotAvatar isRoom size="xs" />
@@ -855,92 +829,7 @@ export function ChatStream() {
                 · 工作中
               </span>
             )}
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              <path d="m6 9 6 6 6-6" />
-            </svg>
           </button>
-
-          {threadMenuOpen && (
-            <div
-              class="absolute top-full mt-2 w-64 rounded-2xl border p-2 shadow-2xl z-30 text-xs"
-              style={{
-                background: 'var(--bg-modal)',
-                borderColor: 'var(--border-strong)',
-              }}
-            >
-              {room ? (
-                <div class="space-y-1.5 p-1">
-                  <div class="font-medium text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    群聊成员（{roomMembers.length}）
-                  </div>
-                  <div class="flex flex-wrap gap-1.5">
-                    {roomMembers.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => {
-                          insertMention(m.name);
-                          setThreadMenuOpen(false);
-                        }}
-                        class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer"
-                        style={{
-                          background: 'var(--bg-card)',
-                          borderColor: 'var(--border-subtle)',
-                          color: 'var(--text-primary)',
-                        }}
-                      >
-                        <span>{m.emoji}</span>
-                        <span>@{m.name}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <div class="space-y-1">
-                  <div class="flex items-center justify-between px-2 py-1">
-                    <span class="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                      切换对话线程
-                    </span>
-                    <button
-                      type="button"
-                      onClick={onNewThreadForActiveBot}
-                      class="text-[11px] cursor-pointer"
-                      style={{ color: 'var(--accent)' }}
-                    >
-                      + 新建
-                    </button>
-                  </div>
-                  <div class="max-h-52 overflow-y-auto space-y-0.5">
-                    {botThreads.map((t) => (
-                      <button
-                        key={t.id}
-                        type="button"
-                        onClick={() => {
-                          void selectThread(t.id);
-                          setThreadMenuOpen(false);
-                        }}
-                        data-active={t.id === tid ? 'true' : 'false'}
-                        class="om-nav-row w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer"
-                      >
-                        <span class="truncate">{t.is_main ? '主线程' : t.title}</span>
-                        <span class="text-[10px] shrink-0" style={{ color: 'var(--text-muted)' }}>
-                          {formatTime(t.updated_at)}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
         </div>
 
         {/* Right Model Pill (Inline Switcher) + Search + Quick Controls */}
@@ -949,7 +838,6 @@ export function ChatStream() {
             <button
               type="button"
               onClick={() => {
-                setThreadMenuOpen(false);
                 setModelMenuOpen(!modelMenuOpen);
               }}
               class="inline-flex items-center gap-1.5 px-2 md:px-2.5 h-7 rounded-full text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
