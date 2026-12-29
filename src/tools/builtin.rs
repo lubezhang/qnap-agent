@@ -246,7 +246,7 @@ impl Tool for ListBotsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list_bots".into(),
-            description: "列出家庭中枢当前所有已启用角色及其专长职责。".into(),
+            description: "列出当前所有已启用的机器人角色、所属分组及其职责。".into(),
             risk: ToolRisk::ReadOnly,
             parameters: json!({ "type": "object", "properties": {} }),
         }
@@ -262,6 +262,7 @@ impl Tool for ListBotsTool {
                     "id": b.id,
                     "name": b.name,
                     "emoji": b.emoji,
+                    "group_name": b.group_name,
                     "role_summary": b.role_summary,
                     "approval_mode": b.approval_mode,
                     "allowed_tools": b.allowed_tools,
@@ -279,14 +280,15 @@ impl Tool for CreateBotTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "create_bot".into(),
-            description: "在家庭中枢内创建一个新的自定义专职 Bot 角色（自动初始化 SOUL.md 工作区、创建主会话并登记撤销账本，可一键回滚）。".into(),
+            description: "创建一个新的自定义 Bot 角色（自动初始化 SOUL.md 工作区、创建主会话、加入 Everyone 全员群并登记撤销账本，可一键回滚）。".into(),
             risk: ToolRisk::ReversibleWrite,
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "角色名称（1-32字，不可与现有角色重名，如：小译、健身教练、财务管家）" },
+                    "name": { "type": "string", "description": "角色名称（1-32字，不可与现有角色重名）" },
                     "emoji": { "type": "string", "description": "角色图标 Emoji（可选，默认 🤖）" },
                     "color": { "type": "string", "description": "角色专属主题色 #RRGGBB（可选，默认 #818CF8）" },
+                    "group_name": { "type": "string", "description": "可选：所属自定义分组/文件夹名称（如：服务器、研究）" },
                     "role_summary": { "type": "string", "description": "一句话职责摘要" },
                     "soul_md": { "type": "string", "description": "角色完整 Markdown 人设指令（SOUL.md），留空将根据职责自动生成" },
                     "approval_mode": { "type": "string", "enum": ["full", "ask"], "description": "默认权限模式（默认 full：可逆操作自动执行并记撤销账本；ask：写操作逐次弹卡确认）" },
@@ -324,6 +326,10 @@ impl Tool for CreateBotTool {
         let color = args.get("color").and_then(|v| v.as_str()).map(String::from);
         let role_summary = args
             .get("role_summary")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let group_name = args
+            .get("group_name")
             .and_then(|v| v.as_str())
             .map(String::from);
         let soul_md = args.get("soul_md").and_then(|v| v.as_str()).map(String::from);
@@ -382,6 +388,7 @@ impl Tool for CreateBotTool {
                 emoji,
                 color,
                 role_summary,
+                group_name,
                 soul_md,
                 provider_id,
                 model,

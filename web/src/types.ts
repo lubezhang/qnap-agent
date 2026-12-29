@@ -22,12 +22,18 @@ export interface MemoryGrant {
   categories: string[];
 }
 
+export interface BotGroup {
+  name: string;
+  color?: string | null;
+}
+
 export interface BotProfile {
   id: string;
   name: string;
   emoji: string;
   color: string;
   role_summary: string;
+  group_name?: string | null;
   provider_id: string | null;
   model: string | null;
   approval_mode: ApprovalMode;
@@ -45,6 +51,7 @@ export interface Room {
   id: string;
   name: string;
   description: string;
+  group_name?: string | null;
   lead_bot_id: string;
   routing_mode: RoutingMode;
   member_bot_ids: string[];
@@ -243,6 +250,9 @@ export interface UpdateStatus {
   download_bytes: number;
   total_bytes: number;
   progress_pct: number;
+  download_speed_bps?: number;
+  stage_detail?: string | null;
+  stage_started_at?: string | null;
   last_checked_at: string | null;
   next_check_at: string | null;
   error: string | null;
@@ -258,6 +268,7 @@ export interface BootstrapData {
   providers: ProviderRecord[];
   bots: BotProfile[];
   rooms: Room[];
+  groups?: BotGroup[];
   threads: Thread[];
   pending_requests: PendingRequest[];
   allowed_roots: string[];

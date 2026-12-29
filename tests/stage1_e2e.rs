@@ -228,21 +228,48 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Assign share_dir to xiaozhi_fs (📂 小知)
-    let (st, _) = req_json(
+    // Create two user-defined specialist bots (no hardcoded business bots seeded by default)
+    let (st, created_ops) = req_json(
         &app,
-        Method::PATCH,
-        "/api/bots/xiaozhi_fs",
+        Method::POST,
+        "/api/bots",
         Some(&token),
-        Some(json!({ "allowed_roots": [share_str] })),
+        Some(json!({
+            "name": "小维",
+            "emoji": "🛠️",
+            "color": "#F59E0B",
+            "role_summary": "服务器运维巡检助手",
+            "group_name": "服务器",
+            "allowed_tools": ["nas_health", "qpkg_inspect", "memory_update", "session_search", "ask_user"]
+        })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::CREATED, "create ops bot failed: {created_ops}");
+    let ops_bot_id = created_ops["bot"]["id"].as_str().unwrap().to_string();
+
+    let (st, created_fs) = req_json(
+        &app,
+        Method::POST,
+        "/api/bots",
+        Some(&token),
+        Some(json!({
+            "name": "小知",
+            "emoji": "📂",
+            "color": "#10B981",
+            "role_summary": "目录整理助手",
+            "allowed_tools": ["fs_list_search", "fs_read_preview", "fs_organize_move", "fs_dedup_scan", "fs_delete", "memory_update", "session_search", "ask_user"],
+            "allowed_roots": [share_str]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create fs bot failed: {created_fs}");
+    let fs_bot_id = created_fs["bot"]["id"].as_str().unwrap().to_string();
+    let fs_thread_id = created_fs["main_thread"]["id"].as_str().unwrap().to_string();
 
     // 5. InfoOnly context MUST block write/delete tools and log audit entry
     let bot_fs = state
         .storage
-        .with_core_read(|c| core_repo::get_bot(c, "xiaozhi_fs"))
+        .with_core_read(|c| core_repo::get_bot(c, &fs_bot_id))
         .unwrap()
         .unwrap();
     let info_ctx = ToolContext {
@@ -254,7 +281,7 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
         undo: Arc::clone(&state.undo),
         bus: Arc::clone(&state.bus),
         bot: bot_fs.clone(),
-        thread_id: "thread-main-xiaozhi_fs".into(),
+        thread_id: fs_thread_id.clone(),
         assignment_id: "a-sec".into(),
         authority: Authority::InfoOnly,
     };
@@ -283,7 +310,7 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
     let (st, turn_resp) = req_json(
         &app,
         Method::POST,
-        "/api/threads/thread-main-xiaozhi_fs/turns",
+        &format!("/api/threads/{fs_thread_id}/turns"),
         Some(&token),
         Some(json!({
             "content": format!("MOVE_TEST: {} -> {}", src_file.display(), dst_file.display()),
@@ -297,7 +324,7 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
     let (st2, turn_resp2) = req_json(
         &app,
         Method::POST,
-        "/api/threads/thread-main-xiaozhi_fs/turns",
+        &format!("/api/threads/{fs_thread_id}/turns"),
         Some(&token),
         Some(json!({
             "content": format!("MOVE_TEST: {} -> {}", src_file.display(), dst_file.display()),
@@ -343,7 +370,7 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
     let (st, _) = req_json(
         &app,
         Method::POST,
-        "/api/threads/thread-main-xiaozhi_fs/turns",
+        &format!("/api/threads/{fs_thread_id}/turns"),
         Some(&token),
         Some(json!({ "content": format!("DELETE_TEST: {}", del_file.display()) })),
     )
@@ -370,7 +397,7 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
     let (st, _) = req_json(
         &app,
         Method::POST,
-        "/api/threads/thread-main-xiaozhi_fs/turns",
+        &format!("/api/threads/{fs_thread_id}/turns"),
         Some(&token),
         Some(json!({ "content": format!("DELETE_TEST: {}", del_file.display()) })),
     )
@@ -393,7 +420,7 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
     tokio::time::sleep(std::time::Duration::from_millis(180)).await;
     assert!(!del_file.exists(), "file must be deleted once approved");
 
-    // 8. Room parallel dispatch `@小维 @小知` replies independently without cross-talk
+    // 8. Everyone room parallel dispatch (`@小维 @小知` and `@everyone`)
     let (st, _) = req_json(
         &app,
         Method::POST,
@@ -415,14 +442,27 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
     .await;
     let arr = room_msgs["messages"].as_array().unwrap();
     let has_xiaowei = arr.iter().any(|m| {
-        m["bot_id"] == "xiaowei"
+        m["bot_id"] == ops_bot_id
             && m["content"].as_str().unwrap_or("").contains("小维运维汇报")
     });
     let has_xiaozhi_fs = arr.iter().any(|m| {
-        m["bot_id"] == "xiaozhi_fs"
+        m["bot_id"] == fs_bot_id
             && m["content"].as_str().unwrap_or("").contains("小知文件汇报")
     });
     assert!(has_xiaowei && has_xiaozhi_fs, "both @小维 and @小知 must reply independently");
+
+    // `@everyone` dispatches every member in Everyone room
+    let (st, ev_turn) = req_json(
+        &app,
+        Method::POST,
+        "/api/threads/thread-room-family-hub/turns",
+        Some(&token),
+        Some(json!({ "content": "@everyone 全员签到" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ev_turn["target_bots"].as_array().unwrap().len(), 3);
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
     // 9. Mid-turn `steer` & Low-memory 503 protection
     let (st, _) = req_json(
@@ -882,6 +922,61 @@ async fn agent_and_rest_create_bot_with_undo_approval_and_guardrails() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(restored_bot["hidden"], false);
+
+    // Custom groups CRUD: create -> assign bot -> rename cascades -> delete keeps bot ungrouped
+    let (st, grp_res) = req_json(
+        &app,
+        Method::POST,
+        "/api/groups",
+        Some(&token),
+        Some(json!({ "name": "服务器", "color": "#14B8A6" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(grp_res["groups"][0]["name"], "服务器");
+
+    let (st, moved_bot) = req_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/bots/{dup1_id}"),
+        Some(&token),
+        Some(json!({ "group_name": "服务器" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(moved_bot["group_name"], "服务器");
+
+    let (st, _) = req_json(
+        &app,
+        Method::PATCH,
+        "/api/groups/%E6%9C%8D%E5%8A%A1%E5%99%A8",
+        Some(&token),
+        Some(json!({ "name": "云端节点" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let renamed_bot = state
+        .storage
+        .with_core_read(|c| core_repo::get_bot(c, &dup1_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed_bot.group_name.as_deref(), Some("云端节点"));
+
+    let (st, _) = req_json(
+        &app,
+        Method::DELETE,
+        "/api/groups/%E4%BA%91%E7%AB%AF%E8%8A%82%E7%82%B9",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ungrouped_bot = state
+        .storage
+        .with_core_read(|c| core_repo::get_bot(c, &dup1_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ungrouped_bot.group_name, None);
 
     // Deleting custom bot removes its main thread & room membership cleanly
     let (st, del_res) = req_json(

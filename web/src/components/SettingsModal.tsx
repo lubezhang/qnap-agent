@@ -24,6 +24,11 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function formatSpeed(bps?: number): string {
+  if (!bps || bps <= 0) return '';
+  return `${formatBytes(bps)}/s`;
+}
+
 function stageLabel(stage: UpdateStage): string {
   switch (stage) {
     case 'checking':
@@ -73,6 +78,7 @@ export function SettingsModal() {
   const [manualSha, setManualSha] = useState('');
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
     if (showSettings.value) {
@@ -104,6 +110,40 @@ export function SettingsModal() {
         .catch(() => {});
     }
   }, [showSettings.value, tab]);
+
+  const activeStage = updateStatus.value?.stage;
+  const stageActive =
+    activeStage === 'checking' ||
+    activeStage === 'downloading' ||
+    activeStage === 'verifying' ||
+    activeStage === 'installing' ||
+    activeStage === 'restarting';
+
+  // Fallback polling while an update stage is active in case SSE reconnects or drops frames
+  useEffect(() => {
+    if (!showSettings.value || tab !== 'update' || !stageActive) return;
+    const pollTimer = window.setInterval(() => {
+      void api
+        .getUpdateStatus()
+        .then((st) => {
+          const prevStage = updateStatus.value?.stage;
+          updateStatus.value = st;
+          if (st.stage === 'restarting' && prevStage !== 'restarting') {
+            watchForRestart(st.current_version);
+          } else if (st.stage === 'downloaded' && prevStage !== 'downloaded') {
+            showToast('已完成下载与 SHA-256 校验（非 QTS 宿主机，请手动在 App Center 安装）');
+          } else if (st.stage === 'failed' && prevStage !== 'failed' && st.error) {
+            showToast(st.error, 'error');
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+    const clockTimer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => {
+      window.clearInterval(pollTimer);
+      window.clearInterval(clockTimer);
+    };
+  }, [showSettings.value, tab, stageActive]);
 
   if (!showSettings.value) return null;
 
@@ -224,18 +264,31 @@ export function SettingsModal() {
     if (!st?.latest) return;
     setUpdBusy(true);
     try {
-      const next = await api.installUpdate(false);
+      const next = await api.installUpdate(false, true);
       updateStatus.value = next;
+      setNowTick(Date.now());
       if (next.stage === 'restarting') {
         showToast(`正在安装 v${st.latest.version} 并重启服务，请稍候...`);
         watchForRestart(next.current_version);
       } else if (next.stage === 'downloaded') {
         showToast('已完成下载与 SHA-256 校验（非 QTS 宿主机，请手动在 App Center 安装）');
+      } else {
+        showToast(`已开始后台下载 v${st.latest.version} 安装包`);
       }
     } catch (err: any) {
       showToast(err?.message || '触发更新失败', 'error');
     } finally {
       setUpdBusy(false);
+    }
+  }
+
+  async function onCancelUpdate() {
+    try {
+      const next = await api.cancelUpdate();
+      updateStatus.value = next;
+      showToast('已取消当前更新下载');
+    } catch (err: any) {
+      showToast(err?.message || '取消下载失败', 'error');
     }
   }
 
@@ -671,45 +724,78 @@ export function SettingsModal() {
                 </div>
 
                 {/* Live stage / progress bar */}
-                {upd && upd.stage !== 'idle' && (
-                  <div
-                    class="p-2.5 rounded-lg border space-y-1.5"
-                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                  >
-                    <div class="flex items-center justify-between text-[11px]">
-                      <span>{stageLabel(upd.stage)}</span>
-                      {(upd.stage === 'downloading' || upd.stage === 'verifying') && (
-                        <span class="font-mono">
-                          {upd.progress_pct}% ({formatBytes(upd.download_bytes)} / {formatBytes(upd.total_bytes)})
-                        </span>
+                {upd && upd.stage !== 'idle' && (() => {
+                  const elapsedSec = upd.stage_started_at
+                    ? Math.max(0, Math.floor((nowTick - Date.parse(upd.stage_started_at)) / 1000))
+                    : 0;
+                  const speedText = formatSpeed(upd.download_speed_bps);
+                  const canCancel =
+                    upd.stage === 'checking' ||
+                    upd.stage === 'downloading' ||
+                    upd.stage === 'verifying';
+                  return (
+                    <div
+                      class="p-2.5 rounded-lg border space-y-1.5"
+                      style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div class="flex items-center justify-between gap-2 text-[11px]">
+                        <span class="truncate">{upd.stage_detail || stageLabel(upd.stage)}</span>
+                        <div class="flex items-center gap-2 shrink-0">
+                          {(upd.stage === 'downloading' || upd.stage === 'verifying') && (
+                            <span class="font-mono">
+                              {upd.progress_pct}% ({formatBytes(upd.download_bytes)} / {formatBytes(upd.total_bytes)}
+                              {speedText
+                                ? ` · ${speedText}`
+                                : upd.stage === 'downloading' && upd.download_bytes === 0 && elapsedSec > 0
+                                  ? ` · 已等待 ${elapsedSec}s`
+                                  : ''}
+                              )
+                            </span>
+                          )}
+                          {canCancel && (
+                            <button
+                              type="button"
+                              onClick={onCancelUpdate}
+                              class="px-2 py-0.5 rounded border text-[10px] cursor-pointer hover:opacity-85"
+                              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                            >
+                              取消
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {(upd.stage === 'downloading' ||
+                        upd.stage === 'verifying' ||
+                        upd.stage === 'installing' ||
+                        upd.stage === 'restarting') && (
+                        <div class="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-input)' }}>
+                          <div
+                            class="h-full transition-all"
+                            style={{
+                              width: `${upd.stage === 'downloading' ? Math.max(4, upd.progress_pct) : 100}%`,
+                              background: 'var(--accent)',
+                            }}
+                          />
+                        </div>
+                      )}
+                      {upd.stage === 'downloading' && upd.download_bytes === 0 && elapsedSec >= 8 && (
+                        <div class="text-[11px]" style={{ color: 'var(--warn)' }}>
+                          等待下载服务器响应较慢（超过 25 秒无响应将自动中止）。若当前网络直连受限，可点击右侧「取消」，在下方配置下载加速镜像/代理，或直接手工上传 .qpkg 安装包。
+                        </div>
+                      )}
+                      {upd.stage === 'downloaded' && upd.downloaded_path && (
+                        <div class="font-mono text-[11px] break-all" style={{ color: 'var(--success)' }}>
+                          已校验保存至：{upd.downloaded_path}
+                        </div>
+                      )}
+                      {upd.error && (
+                        <div class="text-[11px]" style={{ color: 'var(--danger)' }}>
+                          {upd.error}
+                        </div>
                       )}
                     </div>
-                    {(upd.stage === 'downloading' ||
-                      upd.stage === 'verifying' ||
-                      upd.stage === 'installing' ||
-                      upd.stage === 'restarting') && (
-                      <div class="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-input)' }}>
-                        <div
-                          class="h-full transition-all"
-                          style={{
-                            width: `${upd.stage === 'downloading' ? Math.max(4, upd.progress_pct) : 100}%`,
-                            background: 'var(--accent)',
-                          }}
-                        />
-                      </div>
-                    )}
-                    {upd.stage === 'downloaded' && upd.downloaded_path && (
-                      <div class="font-mono text-[11px] break-all" style={{ color: 'var(--success)' }}>
-                        已校验保存至：{upd.downloaded_path}
-                      </div>
-                    )}
-                    {upd.error && (
-                      <div class="text-[11px]" style={{ color: 'var(--danger)' }}>
-                        {upd.error}
-                      </div>
-                    )}
-                  </div>
-                )}
+                  );
+                })()}
 
                 {/* Last upgrade / rollback outcome */}
                 {upd?.last_install && (

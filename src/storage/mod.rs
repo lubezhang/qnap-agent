@@ -169,12 +169,14 @@ mod tests {
         let st2 = Storage::open(&cfg).unwrap();
         assert_eq!(st2.checkpoint_if_dirty(), (false, false));
 
-        // Builtin bots & room seeded
+        // Primary assistant & Everyone room seeded (all additional bots are user-defined)
         let bots = st2.with_core_read(core_repo::list_bots).unwrap();
-        assert_eq!(bots.len(), 3);
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].id, "xiaozhi");
         let rooms = st2.with_core_read(core_repo::list_rooms).unwrap();
         assert_eq!(rooms.len(), 1);
         assert_eq!(rooms[0].id, "family-hub");
+        assert_eq!(rooms[0].name, "Everyone");
 
         // Write triggers dirty flag and exactly one checkpoint
         st2.with_messages_write(|c| {

@@ -5,6 +5,7 @@ import {
   activeThreadId,
   bots,
   getBotLiveStatus,
+  groups,
   loadBootstrap,
   mobileLeftOpen,
   openBotInspector,
@@ -18,7 +19,7 @@ import {
   threads,
   undoEntries,
 } from '../state/store';
-import type { BotProfile, RoutingMode } from '../types';
+import type { BotGroup, BotProfile, Room, RoutingMode } from '../types';
 import { BotAvatar } from './BotAvatar';
 
 interface BotMenuState {
@@ -27,24 +28,70 @@ interface BotMenuState {
   y: number;
 }
 
+interface GroupMenuState {
+  name: string;
+  x: number;
+  y: number;
+}
+
+const GROUP_COLORS = ['#14B8A6', '#38BDF8', '#10B981', '#F59E0B', '#EA584D', '#EC4899', '#A855F7'];
+const COLLAPSED_STORAGE_KEY = 'qnap_agent_collapsed_groups_v1';
+const BOT_DRAG_MIME = 'application/x-qnap-agent-bot-id';
+
+function loadCollapsedGroups(): Record<string, boolean> {
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveCollapsedGroups(map: Record<string, boolean>) {
+  try {
+    window.localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
 export function Sidebar() {
   const [search, setSearch] = useState('');
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+
+  // Create room inline card
   const [creatingRoom, setCreatingRoom] = useState(false);
   const [roomName, setRoomName] = useState('');
   const [roomDesc, setRoomDesc] = useState('');
+  const [roomGroup, setRoomGroup] = useState('');
   const [roomLead, setRoomLead] = useState('xiaozhi');
   const [roomMode, setRoomMode] = useState<RoutingMode>('lead');
-  const [roomMembers, setRoomMembers] = useState<string[]>(['xiaozhi', 'xiaowei', 'xiaozhi_fs']);
+  const [roomMembers, setRoomMembers] = useState<string[]>(['xiaozhi']);
 
-  // OpenMausBot-style right-click Bot context menu & archived bots drawer
+  // OpenMausBot-style folder groups
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(loadCollapsedGroups);
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [renamingGroup, setRenamingGroup] = useState<string | null>(null);
+  const [renameGroupDraft, setRenameGroupDraft] = useState('');
+  const [groupMenu, setGroupMenu] = useState<GroupMenuState | null>(null);
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<string | null>(null);
+
+  // Drag & drop bots into groups / back to top-level
+  const [draggingBotId, setDraggingBotId] = useState<string | null>(null);
+  const [dropZone, setDropZone] = useState<string | null>(null);
+
+  // Right-click Bot context menu & archived bots drawer
   const [botMenu, setBotMenu] = useState<BotMenuState | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
 
   const menuRef = useRef<HTMLDivElement>(null);
   const botMenuRef = useRef<HTMLDivElement>(null);
+  const groupMenuRef = useRef<HTMLDivElement>(null);
+  const newGroupInputRef = useRef<HTMLInputElement>(null);
+  const renameGroupInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!plusMenuOpen) return;
@@ -86,6 +133,43 @@ export function Sidebar() {
     };
   }, [botMenu]);
 
+  useEffect(() => {
+    if (!groupMenu) return;
+    function onDocMouseDown(e: MouseEvent) {
+      if (groupMenuRef.current && !groupMenuRef.current.contains(e.target as Node)) {
+        setGroupMenu(null);
+        setConfirmDeleteGroup(null);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setGroupMenu(null);
+        setConfirmDeleteGroup(null);
+      }
+    }
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [groupMenu]);
+
+  useEffect(() => {
+    if (creatingGroup) {
+      window.setTimeout(() => newGroupInputRef.current?.focus(), 0);
+    }
+  }, [creatingGroup]);
+
+  useEffect(() => {
+    if (renamingGroup) {
+      window.setTimeout(() => {
+        renameGroupInputRef.current?.focus();
+        renameGroupInputRef.current?.select();
+      }, 0);
+    }
+  }, [renamingGroup]);
+
   const allVisibleBots = bots.value.filter((b) => !b.hidden);
   const archivedBots = bots.value.filter((b) => b.hidden);
   const q = search.trim().toLowerCase();
@@ -95,37 +179,88 @@ export function Sidebar() {
   const hubRoom = rooms.value.find((r) => r.id === 'family-hub') || null;
   const customRooms = rooms.value.filter((r) => r.id !== 'family-hub');
 
-  const filteredBots = allVisibleBots
-    .filter((b) => {
-      if (!q && chiefBot && b.id === chiefBot.id) return false;
-      if (pinnedOnly && !b.pinned) return false;
-      if (!q) return true;
-      return (
-        b.name.toLowerCase().includes(q) ||
-        b.role_summary.toLowerCase().includes(q) ||
-        b.id.toLowerCase().includes(q)
-      );
-    })
-    .sort((a, b) => {
-      if (a.builtin !== b.builtin) return a.builtin ? 1 : -1;
-      if (!a.builtin && !b.builtin) {
-        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+  // Build ordered custom groups list (merging declared groups + any referenced by bots/rooms)
+  const orderedGroups: BotGroup[] = (() => {
+    const list: BotGroup[] = [...groups.value];
+    const seen = new Set(list.map((g) => g.name));
+    for (const b of allVisibleBots) {
+      const gn = b.group_name?.trim();
+      if (gn && !seen.has(gn)) {
+        seen.add(gn);
+        list.push({ name: gn, color: null });
       }
-      return 0;
-    });
+    }
+    for (const r of customRooms) {
+      const gn = r.group_name?.trim();
+      if (gn && !seen.has(gn)) {
+        seen.add(gn);
+        list.push({ name: gn, color: null });
+      }
+    }
+    return list;
+  })();
 
-  const filteredHub =
-    hubRoom && (!q || hubRoom.name.toLowerCase().includes(q) || hubRoom.description.toLowerCase().includes(q))
-      ? hubRoom
-      : null;
+  const matchesBot = (b: BotProfile) => {
+    if (!q && chiefBot && b.id === chiefBot.id) return false;
+    if (pinnedOnly && !b.pinned) return false;
+    if (!q) return true;
+    return (
+      b.name.toLowerCase().includes(q) ||
+      b.role_summary.toLowerCase().includes(q) ||
+      (b.group_name || '').toLowerCase().includes(q) ||
+      b.id.toLowerCase().includes(q)
+    );
+  };
 
-  const filteredCustomRooms = customRooms.filter(
-    (r) => !q || r.name.toLowerCase().includes(q) || r.description.toLowerCase().includes(q),
+  const matchesRoom = (r: Room) =>
+    !q ||
+    r.name.toLowerCase().includes(q) ||
+    r.description.toLowerCase().includes(q) ||
+    (r.group_name || '').toLowerCase().includes(q);
+
+  const sortBots = (list: BotProfile[]) =>
+    [...list].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+  const ungroupedBots = sortBots(
+    allVisibleBots.filter((b) => !b.group_name?.trim() && matchesBot(b)),
   );
+  const ungroupedRooms = customRooms.filter((r) => !r.group_name?.trim() && matchesRoom(r));
+
+  const filteredHub = hubRoom && matchesRoom(hubRoom) ? hubRoom : null;
+
+  const groupSections = orderedGroups
+    .map((group) => {
+      const groupMatchesQuery = q && group.name.toLowerCase().includes(q);
+      const groupBots = sortBots(
+        allVisibleBots.filter(
+          (b) =>
+            b.group_name === group.name &&
+            (!chiefBot || b.id !== chiefBot.id) &&
+            (!pinnedOnly || b.pinned) &&
+            (groupMatchesQuery || matchesBot(b)),
+        ),
+      );
+      const groupRooms = customRooms.filter(
+        (r) => r.group_name === group.name && (groupMatchesQuery || matchesRoom(r)),
+      );
+      return { group, bots: groupBots, rooms: groupRooms };
+    })
+    .filter(({ group, bots: gBots, rooms: gRooms }) => {
+      if (!q) return true;
+      return group.name.toLowerCase().includes(q) || gBots.length > 0 || gRooms.length > 0;
+    });
 
   const currentThread = threads.value.find((t) => t.id === activeThreadId.value) || null;
   const activeUndoCount = undoEntries.value.filter((u) => !u.reverted).length;
   const pendingCount = pendingRequests.value.length;
+
+  function toggleGroupCollapsed(name: string) {
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [name]: !prev[name] };
+      saveCollapsedGroups(next);
+      return next;
+    });
+  }
 
   async function onSelectBot(botId: string) {
     const main = threads.value.find((t) => t.kind === 'direct' && t.bot_id === botId && t.is_main);
@@ -155,12 +290,41 @@ export function Sidebar() {
   function openBotContextMenu(e: MouseEvent, botId: string) {
     e.preventDefault();
     e.stopPropagation();
+    setGroupMenu(null);
     setConfirmDeleteId(null);
-    const menuW = 204;
-    const menuH = 260;
+    const menuW = 216;
+    const menuH = Math.min(400, 260 + orderedGroups.length * 30);
     const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
     const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
     setBotMenu({ botId, x, y });
+  }
+
+  function openGroupContextMenu(e: MouseEvent, name: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    setBotMenu(null);
+    setConfirmDeleteGroup(null);
+    const menuW = 216;
+    const menuH = 310;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    setGroupMenu({ name, x, y });
+  }
+
+  async function onMoveBotToGroup(bot: BotProfile, targetGroup: string) {
+    setBotMenu(null);
+    if ((bot.group_name || '') === targetGroup) return;
+    try {
+      await api.patchBot(bot.id, { group_name: targetGroup });
+      await loadBootstrap();
+      showToast(
+        targetGroup
+          ? `已将「${bot.name}」移入分组「${targetGroup}」`
+          : `已将「${bot.name}」移回顶层`,
+      );
+    } catch (err: any) {
+      showToast(err?.message || '移动分组失败', 'error');
+    }
   }
 
   async function onDuplicateBot(bot: BotProfile) {
@@ -169,7 +333,7 @@ export function Sidebar() {
       const res = await api.duplicateBot(bot.id);
       await loadBootstrap();
       await selectThread(res.main_thread.id);
-      showToast(`已复制新角色：${res.bot.emoji} ${res.bot.name}`);
+      showToast(`已复制新角色：${res.bot.name}`);
     } catch (err: any) {
       showToast(err?.message || '复制角色失败', 'error');
     }
@@ -214,7 +378,7 @@ export function Sidebar() {
       await api.patchBot(bot.id, { hidden: false });
       await loadBootstrap();
       await onSelectBot(bot.id);
-      showToast(`已恢复角色：${bot.emoji} ${bot.name}`);
+      showToast(`已恢复角色：${bot.name}`);
     } catch (err: any) {
       showToast(err?.message || '恢复角色失败', 'error');
     }
@@ -226,10 +390,122 @@ export function Sidebar() {
     try {
       await api.deleteBot(bot.id);
       await loadBootstrap();
-      showToast(`已删除角色：${bot.emoji} ${bot.name}`);
+      showToast(`已删除角色：${bot.name}`);
     } catch (err: any) {
       showToast(err?.message || '删除角色失败', 'error');
     }
+  }
+
+  async function onSubmitNewGroup(e: Event) {
+    e.preventDefault();
+    const trimmed = newGroupName.trim();
+    if (!trimmed) {
+      setCreatingGroup(false);
+      return;
+    }
+    try {
+      const res = await api.createGroup(trimmed);
+      groups.value = res.groups;
+      setNewGroupName('');
+      setCreatingGroup(false);
+      showToast(`已创建分组「${trimmed}」`);
+    } catch (err: any) {
+      showToast(err?.message || '创建分组失败', 'error');
+    }
+  }
+
+  async function onCommitRenameGroup(oldName: string) {
+    const trimmed = renameGroupDraft.trim();
+    setRenamingGroup(null);
+    if (!trimmed || trimmed === oldName) return;
+    try {
+      const res = await api.updateGroup(oldName, { name: trimmed });
+      groups.value = res.groups;
+      await loadBootstrap();
+      showToast(`分组已重命名为「${trimmed}」`);
+    } catch (err: any) {
+      showToast(err?.message || '重命名分组失败', 'error');
+    }
+  }
+
+  async function onRecolorGroup(name: string, color: string | null) {
+    setGroupMenu(null);
+    try {
+      const res = await api.updateGroup(name, { color });
+      groups.value = res.groups;
+    } catch (err: any) {
+      showToast(err?.message || '修改分组颜色失败', 'error');
+    }
+  }
+
+  async function onMoveGroupOrder(name: string, dir: -1 | 1) {
+    setGroupMenu(null);
+    const names = orderedGroups.map((g) => g.name);
+    const idx = names.indexOf(name);
+    const targetIdx = idx + dir;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= names.length) return;
+    const next = [...names];
+    [next[idx], next[targetIdx]] = [next[targetIdx], next[idx]];
+    try {
+      const res = await api.reorderGroups(next);
+      groups.value = res.groups;
+    } catch (err: any) {
+      showToast(err?.message || '调整排序失败', 'error');
+    }
+  }
+
+  async function onDeleteGroup(name: string) {
+    setGroupMenu(null);
+    setConfirmDeleteGroup(null);
+    try {
+      const res = await api.deleteGroup(name);
+      groups.value = res.groups;
+      await loadBootstrap();
+      showToast(`已删除分组「${name}」（组内机器人已移回顶层）`);
+    } catch (err: any) {
+      showToast(err?.message || '删除分组失败', 'error');
+    }
+  }
+
+  async function onCreateGroupRoom(groupName: string) {
+    setGroupMenu(null);
+    const groupBots = allVisibleBots.filter((b) => b.group_name === groupName);
+    const memberIds =
+      groupBots.length > 0
+        ? groupBots.map((b) => b.id)
+        : [chiefBot?.id || 'xiaozhi'];
+    const leadId = memberIds[0];
+    try {
+      const res = await api.createRoom({
+        name: groupName,
+        description: `「${groupName}」分组群聊，支持 @everyone 并行协作`,
+        group_name: groupName,
+        lead_bot_id: leadId,
+        routing_mode: 'lead',
+        member_bot_ids: memberIds,
+      });
+      await loadBootstrap();
+      await selectThread(res.thread.id);
+      mobileLeftOpen.value = false;
+      showToast(`已创建分组群聊「${groupName}」`);
+    } catch (err: any) {
+      showToast(err?.message || '创建分组群聊失败', 'error');
+    }
+  }
+
+  function openCreateRoomForm(defaultGroup = '') {
+    setPlusMenuOpen(false);
+    setRoomGroup(defaultGroup);
+    const candidateBots = defaultGroup
+      ? allVisibleBots.filter((b) => b.group_name === defaultGroup)
+      : allVisibleBots;
+    const defaultMembers =
+      candidateBots.length > 0
+        ? candidateBots.map((b) => b.id)
+        : allVisibleBots.map((b) => b.id);
+    setRoomMembers(defaultMembers);
+    setRoomLead(defaultMembers[0] || chiefBot?.id || 'xiaozhi');
+    setCreatingRoom(true);
   }
 
   async function onCreateRoom(e: Event) {
@@ -244,12 +520,14 @@ export function Sidebar() {
       const res = await api.createRoom({
         name: roomName.trim(),
         description: roomDesc.trim() || undefined,
+        group_name: roomGroup.trim() || undefined,
         lead_bot_id: lead,
         routing_mode: roomMode,
         member_bot_ids: members,
       });
       setRoomName('');
       setRoomDesc('');
+      setRoomGroup('');
       setCreatingRoom(false);
       await loadBootstrap();
       await selectThread(res.thread.id);
@@ -265,10 +543,131 @@ export function Sidebar() {
     );
   }
 
+  function handleBotDragStart(e: DragEvent, botId: string) {
+    if (botId === 'xiaozhi') return;
+    setDraggingBotId(botId);
+    e.dataTransfer?.setData(BOT_DRAG_MIME, botId);
+    e.dataTransfer?.setData('text/plain', botId);
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+  }
+
+  function handleBotDragEnd() {
+    setDraggingBotId(null);
+    setDropZone(null);
+  }
+
+  function handleDropToGroup(e: DragEvent, targetGroup: string) {
+    e.preventDefault();
+    const botId =
+      e.dataTransfer?.getData(BOT_DRAG_MIME) || draggingBotId;
+    setDraggingBotId(null);
+    setDropZone(null);
+    if (!botId) return;
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot || bot.id === 'xiaozhi') return;
+    void onMoveBotToGroup(bot, targetGroup);
+  }
+
+  function renderBotRow(b: BotProfile) {
+    const isSelected = currentThread?.kind === 'direct' && currentThread.bot_id === b.id;
+    const status = getBotLiveStatus(b.id);
+    const isDragging = draggingBotId === b.id;
+    return (
+      <div
+        key={b.id}
+        draggable={b.id !== 'xiaozhi'}
+        onDragStart={(e) => handleBotDragStart(e as unknown as DragEvent, b.id)}
+        onDragEnd={handleBotDragEnd}
+        onClick={() => onSelectBot(b.id)}
+        onContextMenu={(e) => openBotContextMenu(e as unknown as MouseEvent, b.id)}
+        data-active={isSelected ? 'true' : 'false'}
+        class={`om-nav-row group relative w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer ${
+          isDragging ? 'opacity-45' : ''
+        }`}
+      >
+        <div class="relative shrink-0">
+          <BotAvatar emoji={b.emoji} color={b.color} size="md" />
+          {status !== 'idle' && (
+            <span
+              class={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ${
+                status === 'working' ? 'animate-pulse' : ''
+              }`}
+              style={{
+                background: status === 'waiting' ? 'var(--warn)' : 'var(--accent)',
+                '--tw-ring-color': 'var(--bg-sidebar)',
+              } as any}
+              title={status === 'waiting' ? '等待你的确认' : '正在处理中'}
+            />
+          )}
+        </div>
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center justify-between gap-1">
+            <span class="text-[13px] font-medium truncate">{b.name}</span>
+            <button
+              type="button"
+              onClick={(e) => openBotContextMenu(e as unknown as MouseEvent, b.id)}
+              class="opacity-0 group-hover:opacity-100 w-5 h-5 rounded-md inline-flex items-center justify-center shrink-0 cursor-pointer transition"
+              style={{ color: 'var(--text-muted)' }}
+              title="角色操作菜单"
+            >
+              ⋯
+            </button>
+          </div>
+          <div
+            class="text-[11px] truncate mt-0.5"
+            style={{
+              color:
+                status === 'waiting'
+                  ? 'var(--warn)'
+                  : status === 'working'
+                    ? 'var(--accent)'
+                    : 'var(--text-muted)',
+            }}
+          >
+            {status === 'waiting'
+              ? '等待你的确认…'
+              : status === 'working'
+                ? '正在处理中…'
+                : b.role_summary}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  function renderRoomRow(r: Room) {
+    const active = activeThreadId.value === r.thread_id;
+    return (
+      <button
+        key={r.id}
+        type="button"
+        onClick={() => {
+          void selectThread(r.thread_id);
+          mobileLeftOpen.value = false;
+        }}
+        data-active={active ? 'true' : 'false'}
+        class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+      >
+        <BotAvatar isRoom size="sm" />
+        <div class="min-w-0 flex-1">
+          <div class="text-[13px] font-medium truncate">{r.name}</div>
+          <div class="text-[11px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+            {r.description || `${r.member_bot_ids.length} 名成员`}
+          </div>
+        </div>
+      </button>
+    );
+  }
+
   const chiefSelected =
     Boolean(chiefBot) && currentThread?.kind === 'direct' && currentThread.bot_id === chiefBot?.id;
   const chiefStatus = chiefBot ? getBotLiveStatus(chiefBot.id) : 'idle';
   const contextBot = botMenu ? bots.value.find((b) => b.id === botMenu.botId) || null : null;
+  const contextGroupIndex = groupMenu
+    ? orderedGroups.findIndex((g) => g.name === groupMenu.name)
+    : -1;
+  const contextGroupObj =
+    contextGroupIndex >= 0 ? orderedGroups[contextGroupIndex] : null;
 
   return (
     <aside
@@ -362,7 +761,7 @@ export function Sidebar() {
           </svg>
         </button>
 
-        {/* "+" Dropdown Menu (existing features only) */}
+        {/* "+" Dropdown Menu (OpenMausBot style: New Chat / New Bot / Add Group Chat / Add Folder Group) */}
         {plusMenuOpen && (
           <div
             class="absolute left-2.5 right-2.5 top-full mt-1 rounded-2xl border p-1.5 shadow-2xl z-40 text-[13px]"
@@ -406,10 +805,7 @@ export function Sidebar() {
 
             <button
               type="button"
-              onClick={() => {
-                setPlusMenuOpen(false);
-                setCreatingRoom(true);
-              }}
+              onClick={() => openCreateRoomForm()}
               class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" class="shrink-0" style={{ color: 'var(--text-secondary)' }}>
@@ -419,6 +815,22 @@ export function Sidebar() {
                 <path d="M16 3.13a3.5 3.5 0 0 1 0 6.75" />
               </svg>
               <span>添加群组聊天</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPlusMenuOpen(false);
+                setCreatingGroup(true);
+                setNewGroupName('');
+              }}
+              class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" class="shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                <path d="M12 11v6M9 14h6" />
+              </svg>
+              <span>添加分组</span>
             </button>
           </div>
         )}
@@ -446,7 +858,7 @@ export function Sidebar() {
             type="text"
             value={roomName}
             onInput={(e) => setRoomName((e.target as HTMLInputElement).value)}
-            placeholder="群聊名称（如 服务器巡检群）"
+            placeholder="群聊名称（如 服务器、研究小组）"
             class="w-full px-2.5 py-1.5 rounded-lg border outline-none"
             style={{
               background: 'var(--bg-input)',
@@ -466,6 +878,25 @@ export function Sidebar() {
               color: 'var(--text-primary)',
             }}
           />
+          {orderedGroups.length > 0 && (
+            <select
+              value={roomGroup}
+              onChange={(e) => setRoomGroup((e.target as HTMLSelectElement).value)}
+              class="w-full px-2 py-1 rounded-lg border text-[11px]"
+              style={{
+                background: 'var(--bg-input)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <option value="">所属分组：顶层未分组</option>
+              {orderedGroups.map((g) => (
+                <option key={g.name} value={g.name}>
+                  分组：{g.name}
+                </option>
+              ))}
+            </select>
+          )}
           <div class="flex flex-wrap gap-1.5">
             {allVisibleBots.map((b) => (
               <label key={b.id} class="inline-flex items-center gap-1 cursor-pointer">
@@ -474,9 +905,7 @@ export function Sidebar() {
                   checked={roomMembers.includes(b.id)}
                   onChange={() => toggleMember(b.id)}
                 />
-                <span>
-                  {b.emoji} {b.name}
-                </span>
+                <span>{b.name}</span>
               </label>
             ))}
           </div>
@@ -523,7 +952,7 @@ export function Sidebar() {
 
       {/* Scrollable Contact Rail */}
       <div class="flex-1 overflow-y-auto px-2 pb-3 space-y-1">
-        {/* Centered Chief Bot Hero */}
+        {/* Centered Primary Assistant Hero */}
         {!q && chiefBot && (
           <div class="pt-2 pb-3 flex flex-col items-center">
             <button
@@ -559,7 +988,7 @@ export function Sidebar() {
           </div>
         )}
 
-        {/* Default Hub Room */}
+        {/* Default Everyone Room */}
         {filteredHub && (
           <button
             type="button"
@@ -580,109 +1009,210 @@ export function Sidebar() {
           </button>
         )}
 
-        {/* Specialist & Custom Bots Contact List */}
-        <div class="space-y-0.5 pt-0.5">
-          {filteredBots.map((b) => {
-            const isSelected = currentThread?.kind === 'direct' && currentThread.bot_id === b.id;
-            const status = getBotLiveStatus(b.id);
-            return (
+        {/* Top-level ungrouped custom bots & rooms (drop zone to remove from a group) */}
+        <div
+          class="space-y-0.5 pt-0.5 rounded-xl transition"
+          style={{
+            outline: dropZone === '__root__' ? '2px dashed var(--accent)' : 'none',
+            background: dropZone === '__root__' ? 'var(--accent-soft)' : 'transparent',
+          }}
+          onDragOver={(e) => {
+            if (!draggingBotId) return;
+            e.preventDefault();
+            setDropZone('__root__');
+          }}
+          onDragLeave={() => {
+            if (dropZone === '__root__') setDropZone(null);
+          }}
+          onDrop={(e) => handleDropToGroup(e as unknown as DragEvent, '')}
+        >
+          {ungroupedBots.map((b) => renderBotRow(b))}
+          {ungroupedRooms.map((r) => renderRoomRow(r))}
+          {!q && ungroupedBots.length === 0 && groupSections.length === 0 && (
+            <button
+              type="button"
+              onClick={() => void quickCreateBot()}
+              class="w-full mt-1 px-3 py-2.5 rounded-xl border border-dashed text-left text-xs cursor-pointer transition hover:opacity-90"
+              style={{
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              + 新建你的第一个自定义机器人
+            </button>
+          )}
+        </div>
+
+        {/* Inline New Group Creator */}
+        {creatingGroup && (
+          <form onSubmit={onSubmitNewGroup} class="pt-2 px-1">
+            <div
+              class="flex items-center gap-2 px-2 py-1.5 rounded-xl border"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--accent)' }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+              <input
+                ref={newGroupInputRef}
+                type="text"
+                value={newGroupName}
+                maxLength={40}
+                onInput={(e) => setNewGroupName((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setCreatingGroup(false);
+                    setNewGroupName('');
+                  }
+                }}
+                onBlur={() => {
+                  if (!newGroupName.trim()) setCreatingGroup(false);
+                }}
+                placeholder="输入分组名称，回车确认"
+                class="flex-1 min-w-0 bg-transparent text-xs outline-none"
+                style={{ color: 'var(--text-primary)' }}
+              />
+            </div>
+          </form>
+        )}
+
+        {/* OpenMausBot-style Custom Folder Groups (Departments) */}
+        {groupSections.map(({ group, bots: gBots, rooms: gRooms }) => {
+          const isCollapsed = !q && Boolean(collapsedGroups[group.name]);
+          const isDropTarget = dropZone === group.name;
+          const isRenaming = renamingGroup === group.name;
+
+          return (
+            <div
+              key={group.name}
+              class="pt-2.5 space-y-0.5 rounded-xl transition"
+              style={{
+                outline: isDropTarget ? '2px solid var(--accent)' : 'none',
+                background: isDropTarget ? 'var(--accent-soft)' : 'transparent',
+              }}
+              onDragOver={(e) => {
+                if (!draggingBotId) return;
+                e.preventDefault();
+                setDropZone(group.name);
+              }}
+              onDragLeave={() => {
+                if (dropZone === group.name) setDropZone(null);
+              }}
+              onDrop={(e) => handleDropToGroup(e as unknown as DragEvent, group.name)}
+            >
+              {/* Folder Header Row */}
               <div
-                key={b.id}
-                onClick={() => onSelectBot(b.id)}
-                onContextMenu={(e) => openBotContextMenu(e as unknown as MouseEvent, b.id)}
-                data-active={isSelected ? 'true' : 'false'}
-                class="om-nav-row group relative w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+                onContextMenu={(e) => openGroupContextMenu(e as unknown as MouseEvent, group.name)}
+                class="group/sec flex items-center gap-1.5 px-2 py-1 rounded-lg transition"
+                style={{ color: 'var(--text-secondary)' }}
               >
-                <div class="relative shrink-0">
-                  <BotAvatar emoji={b.emoji} color={b.color} size="md" />
-                  {status !== 'idle' && (
-                    <span
-                      class={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ${
-                        status === 'working' ? 'animate-pulse' : ''
-                      }`}
+                {isRenaming ? (
+                  <div class="flex-1 flex items-center gap-1.5">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" class="shrink-0">
+                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                    </svg>
+                    <input
+                      ref={renameGroupInputRef}
+                      type="text"
+                      value={renameGroupDraft}
+                      maxLength={40}
+                      onInput={(e) => setRenameGroupDraft((e.target as HTMLInputElement).value)}
+                      onBlur={() => void onCommitRenameGroup(group.name)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void onCommitRenameGroup(group.name);
+                        } else if (e.key === 'Escape') {
+                          setRenamingGroup(null);
+                        }
+                      }}
+                      class="flex-1 min-w-0 px-1.5 py-0.5 rounded border text-xs outline-none"
                       style={{
-                        background: status === 'waiting' ? 'var(--warn)' : 'var(--accent)',
-                        '--tw-ring-color': 'var(--bg-sidebar)',
-                      } as any}
-                      title={status === 'waiting' ? '等待你的确认' : '正在处理中'}
+                        background: 'var(--bg-input)',
+                        borderColor: 'var(--accent)',
+                        color: 'var(--text-primary)',
+                      }}
                     />
-                  )}
-                </div>
-                <div class="min-w-0 flex-1">
-                  <div class="flex items-center justify-between gap-1">
-                    <span class="text-[13px] font-medium truncate">{b.name}</span>
+                  </div>
+                ) : (
+                  <>
                     <button
                       type="button"
-                      onClick={(e) => openBotContextMenu(e as unknown as MouseEvent, b.id)}
-                      class="opacity-0 group-hover:opacity-100 w-5 h-5 rounded-md inline-flex items-center justify-center shrink-0 cursor-pointer transition"
+                      onClick={() => toggleGroupCollapsed(group.name)}
+                      class="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer"
+                      title={isCollapsed ? `展开「${group.name}」` : `折叠「${group.name}」`}
+                    >
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        class="shrink-0"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                      </svg>
+                      {group.color && (
+                        <span
+                          class="w-2 h-2 rounded-full shrink-0"
+                          style={{ background: group.color }}
+                        />
+                      )}
+                      <span class="text-xs font-medium truncate">{group.name}</span>
+                      {isCollapsed && (
+                        <span class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                          {gBots.length + gRooms.length}
+                        </span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void quickCreateBot(group.name);
+                      }}
+                      class="opacity-0 group-hover/sec:opacity-100 w-5 h-5 rounded-md inline-flex items-center justify-center shrink-0 cursor-pointer transition"
                       style={{ color: 'var(--text-muted)' }}
-                      title="角色操作菜单"
+                      title={`在「${group.name}」中新建机器人`}
+                    >
+                      +
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => openGroupContextMenu(e as unknown as MouseEvent, group.name)}
+                      class="opacity-0 group-hover/sec:opacity-100 w-5 h-5 rounded-md inline-flex items-center justify-center shrink-0 cursor-pointer transition"
+                      style={{ color: 'var(--text-muted)' }}
+                      title="分组操作菜单"
                     >
                       ⋯
                     </button>
-                  </div>
-                  <div
-                    class="text-[11px] truncate mt-0.5"
-                    style={{
-                      color:
-                        status === 'waiting'
-                          ? 'var(--warn)'
-                          : status === 'working'
-                            ? 'var(--accent)'
-                            : 'var(--text-muted)',
-                    }}
-                  >
-                    {status === 'waiting'
-                      ? '等待你的确认…'
-                      : status === 'working'
-                        ? '正在处理中…'
-                        : b.role_summary}
-                  </div>
-                </div>
+                  </>
+                )}
               </div>
-            );
-          })}
-        </div>
 
-        {/* Additional Custom Rooms Folder Group */}
-        {filteredCustomRooms.length > 0 && (
-          <div class="pt-3 space-y-0.5">
-            <div
-              class="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-              </svg>
-              <span>群聊协作室</span>
-            </div>
-            {filteredCustomRooms.map((r) => {
-              const active = activeThreadId.value === r.thread_id;
-              return (
-                <button
-                  key={r.id}
-                  type="button"
-                  onClick={() => {
-                    void selectThread(r.thread_id);
-                    mobileLeftOpen.value = false;
-                  }}
-                  data-active={active ? 'true' : 'false'}
-                  class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
-                >
-                  <BotAvatar isRoom size="sm" />
-                  <div class="min-w-0 flex-1">
-                    <div class="text-[13px] font-medium truncate">{r.name}</div>
-                    <div class="text-[11px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                      {r.description || `${r.member_bot_ids.length} 名成员`}
+              {/* Group Children: Group Rooms first, then Group Bots (mirrors OpenMausBot screenshot) */}
+              {!isCollapsed && (
+                <div class="space-y-0.5">
+                  {gRooms.map((r) => renderRoomRow(r))}
+                  {gBots.map((b) => renderBotRow(b))}
+                  {gRooms.length === 0 && gBots.length === 0 && (
+                    <div
+                      class="px-3 py-1.5 text-[11px]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      拖拽机器人至此，或点 + 新建
                     </div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        )}
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
 
-        {/* Archived / Hidden Bots Recovery Section (OpenMausBot ArchivedBotsPanel) */}
+        {/* Archived / Hidden Bots Recovery Section */}
         {archivedBots.length > 0 && (
           <div class="pt-3 space-y-1">
             <button
@@ -728,11 +1258,15 @@ export function Sidebar() {
           </div>
         )}
 
-        {q && !filteredHub && filteredBots.length === 0 && filteredCustomRooms.length === 0 && (
-          <div class="text-center py-8 text-xs" style={{ color: 'var(--text-muted)' }}>
-            未找到匹配的角色或群聊
-          </div>
-        )}
+        {q &&
+          !filteredHub &&
+          ungroupedBots.length === 0 &&
+          ungroupedRooms.length === 0 &&
+          groupSections.length === 0 && (
+            <div class="text-center py-8 text-xs" style={{ color: 'var(--text-muted)' }}>
+              未找到匹配的角色、群聊或分组
+            </div>
+          )}
       </div>
 
       {/* Bottom Minimal Profile & Quick Dock */}
@@ -764,9 +1298,9 @@ export function Sidebar() {
             onClick={() => openSettings('roots')}
             class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
             style={{ color: 'var(--text-secondary)' }}
-            title="共享目录白名单与 NAS 管理"
+            title="应用与目录权限配置"
           >
-            <span>工具</span>
+            <span>应用</span>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
               <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
             </svg>
@@ -797,7 +1331,7 @@ export function Sidebar() {
         </button>
       </div>
 
-      {/* Floating Right-Click Bot Context Menu (OpenMausBot SidebarBotMenu) */}
+      {/* Floating Right-Click Bot Context Menu */}
       {botMenu && contextBot && (
         <div
           ref={botMenuRef}
@@ -808,7 +1342,7 @@ export function Sidebar() {
             borderColor: 'var(--border-strong)',
             color: 'var(--text-primary)',
           }}
-          class="fixed z-50 w-52 rounded-2xl border p-1.5 shadow-2xl text-xs space-y-0.5"
+          class="fixed z-50 w-52 max-h-[82vh] overflow-y-auto rounded-2xl border p-1.5 shadow-2xl text-xs space-y-0.5"
         >
           <button
             type="button"
@@ -850,6 +1384,44 @@ export function Sidebar() {
             <span>机器人设置</span>
           </button>
 
+          {contextBot.id !== 'xiaozhi' && orderedGroups.length > 0 && (
+            <>
+              <div class="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+              <div class="px-2.5 py-1 text-[10px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                移动到分组
+              </div>
+              <button
+                type="button"
+                onClick={() => void onMoveBotToGroup(contextBot, '')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-left cursor-pointer"
+              >
+                <span class="truncate">顶层（未分组）</span>
+                {!contextBot.group_name && <span style={{ color: 'var(--accent)' }}>✓</span>}
+              </button>
+              {orderedGroups.map((g) => (
+                <button
+                  key={g.name}
+                  type="button"
+                  onClick={() => void onMoveBotToGroup(contextBot, g.name)}
+                  class="om-nav-row w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-left cursor-pointer"
+                >
+                  <span class="flex items-center gap-1.5 truncate">
+                    {g.color && (
+                      <span
+                        class="w-2 h-2 rounded-full shrink-0"
+                        style={{ background: g.color }}
+                      />
+                    )}
+                    <span class="truncate">{g.name}</span>
+                  </span>
+                  {contextBot.group_name === g.name && (
+                    <span style={{ color: 'var(--accent)' }}>✓</span>
+                  )}
+                </button>
+              ))}
+            </>
+          )}
+
           {contextBot.id !== 'xiaozhi' && (
             <>
               <div class="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
@@ -864,8 +1436,8 @@ export function Sidebar() {
                 <span>归档隐藏</span>
               </button>
 
-              {!contextBot.builtin && (
-                confirmDeleteId === contextBot.id ? (
+              {!contextBot.builtin &&
+                (confirmDeleteId === contextBot.id ? (
                   <div class="px-2 py-1.5 flex items-center justify-between gap-1.5">
                     <span class="text-[11px]" style={{ color: 'var(--danger)' }}>
                       确认删除？
@@ -899,9 +1471,155 @@ export function Sidebar() {
                     <span>🗑️</span>
                     <span>删除角色</span>
                   </button>
-                )
+                ))}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Floating Group Context Menu (OpenMausBot SidebarTeamMenu) */}
+      {groupMenu && contextGroupObj && (
+        <div
+          ref={groupMenuRef}
+          style={{
+            left: `${groupMenu.x}px`,
+            top: `${groupMenu.y}px`,
+            background: 'var(--bg-modal)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-primary)',
+          }}
+          class="fixed z-50 w-52 rounded-2xl border p-1.5 shadow-2xl text-xs space-y-0.5"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const gName = groupMenu.name;
+              setGroupMenu(null);
+              void quickCreateBot(gName);
+            }}
+            class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+          >
+            <span>🤖</span>
+            <span>在此分组新建机器人</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void onCreateGroupRoom(groupMenu.name)}
+            class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+          >
+            <span>💬</span>
+            <span>创建分组群聊</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setRenameGroupDraft(groupMenu.name);
+              setRenamingGroup(groupMenu.name);
+              setGroupMenu(null);
+            }}
+            class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+          >
+            <span>✎</span>
+            <span>重命名分组</span>
+          </button>
+
+          <div class="px-2.5 py-1.5">
+            <div class="text-[10px] mb-1.5" style={{ color: 'var(--text-muted)' }}>
+              分组颜色
+            </div>
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => void onRecolorGroup(groupMenu.name, null)}
+                class="w-4 h-4 rounded-full border text-[9px] flex items-center justify-center cursor-pointer"
+                style={{
+                  borderColor: !contextGroupObj.color ? 'var(--accent)' : 'var(--border-strong)',
+                  color: 'var(--text-muted)',
+                }}
+                title="无颜色"
+              >
+                ✕
+              </button>
+              {GROUP_COLORS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => void onRecolorGroup(groupMenu.name, c)}
+                  class="w-4 h-4 rounded-full cursor-pointer transition hover:scale-110"
+                  style={{
+                    background: c,
+                    outline: contextGroupObj.color === c ? '2px solid var(--text-primary)' : 'none',
+                    outlineOffset: '1px',
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+
+          {orderedGroups.length > 1 && (
+            <>
+              <div class="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+              {contextGroupIndex > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void onMoveGroupOrder(groupMenu.name, -1)}
+                  class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-left cursor-pointer"
+                >
+                  <span>↑</span>
+                  <span>上移分组</span>
+                </button>
+              )}
+              {contextGroupIndex >= 0 && contextGroupIndex < orderedGroups.length - 1 && (
+                <button
+                  type="button"
+                  onClick={() => void onMoveGroupOrder(groupMenu.name, 1)}
+                  class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-left cursor-pointer"
+                >
+                  <span>↓</span>
+                  <span>下移分组</span>
+                </button>
               )}
             </>
+          )}
+
+          <div class="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+
+          {confirmDeleteGroup === groupMenu.name ? (
+            <div class="px-2 py-1.5 flex items-center justify-between gap-1.5">
+              <span class="text-[11px]" style={{ color: 'var(--danger)' }}>
+                解散此分组？
+              </span>
+              <div class="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void onDeleteGroup(groupMenu.name)}
+                  class="px-2 py-0.5 rounded-lg text-[11px] font-medium cursor-pointer"
+                  style={{ background: 'var(--danger)', color: '#fff' }}
+                >
+                  删除
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteGroup(null)}
+                  class="px-1.5 py-0.5 rounded-lg border text-[11px] cursor-pointer"
+                  style={{ borderColor: 'var(--border-strong)' }}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteGroup(groupMenu.name)}
+              class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+              style={{ color: 'var(--danger)' }}
+            >
+              <span>🗑️</span>
+              <span>删除分组</span>
+            </button>
           )}
         </div>
       )}

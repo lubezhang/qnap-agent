@@ -158,6 +158,7 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
         let providers = core_repo::list_providers(c)?;
         let bots = core_repo::list_bots(c)?;
         let rooms = core_repo::list_rooms(c)?;
+        let groups = core_repo::list_bot_groups(c)?;
         let threads = core_repo::list_threads(c)?;
         let allowed_roots = core_repo::get_allowed_roots(c)?;
         let theme = core_repo::get_setting(c, "theme")?
@@ -167,6 +168,7 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
             "providers": providers,
             "bots": bots,
             "rooms": rooms,
+            "groups": groups,
             "threads": threads,
             "allowed_roots": allowed_roots,
             "theme": theme,
@@ -495,6 +497,7 @@ pub struct CreateBotInput {
     pub emoji: Option<String>,
     pub color: Option<String>,
     pub role_summary: Option<String>,
+    pub group_name: Option<String>,
     pub soul_md: Option<String>,
     pub provider_id: Option<String>,
     pub model: Option<String>,
@@ -536,6 +539,7 @@ pub async fn create_bot(
             emoji: input.emoji,
             color: input.color,
             role_summary: input.role_summary,
+            group_name: input.group_name,
             soul_md: input.soul_md,
             provider_id: input.provider_id,
             model: input.model,
@@ -570,6 +574,8 @@ pub struct PatchBotInput {
     pub emoji: Option<String>,
     pub color: Option<String>,
     pub role_summary: Option<String>,
+    /// Empty string clears group assignment; non-empty assigns to that group (creating it if needed).
+    pub group_name: Option<String>,
     pub provider_id: Option<Option<String>>,
     pub model: Option<Option<String>>,
     pub approval_mode: Option<ApprovalMode>,
@@ -621,6 +627,14 @@ pub async fn patch_bot(
     if let Some(v) = patch.role_summary {
         bot.role_summary = v;
     }
+    if let Some(v) = patch.group_name {
+        let trimmed = v.trim();
+        bot.group_name = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
     if let Some(v) = patch.provider_id {
         bot.provider_id = v;
     }
@@ -658,6 +672,9 @@ pub async fn patch_bot(
     bot.updated_at = Utc::now();
 
     if let Err(e) = state.storage.with_core_write(|c| {
+        if let Some(ref g) = bot.group_name {
+            core_repo::ensure_bot_group_exists(c, g)?;
+        }
         core_repo::upsert_bot(c, &bot)?;
         core_repo::append_audit(c, "owner", "bot.patch", &bot.id, "ok", &bot.name)?;
         Ok(())
@@ -744,6 +761,104 @@ pub async fn duplicate_bot(
     }
 }
 
+// --- Custom Groups (OpenMausBot-style folders) ---
+
+pub async fn list_groups(State(state): State<AppState>) -> Response {
+    match state.storage.with_core_read(core_repo::list_bot_groups) {
+        Ok(groups) => Json(groups).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateGroupInput {
+    pub name: String,
+    pub color: Option<String>,
+}
+
+pub async fn create_group(
+    State(state): State<AppState>,
+    Json(input): Json<CreateGroupInput>,
+) -> Response {
+    match state
+        .storage
+        .with_core_write(|c| core_repo::create_bot_group(c, &input.name, input.color))
+    {
+        Ok(groups) => {
+            state
+                .bus
+                .emit("groups.updated", None, None, json!({ "groups": groups }));
+            (StatusCode::CREATED, Json(json!({ "groups": groups }))).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct UpdateGroupInput {
+    pub name: Option<String>,
+    pub color: Option<Option<String>>,
+}
+
+pub async fn update_group(
+    State(state): State<AppState>,
+    AxumPath(group_name): AxumPath<String>,
+    Json(input): Json<UpdateGroupInput>,
+) -> Response {
+    match state.storage.with_core_write(|c| {
+        core_repo::update_bot_group(c, &group_name, input.name, input.color)
+    }) {
+        Ok(groups) => {
+            state
+                .bus
+                .emit("groups.updated", None, None, json!({ "groups": groups }));
+            Json(json!({ "groups": groups })).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn delete_group(
+    State(state): State<AppState>,
+    AxumPath(group_name): AxumPath<String>,
+) -> Response {
+    match state
+        .storage
+        .with_core_write(|c| core_repo::delete_bot_group(c, &group_name))
+    {
+        Ok(groups) => {
+            state
+                .bus
+                .emit("groups.updated", None, None, json!({ "groups": groups }));
+            Json(json!({ "groups": groups })).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ReorderGroupsInput {
+    pub order: Vec<String>,
+}
+
+pub async fn reorder_groups(
+    State(state): State<AppState>,
+    Json(input): Json<ReorderGroupsInput>,
+) -> Response {
+    match state
+        .storage
+        .with_core_write(|c| core_repo::reorder_bot_groups(c, &input.order))
+    {
+        Ok(groups) => {
+            state
+                .bus
+                .emit("groups.updated", None, None, json!({ "groups": groups }));
+            Json(json!({ "groups": groups })).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
 // --- Rooms ---
 
 pub async fn list_rooms(State(state): State<AppState>) -> Response {
@@ -757,6 +872,7 @@ pub async fn list_rooms(State(state): State<AppState>) -> Response {
 pub struct CreateRoomInput {
     pub name: String,
     pub description: Option<String>,
+    pub group_name: Option<String>,
     pub lead_bot_id: String,
     pub routing_mode: Option<RoutingMode>,
     pub member_bot_ids: Vec<String>,
@@ -776,6 +892,13 @@ pub async fn create_room(
         return json_err(StatusCode::BAD_REQUEST, "主管 Bot 必须在成员列表内");
     }
 
+    let group_name = input
+        .group_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
     let id = format!("room-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let thread_id = format!("thread-{id}");
     let now = Utc::now();
@@ -783,6 +906,7 @@ pub async fn create_room(
         id: id.clone(),
         name: input.name.trim().to_string(),
         description: input.description.unwrap_or_default(),
+        group_name: group_name.clone(),
         lead_bot_id: input.lead_bot_id,
         routing_mode: input.routing_mode.unwrap_or(RoutingMode::Lead),
         member_bot_ids: input.member_bot_ids,
@@ -807,6 +931,9 @@ pub async fn create_room(
     };
 
     if let Err(e) = state.storage.with_core_write(|c| {
+        if let Some(ref g) = group_name {
+            core_repo::ensure_bot_group_exists(c, g)?;
+        }
         core_repo::upsert_thread(c, &thread)?;
         core_repo::upsert_room(c, &room)?;
         Ok(())
@@ -821,6 +948,7 @@ pub async fn create_room(
 pub struct PatchRoomInput {
     pub name: Option<String>,
     pub description: Option<String>,
+    pub group_name: Option<String>,
     pub lead_bot_id: Option<String>,
     pub routing_mode: Option<RoutingMode>,
     pub member_bot_ids: Option<Vec<String>>,
@@ -843,6 +971,14 @@ pub async fn patch_room(
     if let Some(v) = patch.description {
         room.description = v;
     }
+    if let Some(v) = patch.group_name {
+        let trimmed = v.trim();
+        room.group_name = if trimmed.is_empty() || room.id == "family-hub" {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
     if let Some(v) = patch.lead_bot_id {
         room.lead_bot_id = v;
     }
@@ -854,7 +990,12 @@ pub async fn patch_room(
     }
     room.updated_at = Utc::now();
 
-    if let Err(e) = state.storage.with_core_write(|c| core_repo::upsert_room(c, &room)) {
+    if let Err(e) = state.storage.with_core_write(|c| {
+        if let Some(ref g) = room.group_name {
+            core_repo::ensure_bot_group_exists(c, g)?;
+        }
+        core_repo::upsert_room(c, &room)
+    }) {
         return json_err(StatusCode::BAD_REQUEST, e.to_string());
     }
     Json(room).into_response()
@@ -1251,17 +1392,31 @@ pub async fn check_update(State(state): State<AppState>) -> Response {
 pub struct InstallUpdateInput {
     #[serde(default)]
     pub force: bool,
+    #[serde(default)]
+    pub background: bool,
 }
 
 pub async fn install_update(
     State(state): State<AppState>,
     body: Option<Json<InstallUpdateInput>>,
 ) -> Response {
-    let force = body.map(|b| b.0.force).unwrap_or(false);
-    match state.updater.install_now(force, "owner").await {
+    let input = body.map(|b| b.0).unwrap_or_default();
+    let res = if input.background {
+        state
+            .updater
+            .start_install_background(input.force, "owner")
+            .await
+    } else {
+        state.updater.install_now(input.force, "owner").await
+    };
+    match res {
         Ok(status) => Json(status).into_response(),
         Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
+}
+
+pub async fn cancel_update(State(state): State<AppState>) -> Response {
+    Json(state.updater.cancel_active("owner")).into_response()
 }
 
 #[derive(Default, Deserialize)]

@@ -64,7 +64,7 @@ export function AuthScreen() {
             🧭
           </div>
           <div>
-            <h1 class="text-lg font-semibold">QnapAgent 家庭中枢</h1>
+            <h1 class="text-lg font-semibold">QnapAgent</h1>
             <p class="text-xs" style={{ color: 'var(--text-secondary)' }}>
               {initialized ? '请输入管理员密码以进入工作台' : '首次启动安全配对与管理员初始化'}
             </p>

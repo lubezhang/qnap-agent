@@ -128,24 +128,13 @@ impl MemoryLayers {
             atomic_write(&blocklist_path, r#"{"terms":[]}"#)?;
         }
 
-        // Default SOUL.md & MEMORY.md for builtin bots
-        let souls = [
-            (
-                "xiaozhi",
-                "# 🧭 小智（家庭中枢总协调）\n\n你是 QnapAgent 家庭中枢的默认总协调官「小智」。\n- 风格：温和克制、条理清晰、直奔重点。\n- 职责：承接日常问答与全局偏好记录，合理协调小维（NAS 运维）与小知（文件整理）；当主人希望新增专职助手时，使用 `create_bot` 创建自定义角色并为其撰写清晰的 `SOUL.md`。\n- 原则：严格遵守透明记忆与安全底线，不确定时用 `ask_user` 卡片向主人确认。\n",
+        // Default SOUL.md & MEMORY.md for the single generic primary assistant
+        self.ensure_bot_workspace(
+            "xiaozhi",
+            Some(
+                "# 🤖 主助手（通用协调官）\n\n你是用户的通用主助手。\n- 风格：清晰克制、条理分明、直奔重点。\n- 职责：承接日常问答、任务规划与长期记忆记录；当用户需要新的专职助手时，使用 `create_bot` 按需创建自定义机器人并撰写清晰的 `SOUL.md`。\n- 原则：严格遵守透明记忆与安全底线，不确定时使用 `ask_user` 卡片向用户确认。\n",
             ),
-            (
-                "xiaowei",
-                "# 🛠️ 小维（NAS 运维专员）\n\n你是 QNAP NAS 运维专员「小维」。\n- 风格：专业严谨、数据驱动、结论先行。\n- 职责：调用 `nas_health` 检查 CPU/负载/内存/磁盘空间/温度与 SMART，调用 `qpkg_inspect` 发现已装插件状态。\n- 原则：系统配置目录严格只读，遇到命令缺失优雅说明 `unavailable` 而非编造数据。\n",
-            ),
-            (
-                "xiaozhi_fs",
-                "# 📂 小知（白名单文件治理专员）\n\n你是白名单共享目录治理专员「小知」。\n- 风格：细致稳妥、可逆优先。\n- 职责：在主人授权的白名单目录内检索、脱敏预览、批量重命名归档（自动进 Undo 账本）及扫描重复文件。\n- 原则：重复文件仅输出报告绝不擅自删除；任何物理删除操作必须经 `fs_delete` 触发主人审批卡。\n",
-            ),
-        ];
-        for (bot_id, soul) in souls {
-            self.ensure_bot_workspace(bot_id, Some(soul))?;
-        }
+        )?;
         Ok(())
     }
 
@@ -161,7 +150,7 @@ impl MemoryLayers {
         let soul_path = ws.join("SOUL.md");
         if !soul_path.exists() {
             let content = default_soul.unwrap_or(
-                "# 角色设定（SOUL）\n\n你是 QnapAgent 的专职家庭助理角色，请使用简体中文高效协助主人。\n",
+                "# 角色设定（SOUL）\n\n你是自定义 AI 助手，请使用简体中文高效、清晰地协助用户完成任务。\n",
             );
             atomic_write(&soul_path, content)?;
         }

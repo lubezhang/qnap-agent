@@ -9,6 +9,7 @@ import {
   allowedRoots,
   botPanelCommand,
   desktopRightOpen,
+  groups,
   loadBootstrap,
   memoryRevision,
   mobileRightOpen,
@@ -34,19 +35,9 @@ const AVATAR_COLORS = ['#14B8A6', '#38BDF8', '#10B981', '#F59E0B', '#EA584D', '#
 
 const TRY_ASKING_BY_BOT: Record<string, string[]> = {
   xiaozhi: [
-    '列出当前所有专职角色和分工',
-    '记住我的偏好：回复尽量简洁给结论',
-    '帮我新建一个专门管理家庭账单的助手',
-  ],
-  xiaowei: [
-    '检查 NAS 当前内存、负载和磁盘空间',
-    '查看硬盘温度与 SMART 健康状态',
-    '列出当前已安装的 QPKG 插件状态',
-  ],
-  xiaozhi_fs: [
-    '列出我已授权的白名单共享目录内容',
-    '扫描共享目录里的重复文件并出报告',
-    '帮我按年份归档文档目录里的散落文件',
+    '列出当前所有机器人角色和分工',
+    '记住我的偏好：回复尽量简洁先给结论',
+    '帮我创建一个新的自定义专职机器人',
   ],
 };
 
@@ -381,7 +372,7 @@ export function BotPanel() {
   }
 
   async function onDeleteBot() {
-    if (!bot || bot.builtin) return;
+    if (!bot || bot.id === 'xiaozhi' || bot.builtin) return;
     try {
       await api.deleteBot(bot.id);
       setConfirmDelete(false);
@@ -876,6 +867,43 @@ export function BotPanel() {
               </button>
 
               {bot.id !== 'xiaozhi' && (
+                <div
+                  class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-t"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <span class="flex items-center gap-2.5">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                    </svg>
+                    <span class="font-medium">所属分组</span>
+                  </span>
+                  <select
+                    value={bot.group_name || ''}
+                    onChange={(e) => {
+                      const val = (e.target as HTMLSelectElement).value;
+                      void onPatchBot(
+                        { group_name: val },
+                        val ? `已移入分组「${val}」` : '已移回顶层未分组',
+                      );
+                    }}
+                    class="px-2 py-1 rounded-lg border text-[11px] outline-none cursor-pointer"
+                    style={{
+                      background: 'var(--bg-input)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <option value="">未分组（顶层）</option>
+                    {groups.value.map((g) => (
+                      <option key={g.name} value={g.name}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {bot.id !== 'xiaozhi' && (
                 <button
                   type="button"
                   onClick={() => void onArchiveBot()}
@@ -891,7 +919,7 @@ export function BotPanel() {
                 </button>
               )}
 
-              {!bot.builtin && (
+              {bot.id !== 'xiaozhi' && !bot.builtin && (
                 <div class="border-t" style={{ borderColor: 'var(--border-subtle)' }}>
                   {confirmDelete ? (
                     <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
@@ -1302,7 +1330,7 @@ export function BotPanel() {
                 归档隐藏
               </button>
             )}
-            {!bot.builtin && (
+            {bot.id !== 'xiaozhi' && !bot.builtin && (
               confirmDelete ? (
                 <div class="px-2 py-1.5 flex items-center gap-1.5">
                   <button

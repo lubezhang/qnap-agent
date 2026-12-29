@@ -584,3 +584,163 @@ async fn manual_qpkg_upload_verifies_magic_sha256_and_saves_package() {
         "manual upload must record audit entry"
     );
 }
+
+#[tokio::test]
+async fn updater_aborts_stalled_download_and_supports_background_cancel() {
+    use std::time::Duration;
+
+    let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base_tmp).unwrap();
+    let dir = tempfile::tempdir_in(&base_tmp).unwrap();
+    let cfg = AppConfig::new(dir.path().join("data"), "127.0.0.1".into(), 0).unwrap();
+
+    let handles = compose_app(cfg.clone(), None).unwrap();
+    let pair_code = handles.pairing_code.clone().unwrap();
+    let state = handles.state.clone();
+    // Tighten timeouts so stall / response-timeout checks finish swiftly in CI
+    state
+        .updater
+        .set_timeouts(Duration::from_millis(350), Duration::from_millis(350));
+    let app = build_router(state.clone());
+
+    let (_, body) = req_json(
+        &app,
+        Method::POST,
+        "/api/auth/pair",
+        None,
+        Some(json!({ "pairing_code": pair_code, "password": "AdminPassword123!" })),
+    )
+    .await;
+    let token = body["token"].as_str().unwrap().to_string();
+
+    // Mock server with two failure modes: hanging headers and mid-stream stall
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let mode_for_dl = Arc::clone(&mode);
+    let base_for_rel = base.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/repos/lubezhang/qnap-agent/releases/latest",
+            get(move || {
+                let base_url = base_for_rel.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "tag_name": "v9.9.8",
+                            "name": "QnapAgent v9.9.8",
+                            "body": "Stall test release",
+                            "html_url": "https://github.com/lubezhang/qnap-agent/releases/tag/v9.9.8",
+                            "published_at": "2026-12-29T00:00:00Z",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": [
+                                {
+                                    "name": "QnapAgent_9.9.8_arm_64.qpkg",
+                                    "browser_download_url": format!("{base_url}/download/QnapAgent_9.9.8_arm_64.qpkg"),
+                                    "size": 5970000
+                                }
+                            ]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/download/QnapAgent_9.9.8_arm_64.qpkg",
+            get(move || {
+                let m = mode_for_dl.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if m == 0 {
+                        // Hang before sending HTTP response headers
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        Body::empty()
+                    } else {
+                        // Send initial bytes then stall indefinitely
+                        let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(2);
+                        tokio::spawn(async move {
+                            let _ = tx.send(Ok(axum::body::Bytes::from_static(b"PARTIAL_DATA_1234"))).await;
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        });
+                        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+                    }
+                }
+            }),
+        );
+
+    let mock_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        "/api/update/config",
+        Some(&token),
+        Some(json!({ "api_base_url": base })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = req_json(&app, Method::POST, "/api/update/check", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Hanging response headers must fail fast instead of hanging forever at 0%
+    let (st, err1) = req_json(&app, Method::POST, "/api/update/install", Some(&token), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        err1["error"].as_str().unwrap_or("").contains("超时"),
+        "expected timeout error, got: {err1}"
+    );
+    let (_, status_after_1) = req_json(&app, Method::GET, "/api/update/status", Some(&token), None).await;
+    assert_eq!(status_after_1["stage"], "failed");
+
+    // 2. Mid-stream stall must abort on stall timeout and clean up .part file
+    mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    let (st, err2) = req_json(&app, Method::POST, "/api/update/install", Some(&token), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        err2["error"].as_str().unwrap_or("").contains("停滞"),
+        "expected stall error, got: {err2}"
+    );
+    assert!(
+        !cfg.updates_dir()
+            .join("QnapAgent_9.9.8_arm_64.qpkg.part")
+            .exists(),
+        "stalled download must delete .part file"
+    );
+
+    // 3. Background install returns immediately and POST /api/update/cancel resets cleanly to idle
+    state
+        .updater
+        .set_timeouts(Duration::from_secs(10), Duration::from_secs(10));
+    mode.store(0, std::sync::atomic::Ordering::SeqCst);
+    let (st, bg) = req_json(
+        &app,
+        Method::POST,
+        "/api/update/install",
+        Some(&token),
+        Some(json!({ "force": false, "background": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "background install failed: {bg}");
+    assert_eq!(bg["stage"], "downloading");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (st, cancelled) = req_json(&app, Method::POST, "/api/update/cancel", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cancelled["stage"], "idle");
+    assert_eq!(cancelled["download_bytes"], 0);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_, final_status) = req_json(&app, Method::GET, "/api/update/status", Some(&token), None).await;
+    assert_eq!(
+        final_status["stage"], "idle",
+        "cancelled background task must not overwrite idle with failed"
+    );
+
+    mock_srv.abort();
+}

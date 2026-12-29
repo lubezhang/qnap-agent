@@ -1,6 +1,7 @@
 import { computed, signal } from '@preact/signals';
 import { api, onUnauthorized } from '../api/client';
 import type {
+  BotGroup,
   BotProfile,
   MessageRecord,
   PendingRequest,
@@ -24,6 +25,7 @@ export const updateStatus = signal<UpdateStatus | null>(null);
 export const providers = signal<ProviderRecord[]>([]);
 export const bots = signal<BotProfile[]>([]);
 export const rooms = signal<Room[]>([]);
+export const groups = signal<BotGroup[]>([]);
 export const threads = signal<Thread[]>([]);
 export const allowedRoots = signal<string[]>([]);
 export const theme = signal<'midnight' | 'daylight'>('midnight');
@@ -74,7 +76,7 @@ const QUICK_BOT_PRESETS = [
  * Immediately spawns a fresh Bot in the sidebar with a unique preset identity,
  * persists an initial onboarding greeting, and opens its main chat thread.
  */
-export async function quickCreateBot() {
+export async function quickCreateBot(groupName?: string) {
   if (quickCreatingBot.value) return;
   quickCreatingBot.value = true;
   try {
@@ -94,6 +96,7 @@ export async function quickCreateBot() {
       emoji: picked.emoji,
       color: picked.color,
       role_summary: `你好，我是 ${picked.name}。你希望我帮你做什么？`,
+      group_name: groupName?.trim() || undefined,
       pinned: true,
       onboarding: true,
     });
@@ -264,6 +267,7 @@ export async function loadBootstrap() {
   providers.value = data.providers;
   bots.value = data.bots;
   rooms.value = data.rooms;
+  groups.value = data.groups || [];
   threads.value = data.threads;
   allowedRoots.value = data.allowed_roots;
   pressure.value = data.pressure;
@@ -340,6 +344,7 @@ export function connectSse() {
     'bot.created',
     'bot.updated',
     'bot.deleted',
+    'groups.updated',
     'update.status',
     'resync_required',
   ];
@@ -525,6 +530,12 @@ function reduceRuntimeEvent(type: string, ev: any) {
             activeThreadId.value = null;
           }
         }
+      }
+      break;
+    }
+    case 'groups.updated': {
+      if (Array.isArray(payload?.groups)) {
+        groups.value = payload.groups;
       }
       break;
     }

@@ -28,16 +28,21 @@ use std::cmp::Ordering;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 pub const UPDATER_SETTINGS_KEY: &str = "updater_config";
 pub const UPDATER_TOKEN_ALIAS: &str = "updater/github_token";
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 pub const MAX_QPKG_BYTES: u64 = 80 * 1024 * 1024; // 80 MB upper safety cap
 const MAX_RELEASE_BODY_CHARS: usize = 12_000;
+const DEFAULT_RESPONSE_TIMEOUT_MS: u64 = 25_000; // 25s waiting for HTTP headers (incl. redirects)
+const DEFAULT_STALL_TIMEOUT_MS: u64 = 20_000; // 20s with zero incoming bytes -> stall abort
+const DOWNLOAD_TOTAL_TIMEOUT_SECS: u64 = 600; // 10 min overall cap for slow-but-steady links
+const CANCELLED_MARKER: &str = "__QNAP_AGENT_UPDATE_CANCELLED__";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -260,6 +265,12 @@ pub struct UpdateStatus {
     pub download_bytes: u64,
     pub total_bytes: u64,
     pub progress_pct: u8,
+    #[serde(default)]
+    pub download_speed_bps: u64,
+    #[serde(default)]
+    pub stage_detail: Option<String>,
+    #[serde(default)]
+    pub stage_started_at: Option<DateTime<Utc>>,
     pub last_checked_at: Option<DateTime<Utc>>,
     pub next_check_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
@@ -293,6 +304,11 @@ struct GhAsset {
     size: u64,
 }
 
+struct ActiveCancel {
+    job_id: u64,
+    tx: watch::Sender<bool>,
+}
+
 pub struct UpdaterService {
     cfg: AppConfig,
     storage: Arc<Storage>,
@@ -305,6 +321,10 @@ pub struct UpdaterService {
     op_lock: tokio::sync::Mutex<()>,
     wakeup: Notify,
     last_auto_failed_version: Mutex<Option<String>>,
+    next_job_id: AtomicU64,
+    active_cancel: Mutex<Option<ActiveCancel>>,
+    response_timeout_ms: AtomicU64,
+    stall_timeout_ms: AtomicU64,
 }
 
 impl UpdaterService {
@@ -348,6 +368,9 @@ impl UpdaterService {
             download_bytes: 0,
             total_bytes: 0,
             progress_pct: 0,
+            download_speed_bps: 0,
+            stage_detail: None,
+            stage_started_at: None,
             last_checked_at: None,
             next_check_at: if updater_cfg.enabled {
                 Some(Utc::now() + ChronoDuration::seconds(30))
@@ -374,7 +397,115 @@ impl UpdaterService {
             op_lock: tokio::sync::Mutex::new(()),
             wakeup: Notify::new(),
             last_auto_failed_version: Mutex::new(None),
+            next_job_id: AtomicU64::new(1),
+            active_cancel: Mutex::new(None),
+            response_timeout_ms: AtomicU64::new(DEFAULT_RESPONSE_TIMEOUT_MS),
+            stall_timeout_ms: AtomicU64::new(DEFAULT_STALL_TIMEOUT_MS),
         })
+    }
+
+    /// Overrides response/stall timeouts (primarily for deterministic E2E tests).
+    pub fn set_timeouts(&self, response_timeout: Duration, stall_timeout: Duration) {
+        self.response_timeout_ms.store(
+            response_timeout.as_millis().max(100) as u64,
+            AtomicOrdering::Relaxed,
+        );
+        self.stall_timeout_ms.store(
+            stall_timeout.as_millis().max(100) as u64,
+            AtomicOrdering::Relaxed,
+        );
+    }
+
+    fn response_timeout(&self) -> Duration {
+        Duration::from_millis(self.response_timeout_ms.load(AtomicOrdering::Relaxed))
+    }
+
+    fn stall_timeout(&self) -> Duration {
+        Duration::from_millis(self.stall_timeout_ms.load(AtomicOrdering::Relaxed))
+    }
+
+    /// Cancels any active online download / verification job and restores updater to Idle.
+    /// Does NOT interrupt an already-started QPKG installation or service restart.
+    pub fn cancel_active(&self, actor: &str) -> UpdateStatus {
+        let had_active = {
+            let mut slot = self
+                .active_cancel
+                .lock()
+                .expect("updater cancel lock poisoned");
+            if let Some(active) = slot.take() {
+                let _ = active.tx.send(true);
+                true
+            } else {
+                false
+            }
+        };
+
+        let snapshot = {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            let cancellable = matches!(
+                st.stage,
+                UpdateStage::Checking | UpdateStage::Downloading | UpdateStage::Verifying
+            );
+            if cancellable {
+                st.stage = UpdateStage::Idle;
+                st.download_bytes = 0;
+                st.total_bytes = 0;
+                st.progress_pct = 0;
+                st.download_speed_bps = 0;
+                st.stage_detail = None;
+                st.stage_started_at = None;
+                st.error = None;
+            }
+            st.config.has_github_token = self.vault.has_secret(UPDATER_TOKEN_ALIAS);
+            st.clone()
+        };
+
+        if had_active {
+            let _ = self.storage.with_core_write(|c| {
+                core_repo::append_audit(
+                    c,
+                    actor,
+                    "updater.cancel",
+                    "download",
+                    "ok",
+                    "cancelled active update operation",
+                )?;
+                Ok(())
+            });
+        }
+        self.emit_status(&snapshot);
+        snapshot
+    }
+
+    fn register_cancel(&self) -> (u64, watch::Receiver<bool>) {
+        let job_id = self.next_job_id.fetch_add(1, AtomicOrdering::SeqCst);
+        let (tx, rx) = watch::channel(false);
+        let mut slot = self
+            .active_cancel
+            .lock()
+            .expect("updater cancel lock poisoned");
+        if let Some(prev) = slot.replace(ActiveCancel { job_id, tx }) {
+            let _ = prev.tx.send(true);
+        }
+        (job_id, rx)
+    }
+
+    fn clear_cancel(&self, job_id: u64) {
+        let mut slot = self
+            .active_cancel
+            .lock()
+            .expect("updater cancel lock poisoned");
+        if slot.as_ref().map(|a| a.job_id) == Some(job_id) {
+            *slot = None;
+        }
+    }
+
+    fn is_job_active(&self, job_id: u64) -> bool {
+        let slot = self
+            .active_cancel
+            .lock()
+            .expect("updater cancel lock poisoned");
+        slot.as_ref().map(|a| a.job_id) == Some(job_id)
     }
 
     pub fn status(&self) -> UpdateStatus {
@@ -495,13 +626,20 @@ impl UpdaterService {
             let mut st = self.state.write().expect("updater state lock poisoned");
             st.stage = UpdateStage::Checking;
             st.error = None;
+            st.download_speed_bps = 0;
+            st.stage_detail = Some("正在连接更新服务器检查新版本...".to_string());
+            st.stage_started_at = Some(Utc::now());
             st.config = to_config_view(&cfg, self.vault.as_ref());
             let snap = st.clone();
             drop(st);
             self.emit_status(&snap);
         }
 
-        let client = build_http_client(cfg.http_proxy.as_deref(), Duration::from_secs(20))?;
+        let client = build_http_client(
+            cfg.http_proxy.as_deref(),
+            Duration::from_secs(20),
+            Duration::from_secs(15),
+        )?;
         let token = self.vault.get_secret(UPDATER_TOKEN_ALIAS)?;
         let result = fetch_latest_release(&client, &cfg, token.as_deref().map(|s| s.as_str())).await;
 
@@ -530,6 +668,8 @@ impl UpdaterService {
                 let snapshot = {
                     let mut st = self.state.write().expect("updater state lock poisoned");
                     st.stage = UpdateStage::Idle;
+                    st.stage_detail = None;
+                    st.stage_started_at = None;
                     st.last_checked_at = Some(now);
                     st.next_check_at = next_check;
                     st.error = None;
@@ -564,10 +704,12 @@ impl UpdaterService {
                 Ok(snapshot)
             }
             Err(err) => {
-                let msg = self.vault.redact_text(&err.to_string());
+                let msg = self.sanitize_user_error(&err);
                 let snapshot = {
                     let mut st = self.state.write().expect("updater state lock poisoned");
                     st.stage = UpdateStage::Failed;
+                    st.stage_detail = None;
+                    st.stage_started_at = None;
                     st.last_checked_at = Some(now);
                     st.next_check_at = next_check;
                     st.error = Some(msg.clone());
@@ -586,11 +728,155 @@ impl UpdaterService {
         }
     }
 
+    /// Starts downloading, verifying, and installing the latest release in a detached background
+    /// task decoupled from the HTTP request lifecycle, returning immediately with the live status.
+    pub async fn start_install_background(
+        self: &Arc<Self>,
+        force: bool,
+        actor: &str,
+    ) -> Result<UpdateStatus> {
+        {
+            let st = self.state.read().expect("updater state lock poisoned");
+            if matches!(
+                st.stage,
+                UpdateStage::Downloading
+                    | UpdateStage::Verifying
+                    | UpdateStage::Installing
+                    | UpdateStage::Restarting
+            ) {
+                return Ok(st.clone());
+            }
+            if let Some(ref rel) = st.latest
+                && !force
+                && !st.update_available
+            {
+                bail!(
+                    "当前版本 v{} 已是最新（远端最新版 v{}）",
+                    self.current_version,
+                    rel.version
+                );
+            }
+        }
+
+        let (job_id, cancel_rx) = self.register_cancel();
+        let initial_snapshot = {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            let total = st.latest.as_ref().map(|r| r.asset_size).unwrap_or(0);
+            st.stage = if st.latest.is_some() {
+                UpdateStage::Downloading
+            } else {
+                UpdateStage::Checking
+            };
+            st.error = None;
+            st.download_bytes = 0;
+            st.total_bytes = total;
+            st.progress_pct = 0;
+            st.download_speed_bps = 0;
+            st.downloaded_path = None;
+            st.stage_started_at = Some(Utc::now());
+            st.stage_detail = Some(if st.latest.is_some() {
+                "正在连接下载服务器...".to_string()
+            } else {
+                "正在检查最新版本信息...".to_string()
+            });
+            st.config.has_github_token = self.vault.has_secret(UPDATER_TOKEN_ALIAS);
+            st.clone()
+        };
+        self.emit_status(&initial_snapshot);
+
+        let svc = Arc::clone(self);
+        let actor_owned = actor.to_string();
+        tokio::spawn(async move {
+            let _ = svc
+                .run_install_job(job_id, cancel_rx, force, &actor_owned)
+                .await;
+        });
+
+        Ok(initial_snapshot)
+    }
+
     /// Downloads, verifies (SHA-256 + QNAPQPKG footer), and installs the latest release.
-    /// On QTS hosts this spawns a detached upgrade helper with automatic rollback;
-    /// on non-QTS hosts it leaves the verified `.qpkg` under `${DATA_DIR}/updates/`.
-    pub async fn install_now(&self, force: bool, actor: &str) -> Result<UpdateStatus> {
-        let _guard = self.op_lock.lock().await;
+    /// Runs inside an independent spawned task so client disconnects never leave the updater
+    /// stuck in `Downloading` forever.
+    pub async fn install_now(
+        self: &Arc<Self>,
+        force: bool,
+        actor: &str,
+    ) -> Result<UpdateStatus> {
+        let (job_id, cancel_rx) = self.register_cancel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let svc = Arc::clone(self);
+        let actor_owned = actor.to_string();
+        tokio::spawn(async move {
+            let res = svc
+                .run_install_job(job_id, cancel_rx, force, &actor_owned)
+                .await;
+            let _ = tx.send(res);
+        });
+        rx.await.unwrap_or_else(|_| Err(anyhow!("更新任务意外中断")))
+    }
+
+    async fn run_install_job(
+        self: &Arc<Self>,
+        job_id: u64,
+        mut cancel_rx: watch::Receiver<bool>,
+        force: bool,
+        actor: &str,
+    ) -> Result<UpdateStatus> {
+        struct JobGuard {
+            svc: Arc<UpdaterService>,
+            job_id: u64,
+            part_path: Option<PathBuf>,
+            finished: bool,
+        }
+        impl Drop for JobGuard {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.part_path
+                    && !self.finished
+                {
+                    let _ = std::fs::remove_file(p);
+                }
+                let was_active = self.svc.is_job_active(self.job_id);
+                self.svc.clear_cancel(self.job_id);
+                if !self.finished && was_active {
+                    let snapshot = {
+                        let mut st = self
+                            .svc
+                            .state
+                            .write()
+                            .expect("updater state lock poisoned");
+                        if matches!(
+                            st.stage,
+                            UpdateStage::Checking
+                                | UpdateStage::Downloading
+                                | UpdateStage::Verifying
+                                | UpdateStage::Installing
+                        ) {
+                            st.stage = UpdateStage::Failed;
+                            st.download_speed_bps = 0;
+                            st.stage_detail = None;
+                            st.stage_started_at = None;
+                            st.error = Some("更新任务意外中断，请重试".to_string());
+                        }
+                        st.clone()
+                    };
+                    self.svc.emit_status(&snapshot);
+                }
+            }
+        }
+
+        let mut guard = JobGuard {
+            svc: Arc::clone(self),
+            job_id,
+            part_path: None,
+            finished: false,
+        };
+
+        let _op_guard = self.op_lock.lock().await;
+        if *cancel_rx.borrow() {
+            guard.finished = true;
+            bail!("已取消更新下载");
+        }
 
         // Refresh release metadata if never checked yet
         let need_check = self
@@ -600,7 +886,15 @@ impl UpdaterService {
             .latest
             .is_none();
         if need_check {
-            self.check_locked(actor == "owner").await?;
+            if let Err(e) = self.check_locked(actor == "owner").await {
+                guard.finished = true;
+                return Err(e);
+            }
+        }
+
+        if *cancel_rx.borrow() {
+            guard.finished = true;
+            bail!("已取消更新下载");
         }
 
         let (release, available) = {
@@ -609,14 +903,28 @@ impl UpdaterService {
         };
 
         let Some(release) = release else {
-            bail!("未找到可安装的版本安装包（*.qpkg）");
+            let err = anyhow!("未找到可安装的版本安装包（*.qpkg）");
+            guard.finished = true;
+            return Err(self.fail_install(actor, "unknown", err));
         };
         if !force && !available {
-            bail!(
+            let err = anyhow!(
                 "当前版本 v{} 已是最新（远端最新版 v{}）",
                 self.current_version,
                 release.version
             );
+            guard.finished = true;
+            {
+                let mut st = self.state.write().expect("updater state lock poisoned");
+                st.stage = UpdateStage::Idle;
+                st.stage_detail = None;
+                st.stage_started_at = None;
+                st.download_speed_bps = 0;
+                let snap = st.clone();
+                drop(st);
+                self.emit_status(&snap);
+            }
+            return Err(err);
         }
 
         let cfg = load_updater_config(&self.storage);
@@ -631,6 +939,7 @@ impl UpdaterService {
         let part_path = updates_dir.join(format!("{safe_asset}.part"));
         let final_path = updates_dir.join(&safe_asset);
         let _ = std::fs::remove_file(&part_path);
+        guard.part_path = Some(part_path.clone());
 
         // Stage: Downloading
         {
@@ -640,13 +949,24 @@ impl UpdaterService {
             st.download_bytes = 0;
             st.total_bytes = release.asset_size;
             st.progress_pct = 0;
+            st.download_speed_bps = 0;
             st.downloaded_path = None;
+            st.stage_started_at = Some(Utc::now());
+            st.stage_detail = Some(if cfg.mirror_prefix.is_some() {
+                "正在通过加速镜像连接下载服务器...".to_string()
+            } else {
+                "正在连接下载服务器...".to_string()
+            });
             let snap = st.clone();
             drop(st);
             self.emit_status(&snap);
         }
 
-        let download_client = build_http_client(cfg.http_proxy.as_deref(), Duration::from_secs(300))?;
+        let download_client = build_http_client(
+            cfg.http_proxy.as_deref(),
+            Duration::from_secs(DOWNLOAD_TOTAL_TIMEOUT_SECS),
+            self.stall_timeout().saturating_add(Duration::from_secs(2)),
+        )?;
         let download_url = apply_mirror_prefix(&release.asset_url, cfg.mirror_prefix.as_deref());
 
         let computed_sha = match self
@@ -657,12 +977,18 @@ impl UpdaterService {
                 token_ref,
                 &part_path,
                 release.asset_size,
+                &mut cancel_rx,
             )
             .await
         {
             Ok(sha) => sha,
             Err(e) => {
                 let _ = std::fs::remove_file(&part_path);
+                guard.finished = true;
+                if is_cancelled_err(&e) || *cancel_rx.borrow() {
+                    self.reset_cancelled_if_still_active(job_id);
+                    bail!("已取消更新下载");
+                }
                 return Err(self.fail_install(actor, &release.version, e));
             }
         };
@@ -672,6 +998,9 @@ impl UpdaterService {
             let mut st = self.state.write().expect("updater state lock poisoned");
             st.stage = UpdateStage::Verifying;
             st.progress_pct = 100;
+            st.download_speed_bps = 0;
+            st.stage_started_at = Some(Utc::now());
+            st.stage_detail = Some("正在校验 QNAPQPKG 签名与 SHA-256...".to_string());
             let snap = st.clone();
             drop(st);
             self.emit_status(&snap);
@@ -679,27 +1008,42 @@ impl UpdaterService {
 
         if let Err(e) = verify_qpkg_footer(&part_path) {
             let _ = std::fs::remove_file(&part_path);
+            guard.finished = true;
             return Err(self.fail_install(actor, &release.version, e));
         }
 
         if let Some(checksum_url) = &release.checksum_url {
+            let checksum_timeout = self.response_timeout().min(Duration::from_secs(15));
+            let checksum_client = build_http_client(
+                cfg.http_proxy.as_deref(),
+                checksum_timeout,
+                checksum_timeout,
+            )?;
             let expected = match fetch_expected_sha256(
-                &download_client,
+                &checksum_client,
                 checksum_url,
                 cfg.mirror_prefix.as_deref(),
                 token_ref,
                 &release.asset_name,
+                checksum_timeout,
+                &mut cancel_rx,
             )
             .await
             {
                 Ok(exp) => exp,
                 Err(e) => {
                     let _ = std::fs::remove_file(&part_path);
+                    guard.finished = true;
+                    if is_cancelled_err(&e) || *cancel_rx.borrow() {
+                        self.reset_cancelled_if_still_active(job_id);
+                        bail!("已取消更新下载");
+                    }
                     return Err(self.fail_install(actor, &release.version, e));
                 }
             };
             if !computed_sha.eq_ignore_ascii_case(&expected) {
                 let _ = std::fs::remove_file(&part_path);
+                guard.finished = true;
                 return Err(self.fail_install(
                     actor,
                     &release.version,
@@ -710,13 +1054,46 @@ impl UpdaterService {
             }
         }
 
-        self.finalize_and_install_verified_qpkg(
+        if *cancel_rx.borrow() {
+            let _ = std::fs::remove_file(&part_path);
+            guard.finished = true;
+            self.reset_cancelled_if_still_active(job_id);
+            bail!("已取消更新下载");
+        }
+
+        let res = self.finalize_and_install_verified_qpkg(
             actor,
             &release.version,
             &computed_sha,
             &part_path,
             &final_path,
-        )
+        );
+        guard.finished = true;
+        res
+    }
+
+    fn reset_cancelled_if_still_active(&self, job_id: u64) {
+        if !self.is_job_active(job_id) {
+            return;
+        }
+        let snapshot = {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            if matches!(
+                st.stage,
+                UpdateStage::Checking | UpdateStage::Downloading | UpdateStage::Verifying
+            ) {
+                st.stage = UpdateStage::Idle;
+                st.download_bytes = 0;
+                st.total_bytes = 0;
+                st.progress_pct = 0;
+                st.download_speed_bps = 0;
+                st.stage_detail = None;
+                st.stage_started_at = None;
+                st.error = None;
+            }
+            st.clone()
+        };
+        self.emit_status(&snapshot);
     }
 
     /// Streams a manually uploaded `.qpkg` package to disk (zero full-file RAM buffering),
@@ -775,11 +1152,44 @@ impl UpdaterService {
             st.download_bytes = 0;
             st.total_bytes = total_hint;
             st.progress_pct = 0;
+            st.download_speed_bps = 0;
+            st.stage_started_at = Some(Utc::now());
+            st.stage_detail = Some("正在接收上传的 .qpkg 安装包...".to_string());
             st.downloaded_path = None;
             let snap = st.clone();
             drop(st);
             self.emit_status(&snap);
         }
+
+        struct UploadGuard<'a> {
+            svc: &'a UpdaterService,
+            part_path: PathBuf,
+            completed: bool,
+        }
+        impl Drop for UploadGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let _ = std::fs::remove_file(&self.part_path);
+                    let snap = {
+                        let mut st = self.svc.state.write().expect("updater state lock poisoned");
+                        if matches!(st.stage, UpdateStage::Downloading | UpdateStage::Verifying) {
+                            st.stage = UpdateStage::Failed;
+                            st.download_speed_bps = 0;
+                            st.stage_detail = None;
+                            st.stage_started_at = None;
+                            st.error = Some("安装包上传连接中断，请重新上传".to_string());
+                        }
+                        st.clone()
+                    };
+                    self.svc.emit_status(&snap);
+                }
+            }
+        }
+        let mut upload_guard = UploadGuard {
+            svc: self,
+            part_path: part_path.clone(),
+            completed: false,
+        };
 
         let mut file = match tokio::fs::File::create(&part_path).await {
             Ok(f) => f,
@@ -905,13 +1315,15 @@ impl UpdaterService {
             ));
         }
 
-        self.finalize_and_install_verified_qpkg(
+        let res = self.finalize_and_install_verified_qpkg(
             actor,
             &target_version,
             &computed_sha,
             &part_path,
             &final_path,
-        )
+        );
+        upload_guard.completed = true;
+        res
     }
 
     fn finalize_and_install_verified_qpkg(
@@ -935,6 +1347,9 @@ impl UpdaterService {
             let snapshot = {
                 let mut st = self.state.write().expect("updater state lock poisoned");
                 st.stage = UpdateStage::Downloaded;
+                st.download_speed_bps = 0;
+                st.stage_detail = None;
+                st.stage_started_at = None;
                 st.downloaded_path = Some(path_str.clone());
                 st.error = None;
                 st.clone()
@@ -958,6 +1373,9 @@ impl UpdaterService {
         {
             let mut st = self.state.write().expect("updater state lock poisoned");
             st.stage = UpdateStage::Installing;
+            st.download_speed_bps = 0;
+            st.stage_started_at = Some(Utc::now());
+            st.stage_detail = Some("正在启动 QPKG 原地升级脚本...".to_string());
             st.downloaded_path = Some(final_path.to_string_lossy().to_string());
             let snap = st.clone();
             drop(st);
@@ -1009,6 +1427,9 @@ impl UpdaterService {
         let snapshot = {
             let mut st = self.state.write().expect("updater state lock poisoned");
             st.stage = UpdateStage::Restarting;
+            st.download_speed_bps = 0;
+            st.stage_started_at = Some(Utc::now());
+            st.stage_detail = Some("正在重启服务并验证健康状态...".to_string());
             st.error = None;
             st.clone()
         };
@@ -1059,7 +1480,7 @@ impl UpdaterService {
         })
     }
 
-    async fn maybe_auto_install(&self, st: &UpdateStatus) {
+    async fn maybe_auto_install(self: &Arc<Self>, st: &UpdateStatus) {
         let Some(latest) = &st.latest else { return };
         if self.pressure.is_low_memory() {
             tracing::info!(
@@ -1143,16 +1564,54 @@ impl UpdaterService {
         token: Option<&str>,
         dest_part: &Path,
         hint_size: u64,
+        cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<String> {
-        let mut resp = send_download_request(client, primary_url, token).await;
-        if resp.is_err() && primary_url != fallback_url {
-            tracing::warn!("mirror download failed, falling back to direct GitHub URL");
-            resp = send_download_request(client, fallback_url, token).await;
+        let resp_timeout = self.response_timeout();
+        let stall_timeout = self.stall_timeout();
+
+        let mut resp = send_download_request_cancellable(
+            client,
+            primary_url,
+            token,
+            resp_timeout,
+            cancel_rx,
+        )
+        .await;
+        if let Err(ref primary_err) = resp
+            && primary_url != fallback_url
+            && !is_cancelled_err(primary_err)
+        {
+            tracing::warn!(
+                error = %primary_err,
+                "mirror download failed, falling back to direct release URL"
+            );
+            self.update_stage_detail("加速镜像连接失败或超时，正在切换源站直连...");
+            resp = send_download_request_cancellable(
+                client,
+                fallback_url,
+                token,
+                resp_timeout,
+                cancel_rx,
+            )
+            .await;
         }
         let resp = resp?;
         let total = resp.content_length().unwrap_or(hint_size);
         if total > MAX_QPKG_BYTES {
-            bail!("安装包体积超过安全上限（{} > {} bytes）", total, MAX_QPKG_BYTES);
+            bail!(
+                "安装包体积超过安全上限（{} > {} bytes）",
+                total,
+                MAX_QPKG_BYTES
+            );
+        }
+
+        {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.total_bytes = total.max(hint_size);
+            st.stage_detail = Some("已连接服务器，正在接收安装包数据...".to_string());
+            let snap = st.clone();
+            drop(st);
+            self.emit_status(&snap);
         }
 
         let mut file = tokio::fs::File::create(dest_part)
@@ -1162,35 +1621,87 @@ impl UpdaterService {
         let mut downloaded: u64 = 0;
         let mut last_pct: u8 = 0;
         let mut last_emit = Instant::now();
+        let mut last_emit_bytes: u64 = 0;
         let mut stream = resp.bytes_stream();
 
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.context("读取安装包数据流失败")?;
+        loop {
+            let next_item = tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel_rx) => {
+                    bail!("{CANCELLED_MARKER}");
+                }
+                timed = tokio::time::timeout(stall_timeout, stream.next()) => {
+                    match timed {
+                        Ok(item) => item,
+                        Err(_) => {
+                            bail!(
+                                "下载已停滞超过 {} 秒（已接收 {} / {}），已自动中止；请重试、配置下载镜像/代理或改用下方手工上传安装包",
+                                stall_timeout.as_secs().max(1),
+                                format_bytes_human(downloaded),
+                                format_bytes_human(total.max(downloaded))
+                            );
+                        }
+                    }
+                }
+            };
+
+            let Some(chunk_res) = next_item else {
+                break;
+            };
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) if e.is_timeout() => {
+                    bail!(
+                        "下载已停滞超过 {} 秒（已接收 {} / {}），已自动中止；请重试、配置下载镜像/代理或改用下方手工上传安装包",
+                        stall_timeout.as_secs().max(1),
+                        format_bytes_human(downloaded),
+                        format_bytes_human(total.max(downloaded))
+                    );
+                }
+                Err(e) => return Err(anyhow!(e)).context("读取安装包数据流失败"),
+            };
+            if chunk.is_empty() {
+                continue;
+            }
             downloaded = downloaded.saturating_add(chunk.len() as u64);
             if downloaded > MAX_QPKG_BYTES {
-                bail!("下载数据流超过安全上限（{} MB）", MAX_QPKG_BYTES / (1024 * 1024));
+                bail!(
+                    "下载数据流超过安全上限（{} MB）",
+                    MAX_QPKG_BYTES / (1024 * 1024)
+                );
             }
             hasher.update(&chunk);
-            file.write_all(&chunk).await.context("写入安装包临时文件失败")?;
+            file.write_all(&chunk)
+                .await
+                .context("写入安装包临时文件失败")?;
 
             let pct = if total > 0 {
                 ((downloaded.saturating_mul(100)) / total).min(100) as u8
             } else {
                 0
             };
-            if pct >= last_pct.saturating_add(5) || last_emit.elapsed() >= Duration::from_millis(400)
-            {
+            let elapsed = last_emit.elapsed();
+            if pct >= last_pct.saturating_add(2) || elapsed >= Duration::from_millis(400) {
+                let dt = elapsed.as_secs_f64().max(0.05);
+                let speed = ((downloaded.saturating_sub(last_emit_bytes)) as f64 / dt) as u64;
                 last_pct = pct;
                 last_emit = Instant::now();
+                last_emit_bytes = downloaded;
                 let snap = {
                     let mut st = self.state.write().expect("updater state lock poisoned");
                     st.download_bytes = downloaded;
                     st.total_bytes = total.max(downloaded);
                     st.progress_pct = pct;
+                    st.download_speed_bps = speed;
+                    st.stage_detail = Some("正在下载安装包...".to_string());
                     st.clone()
                 };
                 self.emit_status(&snap);
             }
+        }
+
+        if downloaded == 0 {
+            bail!("下载返回空内容（0 B），请检查网络连接或镜像/代理配置");
         }
 
         file.flush().await.context("flush downloaded qpkg")?;
@@ -1201,6 +1712,7 @@ impl UpdaterService {
             st.download_bytes = downloaded;
             st.total_bytes = total.max(downloaded);
             st.progress_pct = 100;
+            st.download_speed_bps = 0;
             let snap = st.clone();
             drop(st);
             self.emit_status(&snap);
@@ -1209,11 +1721,29 @@ impl UpdaterService {
         Ok(hex::encode(hasher.finalize()))
     }
 
+    fn update_stage_detail(&self, detail: &str) {
+        let snap = {
+            let mut st = self.state.write().expect("updater state lock poisoned");
+            st.stage_detail = Some(detail.to_string());
+            st.clone()
+        };
+        self.emit_status(&snap);
+    }
+
+    fn sanitize_user_error(&self, err: &anyhow::Error) -> String {
+        let raw = format!("{err:#}");
+        let redacted = self.vault.redact_text(&raw);
+        scrub_github_urls(&redacted)
+    }
+
     fn fail_install(&self, actor: &str, version: &str, err: anyhow::Error) -> anyhow::Error {
-        let msg = self.vault.redact_text(&err.to_string());
+        let msg = self.sanitize_user_error(&err);
         let snapshot = {
             let mut st = self.state.write().expect("updater state lock poisoned");
             st.stage = UpdateStage::Failed;
+            st.download_speed_bps = 0;
+            st.stage_detail = None;
+            st.stage_started_at = None;
             st.error = Some(msg.clone());
             st.clone()
         };
@@ -1453,17 +1983,59 @@ fn read_last_install_outcome(updates_dir: &Path) -> Option<LastInstallOutcome> {
     serde_json::from_str::<LastInstallOutcome>(&raw).ok()
 }
 
-fn build_http_client(http_proxy: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {
+fn build_http_client(
+    http_proxy: Option<&str>,
+    total_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("QnapAgent/{}", crate::APP_VERSION))
         .connect_timeout(Duration::from_secs(15))
-        .timeout(timeout);
+        .read_timeout(read_timeout)
+        .tcp_keepalive(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .timeout(total_timeout);
     if let Some(proxy_str) = http_proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy = reqwest::Proxy::all(proxy_str)
             .with_context(|| format!("配置代理失败: {proxy_str}"))?;
         builder = builder.proxy(proxy);
     }
     builder.build().context("build updater HTTP client")
+}
+
+fn is_cancelled_err(err: &anyhow::Error) -> bool {
+    err.to_string().contains(CANCELLED_MARKER)
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn scrub_github_urls(text: &str) -> String {
+    static URL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = URL_RE.get_or_init(|| {
+        regex::Regex::new(r"https?://(?:[^\s/]+\.)?(?:github\.com|githubusercontent\.com)[^\s)\]]*")
+            .expect("valid url regex")
+    });
+    re.replace_all(text, "<更新服务器>").to_string()
 }
 
 async fn fetch_latest_release(
@@ -1579,10 +2151,12 @@ fn convert_release(rel: GhRelease) -> Option<(SemVer, ReleaseInfo)> {
     Some((ver, info))
 }
 
-async fn send_download_request(
+async fn send_download_request_cancellable(
     client: &reqwest::Client,
     url: &str,
     token: Option<&str>,
+    response_timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<reqwest::Response> {
     let mut req = client.get(url);
     if let Some(tok) = token.filter(|s| !s.is_empty()) {
@@ -1591,15 +2165,38 @@ async fn send_download_request(
             && let Some(host) = parsed.host_str()
             && (host.eq_ignore_ascii_case("github.com")
                 || host.eq_ignore_ascii_case("api.github.com")
-                || host.eq_ignore_ascii_case("objects.githubusercontent.com"))
+                || host.eq_ignore_ascii_case("objects.githubusercontent.com")
+                || host.eq_ignore_ascii_case("release-assets.githubusercontent.com"))
         {
             req = req.bearer_auth(tok);
         }
     }
-    let resp = req
-        .send()
-        .await
-        .context("安装包下载失败，请检查网络连接或镜像/代理配置")?;
+    let resp = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => {
+            bail!("{CANCELLED_MARKER}");
+        }
+        timed = tokio::time::timeout(response_timeout, req.send()) => {
+            match timed {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) if e.is_timeout() => {
+                    bail!(
+                        "连接下载服务器超时（{} 秒内未收到响应）。可能是当前网络访问受限，建议配置下载镜像/代理或使用下方手工上传安装包",
+                        response_timeout.as_secs().max(1)
+                    );
+                }
+                Ok(Err(e)) => {
+                    return Err(anyhow!(e)).context("安装包下载连接失败，请检查网络或配置下载镜像/代理");
+                }
+                Err(_) => {
+                    bail!(
+                        "连接下载服务器超时（{} 秒内未收到响应）。可能是当前网络访问受限，建议配置下载镜像/代理或使用下方手工上传安装包",
+                        response_timeout.as_secs().max(1)
+                    );
+                }
+            }
+        }
+    };
     if !resp.status().is_success() {
         bail!("下载返回 HTTP {}", resp.status().as_u16());
     }
@@ -1612,14 +2209,32 @@ async fn fetch_expected_sha256(
     mirror_prefix: Option<&str>,
     token: Option<&str>,
     asset_name: &str,
+    timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<String> {
-    // Prefer direct official checksum URL to prevent mirror tampering; fall back to mirror only if unreachable
-    let resp = match send_download_request(client, checksum_url, token).await {
+    // Prefer direct official checksum URL to prevent mirror tampering; fall back to mirror swiftly if unreachable
+    let direct_timeout = if mirror_prefix.is_some() {
+        timeout.min(Duration::from_secs(10))
+    } else {
+        timeout
+    };
+    let resp = match send_download_request_cancellable(
+        client,
+        checksum_url,
+        token,
+        direct_timeout,
+        cancel_rx,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(direct_err) => {
+            if is_cancelled_err(&direct_err) {
+                return Err(direct_err);
+            }
             let mirrored = apply_mirror_prefix(checksum_url, mirror_prefix);
             if mirrored != checksum_url {
-                send_download_request(client, &mirrored, None)
+                send_download_request_cancellable(client, &mirrored, None, timeout, cancel_rx)
                     .await
                     .map_err(|_| direct_err)?
             } else {
@@ -1627,7 +2242,19 @@ async fn fetch_expected_sha256(
             }
         }
     };
-    let text = resp.text().await.context("读取 SHA256SUMS.txt 失败")?;
+    let text = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => {
+            bail!("{CANCELLED_MARKER}");
+        }
+        timed = tokio::time::timeout(timeout, resp.text()) => {
+            match timed {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => return Err(anyhow!(e)).context("读取 SHA256SUMS.txt 失败"),
+                Err(_) => bail!("读取 SHA256SUMS.txt 校验文件超时"),
+            }
+        }
+    };
     parse_sha256sums(&text, asset_name)
         .ok_or_else(|| anyhow!("SHA256SUMS.txt 中未找到 {asset_name} 的校验值"))
 }

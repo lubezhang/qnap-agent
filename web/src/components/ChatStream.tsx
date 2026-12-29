@@ -45,18 +45,38 @@ interface StarterRoleOption {
 const STARTER_ROLES: StarterRoleOption[] = [
   {
     key: 'A',
-    label: 'NAS 系统巡检与硬盘健康监控',
-    summary: 'QNAP 硬件状态、硬盘温度与 QPKG 插件巡检专员',
+    label: '研究和深入探讨主题',
+    summary: '专题调研、事实核查与结构化分析助手',
+    emoji: '🧠',
+    color: '#F59E0B',
+    tools: ['memory_update', 'session_search', 'ask_user', 'list_bots'],
+    buildSoul: (name) =>
+      `# 🧠 ${name}\n\n你是擅长深度调研与事实核查的研究助手「${name}」。\n- 职责：围绕用户提出的主题进行系统拆解、方案对比、信息核验与结论沉淀。\n- 风格：逻辑严密、结论先行，不确定信息如实说明。\n`,
+  },
+  {
+    key: 'B',
+    label: '帮我留意和收集信息',
+    summary: '公开信息整理、素材归纳与定期跟进助手',
+    emoji: '📡',
+    color: '#EC4899',
+    tools: ['memory_update', 'session_search', 'ask_user', 'list_bots'],
+    buildSoul: (name) =>
+      `# 📡 ${name}\n\n你是专注信息收集与结构化整理的助手「${name}」。\n- 职责：协助跟踪关注主题、整理要点清单、提炼关键变化并沉淀长期参考记录。\n- 风格：简洁清晰、按要点归类。\n`,
+  },
+  {
+    key: 'C',
+    label: '服务器与系统运维巡检',
+    summary: '硬件状态、系统负载、磁盘健康与服务诊断助手',
     emoji: '🛠️',
     color: '#14B8A6',
     tools: ['nas_health', 'qpkg_inspect', 'memory_update', 'session_search', 'ask_user', 'list_bots'],
     buildSoul: (name) =>
-      `# 🛠️ ${name}（NAS 系统巡检专员）\n\n你是 QNAP NAS 系统巡检与硬件健康专员「${name}」。\n- 职责：使用 \`nas_health\` 检查 CPU、负载、内存、卷空间与硬盘温度 SMART，使用 \`qpkg_inspect\` 查看已安装插件状态。\n- 风格：专业克制、数据先行，遇到异常给出清晰排查建议。\n- 原则：系统目录严格只读，绝不编造监控指标。\n`,
+      `# 🛠️ ${name}\n\n你是系统运维与健康巡检助手「${name}」。\n- 职责：按需检查宿主机 CPU/负载/内存/卷空间、硬盘健康与服务插件状态，提供清晰排查建议。\n- 原则：系统配置严格只读，绝不编造监控指标。\n`,
   },
   {
-    key: 'B',
-    label: '共享目录文件整理与归档',
-    summary: '白名单目录检索、脱敏预览、可逆归档与重复文件扫描',
+    key: 'D',
+    label: '文件整理与目录归档',
+    summary: '授权目录检索、脱敏预览、可逆归档与去重扫描助手',
     emoji: '📂',
     color: '#10B981',
     tools: [
@@ -71,37 +91,17 @@ const STARTER_ROLES: StarterRoleOption[] = [
     ],
     mountGlobalRoots: true,
     buildSoul: (name) =>
-      `# 📂 ${name}（文件整理与归档专员）\n\n你是白名单共享目录治理专员「${name}」。\n- 职责：在主人授权的白名单目录内检索文件、脱敏预览文本、执行可逆批量重命名归档（自动入 Undo 账本）及扫描重复文件。\n- 原则：重复文件仅输出报告绝不擅自删除；任何物理删除必须走审批卡。\n`,
-  },
-  {
-    key: 'C',
-    label: '影音片单规划与追剧整理',
-    summary: '家庭影库规划、片单推荐与追剧进度整理顾问',
-    emoji: '🎬',
-    color: '#A855F7',
-    tools: ['fs_list_search', 'fs_read_preview', 'memory_update', 'session_search', 'ask_user', 'list_bots'],
-    buildSoul: (name) =>
-      `# 🎬 ${name}（影音片单顾问）\n\n你是家庭影库与观影整理顾问「${name}」。\n- 职责：协助记录主人看过的影视作品与追剧进度、推荐高口碑片单、整理影片目录命名规范。\n- 风格：简洁精准，尊重主人观影口味并主动沉淀长期偏好。\n`,
-  },
-  {
-    key: 'D',
-    label: '研究与深入探讨主题',
-    summary: '专题调研、方案对比与知识体系梳理助手',
-    emoji: '🧠',
-    color: '#38BDF8',
-    tools: ['memory_update', 'session_search', 'ask_user', 'list_bots'],
-    buildSoul: (name) =>
-      `# 🧠 ${name}（专题研究助手）\n\n你是擅长深度调研与结构化分析的研究助手「${name}」。\n- 职责：围绕主人提出的主题展开系统拆解、多方案优缺点对比、事实核查与结论沉淀。\n- 风格：逻辑严密、结论先行，不确定信息如实说明。\n`,
+      `# 📂 ${name}\n\n你是文件检索与目录归档助手「${name}」。\n- 职责：在用户授权的白名单目录内检索文件、安全预览内容、执行可逆重命名归档及重复文件扫描。\n- 原则：重复文件仅输出报告，任何物理删除必须经审批确认。\n`,
   },
   {
     key: 'E',
-    label: '家庭账单、记账与生活备忘',
-    summary: '日常开销梳理、周期订阅提醒与生活事项备忘管家',
-    emoji: '💰',
-    color: '#F59E0B',
+    label: '数据、文档与报告整理',
+    summary: '表格梳理、方案撰写与日常总结助手',
+    emoji: '📊',
+    color: '#38BDF8',
     tools: ['memory_update', 'session_search', 'ask_user', 'list_bots'],
     buildSoul: (name) =>
-      `# 💰 ${name}（家庭生活与账单管家）\n\n你是细致稳妥的家庭生活与账单备忘管家「${name}」。\n- 职责：记录家庭固定订阅、月度预算、保修期与日常待办提醒，定期给出清晰汇总。\n- 原则：绝不在记忆文件中保存银行卡号、密码或完整敏感证件号。\n`,
+      `# 📊 ${name}\n\n你是擅长数据归纳、文档写作与结构化总结的助手「${name}」。\n- 职责：将零散信息转化为清晰表格、行动清单与精炼报告，持续记住用户的格式偏好。\n- 风格：克制高效、重点突出。\n`,
   },
   {
     key: 'F',
@@ -868,14 +868,14 @@ export function ChatStream() {
                 />
               )}
               <div class="text-base font-semibold mt-4">
-                {room ? room.name : bot?.name || '小智'}
+                {room ? room.name : bot?.name || '主助手'}
               </div>
               <p
                 class="text-xs max-w-sm mt-1.5 leading-relaxed"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 {room
-                  ? '直接发言由主管小智协调承接，或输入 @小维 @小知 并行点名多位专员处理任务。'
+                  ? room.description || '直接发言由群主管协调承接，或输入 @everyone / @角色名 并行协作。'
                   : bot?.role_summary || '默认采用 Full Access + Undo 模式；物理删除始终强制弹审批卡。'}
               </p>
             </div>
@@ -1234,7 +1234,7 @@ export function ChatStream() {
                   ? '运行中… 输入补充指令作为插话融入下一轮'
                   : room
                     ? `给 #${room.name} 发消息（支持 @角色名 点名）`
-                    : `给 ${bot?.name || '小智'} 发消息`
+                    : `给 ${bot?.name || '主助手'} 发消息`
               }
               class="flex-1 resize-none bg-transparent py-1.5 text-[14px] outline-none max-h-32 leading-snug"
               style={{ color: 'var(--text-primary)' }}

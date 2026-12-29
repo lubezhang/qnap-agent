@@ -189,10 +189,8 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
-    seed_defaults(conn)?;
-
     if current < 2 {
-        // Grant `create_bot` to builtin Chief of Staff (`xiaozhi`) on existing installations
+        // Grant `create_bot` to primary assistant (`xiaozhi`) on existing installations
         if let Ok(raw_tools) = conn.query_row(
             "SELECT allowed_tools_json FROM bots WHERE id = 'xiaozhi'",
             [],
@@ -215,6 +213,57 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 3 {
+        // Schema v3: OpenMausBot-style custom grouping (`group_name` on bots/rooms + `bot_groups` setting)
+        // and removal of hardcoded business-coupled role constraints.
+        let _ = conn.execute("ALTER TABLE bots ADD COLUMN group_name TEXT", []);
+        let _ = conn.execute("ALTER TABLE rooms ADD COLUMN group_name TEXT", []);
+
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('bot_groups', '[]', ?1)",
+            params![now],
+        )?;
+
+        // Unlock legacy secondary seeded bots so users can freely edit, group, archive, or delete them
+        conn.execute(
+            "UPDATE bots SET builtin = 0, updated_at = ?1 WHERE id != 'xiaozhi' AND builtin = 1",
+            params![now],
+        )?;
+
+        // Migrate untouched legacy default room name '家庭中枢' -> 'Everyone'
+        conn.execute(
+            "UPDATE rooms
+             SET name = 'Everyone',
+                 description = '全员协作群聊，可 @everyone 或 @任意角色 并行协作',
+                 updated_at = ?1
+             WHERE id = 'family-hub' AND name = '家庭中枢'",
+            params![now],
+        )?;
+        conn.execute(
+            "UPDATE threads
+             SET title = '#Everyone', updated_at = ?1
+             WHERE id = 'thread-room-family-hub' AND title = '#家庭中枢'",
+            params![now],
+        )?;
+
+        // Migrate untouched legacy primary assistant summary to generic wording
+        conn.execute(
+            "UPDATE bots
+             SET role_summary = '通用主助手与协作协调官，擅长日常问答、任务规划、创建自定义机器人与长期记忆管理。',
+                 updated_at = ?1
+             WHERE id = 'xiaozhi' AND role_summary LIKE '%家庭群总协调%'",
+            params![now],
+        )?;
+
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            params![now],
+        )?;
+    }
+
+    seed_defaults(conn)?;
+
     Ok(())
 }
 
@@ -230,82 +279,58 @@ fn seed_defaults(conn: &Connection) -> Result<()> {
         "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('theme', '\"midnight\"', ?1)",
         params![now],
     )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('bot_groups', '[]', ?1)",
+        params![now],
+    )?;
 
-    // Seed builtin bots: 🧭 小智, 🛠️ 小维, 📂 小知
-    let builtin_bots = [
-        (
+    // Seed only the single generic primary assistant (OpenMausBot-style); all other bots are user-defined.
+    conn.execute(
+        "INSERT OR IGNORE INTO bots
+            (id, name, emoji, color, role_summary, provider_id, model, approval_mode,
+             allowed_tools_json, allowed_roots_json, memory_grants_json,
+             pinned, hidden, builtin, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, 'full', ?6, ?7, ?8, 1, 0, 1, ?9, ?9)",
+        params![
             "xiaozhi",
-            "小智",
-            "🧭",
-            "#38BDF8",
-            "日常私人助理与家庭群总协调（Chief of Staff），擅长通用问答、任务规划、新建自定义专职角色与偏好记录。",
-            r#"["list_bots","create_bot","memory_update","session_search","ask_user"]"#,
-            r#"[]"#,
-            r#"[{"peer_bot_id":"xiaowei","categories":["hardware","storage","system"]},{"peer_bot_id":"xiaozhi_fs","categories":["files","storage"]}]"#,
-        ),
-        (
-            "xiaowei",
-            "小维",
-            "🛠️",
-            "#F59E0B",
-            "QNAP NAS 运维巡检专员，负责 CPU/负载/内存/卷空间、硬盘温度 SMART 与已装 QPKG 诊断。",
-            r#"["nas_health","qpkg_inspect","memory_update","session_search","ask_user"]"#,
+            "QnapAgent",
+            "🤖",
+            "#14B89A",
+            "通用主助手与协作协调官，擅长日常问答、任务规划、创建自定义机器人与长期记忆管理。",
+            r#"["list_bots","create_bot","memory_update","session_search","ask_user","nas_health","qpkg_inspect","fs_list_search","fs_read_preview","fs_organize_move","fs_dedup_scan","fs_delete"]"#,
             r#"[]"#,
             r#"[]"#,
-        ),
-        (
-            "xiaozhi_fs",
-            "小知",
-            "📂",
-            "#10B981",
-            "白名单共享目录治理专员，负责目录检索、安全脱敏预览、可逆批量重命名归档、重复文件报告与审批删除。",
-            r#"["fs_list_search","fs_read_preview","fs_organize_move","fs_dedup_scan","fs_delete","memory_update","session_search","ask_user"]"#,
-            r#"[]"#,
-            r#"[{"peer_bot_id":"xiaowei","categories":["storage"]}]"#,
-        ),
-    ];
+            now,
+        ],
+    )?;
 
-    for (id, name, emoji, color, summary, tools, roots, grants) in builtin_bots {
-        conn.execute(
-            "INSERT OR IGNORE INTO bots
-                (id, name, emoji, color, role_summary, provider_id, model, approval_mode,
-                 allowed_tools_json, allowed_roots_json, memory_grants_json,
-                 pinned, hidden, builtin, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, 'full', ?6, ?7, ?8, 1, 0, 1, ?9, ?9)",
-            params![id, name, emoji, color, summary, tools, roots, grants, now],
-        )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO threads
+            (id, kind, bot_id, room_id, title, is_main, pinned, archived,
+             provider_override, model_override, approval_override, created_at, updated_at)
+         VALUES ('thread-main-xiaozhi', 'direct', 'xiaozhi', NULL, '主会话', 1, 1, 0, NULL, NULL, NULL, ?1, ?1)",
+        params![now],
+    )?;
 
-        let main_thread_id = format!("thread-main-{id}");
-        conn.execute(
-            "INSERT OR IGNORE INTO threads
-                (id, kind, bot_id, room_id, title, is_main, pinned, archived,
-                 provider_override, model_override, approval_override, created_at, updated_at)
-             VALUES (?1, 'direct', ?2, NULL, ?3, 1, 1, 0, NULL, NULL, NULL, ?4, ?4)",
-            params![main_thread_id, id, format!("与{name}的主会话"), now],
-        )?;
-    }
-
-    // Seed default room: #家庭中枢
+    // Seed default Everyone room (generic all-hands collaboration room)
     let hub_thread_id = "thread-room-family-hub";
     conn.execute(
         "INSERT OR IGNORE INTO threads
             (id, kind, bot_id, room_id, title, is_main, pinned, archived,
              provider_override, model_override, approval_override, created_at, updated_at)
-         VALUES (?1, 'room', NULL, 'family-hub', '#家庭中枢', 1, 1, 0, NULL, NULL, NULL, ?2, ?2)",
+         VALUES (?1, 'room', NULL, 'family-hub', '#Everyone', 1, 1, 0, NULL, NULL, NULL, ?2, ?2)",
         params![hub_thread_id, now],
     )?;
     conn.execute(
         "INSERT OR IGNORE INTO rooms
             (id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at)
-         VALUES ('family-hub', '家庭中枢', '默认多角色协作群聊，可 @小智 @小维 @小知 并行处理任务', 'xiaozhi', 'lead', ?1, ?2, ?2)",
+         VALUES ('family-hub', 'Everyone', '全员协作群聊，可 @everyone 或 @任意角色 并行协作', 'xiaozhi', 'lead', ?1, ?2, ?2)",
         params![hub_thread_id, now],
     )?;
-    for member in ["xiaozhi", "xiaowei", "xiaozhi_fs"] {
-        conn.execute(
-            "INSERT OR IGNORE INTO room_members (room_id, bot_id) VALUES ('family-hub', ?1)",
-            params![member],
-        )?;
-    }
+    conn.execute(
+        "INSERT OR IGNORE INTO room_members (room_id, bot_id) VALUES ('family-hub', 'xiaozhi')",
+        [],
+    )?;
 
     Ok(())
 }

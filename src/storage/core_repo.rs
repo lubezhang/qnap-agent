@@ -1,6 +1,7 @@
 use crate::contracts::{
-    ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotProfile, MemoryGrant, ProviderKind,
-    ProviderRecord, Room, RoutingMode, Thread, ThreadKind, TurnEvidence, UndoAction, UndoEntry,
+    ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotGroup, BotProfile, MemoryGrant,
+    ProviderKind, ProviderRecord, Room, RoutingMode, Thread, ThreadKind, TurnEvidence, UndoAction,
+    UndoEntry,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -152,6 +153,7 @@ fn map_bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
         builtin: r.get::<_, i64>(13)? != 0,
         created_at: parse_dt(&r.get::<_, String>(14)?),
         updated_at: parse_dt(&r.get::<_, String>(15)?),
+        group_name: r.get(16)?,
     })
 }
 
@@ -159,7 +161,7 @@ pub fn list_bots(conn: &Connection) -> Result<Vec<BotProfile>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, emoji, color, role_summary, provider_id, model, approval_mode,
                 allowed_tools_json, allowed_roots_json, memory_grants_json,
-                pinned, hidden, builtin, created_at, updated_at
+                pinned, hidden, builtin, created_at, updated_at, group_name
          FROM bots ORDER BY pinned DESC, builtin DESC, created_at ASC",
     )?;
     let rows = stmt.query_map([], map_bot_row)?;
@@ -174,7 +176,7 @@ pub fn get_bot(conn: &Connection, id: &str) -> Result<Option<BotProfile>> {
     conn.query_row(
         "SELECT id, name, emoji, color, role_summary, provider_id, model, approval_mode,
                 allowed_tools_json, allowed_roots_json, memory_grants_json,
-                pinned, hidden, builtin, created_at, updated_at
+                pinned, hidden, builtin, created_at, updated_at, group_name
          FROM bots WHERE id = ?1",
         params![id],
         map_bot_row,
@@ -188,8 +190,8 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
         "INSERT INTO bots
             (id, name, emoji, color, role_summary, provider_id, model, approval_mode,
              allowed_tools_json, allowed_roots_json, memory_grants_json,
-             pinned, hidden, builtin, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             pinned, hidden, builtin, created_at, updated_at, group_name)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             emoji = excluded.emoji,
@@ -203,6 +205,7 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
             memory_grants_json = excluded.memory_grants_json,
             pinned = excluded.pinned,
             hidden = excluded.hidden,
+            group_name = excluded.group_name,
             updated_at = excluded.updated_at",
         params![
             bot.id,
@@ -221,6 +224,7 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
             if bot.builtin { 1 } else { 0 },
             bot.created_at.to_rfc3339(),
             bot.updated_at.to_rfc3339(),
+            bot.group_name,
         ],
     )?;
     Ok(())
@@ -230,8 +234,8 @@ pub fn delete_bot(conn: &Connection, id: &str) -> Result<bool> {
     let Some(bot) = get_bot(conn, id)? else {
         return Ok(false);
     };
-    if bot.builtin {
-        bail!("内置角色不可删除，可选择隐藏");
+    if bot.id == "xiaozhi" || bot.builtin {
+        bail!("主助手不可删除，但可自由修改名称、指令与权限");
     }
     let lead_room: Option<String> = conn
         .query_row(
@@ -252,6 +256,155 @@ pub fn delete_bot(conn: &Connection, id: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
+// --- Custom Bot Groups (OpenMausBot-style folders) ---
+
+pub fn list_bot_groups(conn: &Connection) -> Result<Vec<BotGroup>> {
+    let val = get_setting(conn, "bot_groups")?;
+    let mut groups: Vec<BotGroup> = val
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT group_name FROM (
+            SELECT group_name FROM bots WHERE group_name IS NOT NULL AND TRIM(group_name) != ''
+            UNION
+            SELECT group_name FROM rooms WHERE group_name IS NOT NULL AND TRIM(group_name) != ''
+         )",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for r in rows {
+        let name = r?;
+        if !groups.iter().any(|g| g.name == name) {
+            groups.push(BotGroup { name, color: None });
+        }
+    }
+    Ok(groups)
+}
+
+pub fn save_bot_groups(conn: &Connection, groups: &[BotGroup]) -> Result<()> {
+    set_setting(conn, "bot_groups", &serde_json::to_value(groups)?)
+}
+
+pub fn ensure_bot_group_exists(conn: &Connection, name: &str) -> Result<Vec<BotGroup>> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return list_bot_groups(conn);
+    }
+    let mut groups = list_bot_groups(conn)?;
+    if !groups.iter().any(|g| g.name.eq_ignore_ascii_case(trimmed)) {
+        groups.push(BotGroup {
+            name: trimmed.to_string(),
+            color: None,
+        });
+        save_bot_groups(conn, &groups)?;
+    }
+    Ok(groups)
+}
+
+pub fn create_bot_group(conn: &Connection, name: &str, color: Option<String>) -> Result<Vec<BotGroup>> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        bail!("分组名称不能为空");
+    }
+    if trimmed.chars().count() > 40 {
+        bail!("分组名称不能超过 40 个字符");
+    }
+    let mut groups = list_bot_groups(conn)?;
+    if groups.iter().any(|g| g.name.eq_ignore_ascii_case(trimmed)) {
+        bail!("已存在同名分组「{trimmed}」");
+    }
+    groups.push(BotGroup {
+        name: trimmed.to_string(),
+        color: color.filter(|c| !c.trim().is_empty()),
+    });
+    save_bot_groups(conn, &groups)?;
+    Ok(groups)
+}
+
+pub fn update_bot_group(
+    conn: &Connection,
+    old_name: &str,
+    new_name: Option<String>,
+    color: Option<Option<String>>,
+) -> Result<Vec<BotGroup>> {
+    let mut groups = list_bot_groups(conn)?;
+    let Some(idx) = groups.iter().position(|g| g.name == old_name) else {
+        bail!("未找到分组「{old_name}」");
+    };
+    let mut renamed_to: Option<String> = None;
+    if let Some(raw_new) = new_name {
+        let trimmed = raw_new.trim();
+        if trimmed.is_empty() {
+            bail!("分组名称不能为空");
+        }
+        if trimmed.chars().count() > 40 {
+            bail!("分组名称不能超过 40 个字符");
+        }
+        if trimmed != old_name
+            && groups
+                .iter()
+                .enumerate()
+                .any(|(i, g)| i != idx && g.name.eq_ignore_ascii_case(trimmed))
+        {
+            bail!("已存在同名分组「{trimmed}」");
+        }
+        if trimmed != old_name {
+            groups[idx].name = trimmed.to_string();
+            renamed_to = Some(trimmed.to_string());
+        }
+    }
+    if let Some(c) = color {
+        groups[idx].color = c.filter(|s| !s.trim().is_empty());
+    }
+    save_bot_groups(conn, &groups)?;
+    if let Some(next_name) = renamed_to {
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE bots SET group_name = ?1, updated_at = ?2 WHERE group_name = ?3",
+            params![next_name, now, old_name],
+        )?;
+        conn.execute(
+            "UPDATE rooms SET group_name = ?1, updated_at = ?2 WHERE group_name = ?3",
+            params![next_name, now, old_name],
+        )?;
+    }
+    Ok(groups)
+}
+
+pub fn delete_bot_group(conn: &Connection, name: &str) -> Result<Vec<BotGroup>> {
+    let mut groups = list_bot_groups(conn)?;
+    groups.retain(|g| g.name != name);
+    save_bot_groups(conn, &groups)?;
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE bots SET group_name = NULL, updated_at = ?1 WHERE group_name = ?2",
+        params![now, name],
+    )?;
+    conn.execute(
+        "UPDATE rooms SET group_name = NULL, updated_at = ?1 WHERE group_name = ?2",
+        params![now, name],
+    )?;
+    Ok(groups)
+}
+
+pub fn reorder_bot_groups(conn: &Connection, order: &[String]) -> Result<Vec<BotGroup>> {
+    let current = list_bot_groups(conn)?;
+    let mut next: Vec<BotGroup> = Vec::with_capacity(current.len());
+    for name in order {
+        if let Some(g) = current.iter().find(|item| &item.name == name)
+            && !next.iter().any(|item| item.name == g.name)
+        {
+            next.push(g.clone());
+        }
+    }
+    for g in current {
+        if !next.iter().any(|item| item.name == g.name) {
+            next.push(g);
+        }
+    }
+    save_bot_groups(conn, &next)?;
+    Ok(next)
+}
+
 pub fn add_room_member(conn: &Connection, room_id: &str, bot_id: &str) -> Result<bool> {
     let exists: Option<String> = conn
         .query_row("SELECT id FROM rooms WHERE id = ?1", params![room_id], |r| r.get(0))
@@ -270,7 +423,7 @@ pub fn add_room_member(conn: &Connection, room_id: &str, bot_id: &str) -> Result
 
 pub fn list_rooms(conn: &Connection) -> Result<Vec<Room>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at
+        "SELECT id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at, group_name
          FROM rooms ORDER BY created_at ASC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -284,6 +437,7 @@ pub fn list_rooms(conn: &Connection) -> Result<Vec<Room>> {
             thread_id: r.get(5)?,
             created_at: parse_dt(&r.get::<_, String>(6)?),
             updated_at: parse_dt(&r.get::<_, String>(7)?),
+            group_name: r.get(8)?,
         })
     })?;
     let mut rooms = Vec::new();
@@ -311,13 +465,14 @@ pub fn upsert_room(conn: &Connection, room: &Room) -> Result<()> {
         bail!("主管 Bot 必须在群聊成员列表内");
     }
     conn.execute(
-        "INSERT INTO rooms (id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO rooms (id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at, group_name)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             description = excluded.description,
             lead_bot_id = excluded.lead_bot_id,
             routing_mode = excluded.routing_mode,
+            group_name = excluded.group_name,
             updated_at = excluded.updated_at",
         params![
             room.id,
@@ -328,6 +483,7 @@ pub fn upsert_room(conn: &Connection, room: &Room) -> Result<()> {
             room.thread_id,
             room.created_at.to_rfc3339(),
             room.updated_at.to_rfc3339(),
+            room.group_name,
         ],
     )?;
     conn.execute("DELETE FROM room_members WHERE room_id = ?1", params![room.id])?;
@@ -342,7 +498,7 @@ pub fn upsert_room(conn: &Connection, room: &Room) -> Result<()> {
 
 pub fn delete_room(conn: &Connection, id: &str) -> Result<bool> {
     if id == "family-hub" {
-        bail!("默认 #家庭中枢 群聊室不可删除");
+        bail!("默认 Everyone 全员群聊室不可删除");
     }
     let n = conn.execute("DELETE FROM rooms WHERE id = ?1", params![id])?;
     Ok(n > 0)

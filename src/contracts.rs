@@ -73,12 +73,21 @@ pub struct MemoryGrant {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotGroup {
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotProfile {
     pub id: String,
     pub name: String,
     pub emoji: String,
     pub color: String,
     pub role_summary: String,
+    #[serde(default)]
+    pub group_name: Option<String>,
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub approval_mode: ApprovalMode,
@@ -123,6 +132,8 @@ pub struct Room {
     pub id: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub group_name: Option<String>,
     pub lead_bot_id: String,
     pub routing_mode: RoutingMode,
     pub member_bot_ids: Vec<String>,

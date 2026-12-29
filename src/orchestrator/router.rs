@@ -58,6 +58,15 @@ pub fn route_room_message(room: &Room, members: &[BotProfile], text: &str) -> Ro
 
         for raw in mentions {
             let lower = raw.to_lowercase();
+            // `@everyone` / `@all` / `@所有人` dispatches all room members in parallel
+            if matches!(lower.as_str(), "everyone" | "all" | "所有人" | "全员") {
+                for m in members {
+                    if seen.insert(m.id.clone()) {
+                        target_ids.push(m.id.clone());
+                    }
+                }
+                continue;
+            }
             let exact: Vec<&BotProfile> = members
                 .iter()
                 .filter(|b| b.name.to_lowercase() == lower || b.id.to_lowercase() == lower)
@@ -125,6 +134,7 @@ mod tests {
             emoji: "🤖".into(),
             color: "#38BDF8".into(),
             role_summary: "".into(),
+            group_name: None,
             provider_id: None,
             model: None,
             approval_mode: ApprovalMode::Full,
@@ -142,8 +152,9 @@ mod tests {
     fn mk_room(mode: RoutingMode) -> Room {
         Room {
             id: "family-hub".into(),
-            name: "家庭中枢".into(),
+            name: "Everyone".into(),
             description: "".into(),
+            group_name: None,
             lead_bot_id: "xiaozhi".into(),
             routing_mode: mode,
             member_bot_ids: vec!["xiaozhi".into(), "xiaowei".into(), "xiaozhi_fs".into()],

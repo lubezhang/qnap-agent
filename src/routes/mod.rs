@@ -67,6 +67,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{bot_id}", patch(handlers::patch_bot).delete(handlers::delete_bot))
         .route("/api/bots/{bot_id}/duplicate", post(handlers::duplicate_bot))
         .route("/api/bots/{bot_id}/threads", post(handlers::create_bot_thread))
+        // Custom Groups (OpenMausBot-style folders)
+        .route("/api/groups", get(handlers::list_groups).post(handlers::create_group))
+        .route("/api/groups/order", put(handlers::reorder_groups))
+        .route("/api/groups/{name}", patch(handlers::update_group).delete(handlers::delete_group))
         // Rooms
         .route("/api/rooms", get(handlers::list_rooms).post(handlers::create_room))
         .route("/api/rooms/{room_id}", patch(handlers::patch_room).delete(handlers::delete_room))
@@ -96,6 +100,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/update/config", put(handlers::put_update_config))
         .route("/api/update/check", post(handlers::check_update))
         .route("/api/update/install", post(handlers::install_update))
+        .route("/api/update/cancel", post(handlers::cancel_update))
         .route(
             "/api/update/upload",
             post(handlers::upload_update)

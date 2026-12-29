@@ -60,6 +60,7 @@ pub struct CreateBotParams {
     pub emoji: Option<String>,
     pub color: Option<String>,
     pub role_summary: Option<String>,
+    pub group_name: Option<String>,
     pub soul_md: Option<String>,
     pub provider_id: Option<String>,
     pub model: Option<String>,
@@ -204,20 +205,30 @@ pub fn create_bot_flow(
         requested_tools
     };
 
-    // Validate target rooms to join
-    let join_room_ids = dedup_preserve(params.join_room_ids);
-    if !join_room_ids.is_empty() {
-        let rooms = storage
-            .with_core_read(core_repo::list_rooms)
-            .map_err(|e| BotCreateError::Internal(e.to_string()))?;
-        for rid in &join_room_ids {
-            if !rooms.iter().any(|r| &r.id == rid) {
-                return Err(BotCreateError::BadRequest(format!(
-                    "未找到指定群聊室 `{rid}`"
-                )));
-            }
+    // Validate target rooms to join and automatically include default Everyone room (`family-hub`)
+    let mut join_room_ids = dedup_preserve(params.join_room_ids);
+    let existing_rooms = storage
+        .with_core_read(core_repo::list_rooms)
+        .map_err(|e| BotCreateError::Internal(e.to_string()))?;
+    for rid in &join_room_ids {
+        if !existing_rooms.iter().any(|r| &r.id == rid) {
+            return Err(BotCreateError::BadRequest(format!(
+                "未找到指定群聊室 `{rid}`"
+            )));
         }
     }
+    if existing_rooms.iter().any(|r| r.id == "family-hub")
+        && !join_room_ids.iter().any(|r| r == "family-hub")
+    {
+        join_room_ids.push("family-hub".to_string());
+    }
+
+    let group_name = params
+        .group_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let id = format!("bot-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let now = Utc::now();
@@ -227,6 +238,7 @@ pub fn create_bot_flow(
         emoji: emoji.clone(),
         color,
         role_summary: role_summary.clone(),
+        group_name: group_name.clone(),
         provider_id,
         model,
         approval_mode: params.approval_mode.unwrap_or(ApprovalMode::Full),
@@ -264,7 +276,7 @@ pub fn create_bot_flow(
     {
         Some(custom) => format!("{custom}\n"),
         None => format!(
-            "# {emoji} {name}\n\n你是 QnapAgent 家庭中枢的专职角色「{name}」。\n- 职责：{role_summary}\n- 风格：使用简体中文，清晰克制、先给结论再展开细节。\n- 原则：严格遵守安全底线与透明记忆规则，不确定时先使用 `ask_user` 向主人确认。\n"
+            "# {emoji} {name}\n\n你是用户的自定义 AI 助手「{name}」。\n- 职责：{role_summary}\n- 风格：使用简体中文，清晰克制、先给结论再展开细节。\n- 原则：严格遵守安全底线与透明记忆规则，不确定时先使用 `ask_user` 向用户确认。\n"
         ),
     };
 
@@ -290,6 +302,9 @@ pub fn create_bot_flow(
     );
     storage
         .with_core_write(|c| {
+            if let Some(ref g) = group_name {
+                core_repo::ensure_bot_group_exists(c, g)?;
+            }
             core_repo::upsert_bot(c, &bot)?;
             core_repo::upsert_thread(c, &main_thread)?;
             for rid in &join_room_ids {
@@ -408,6 +423,7 @@ pub fn duplicate_bot_flow(
             emoji: Some(source.emoji),
             color: Some(source.color),
             role_summary: Some(source.role_summary),
+            group_name: source.group_name,
             soul_md,
             provider_id: source.provider_id,
             model: source.model,

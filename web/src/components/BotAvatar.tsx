@@ -1,3 +1,5 @@
+import { useRef } from 'preact/hooks';
+
 interface BotAvatarProps {
   emoji?: string;
   color?: string;
@@ -8,20 +10,21 @@ interface BotAvatarProps {
 }
 
 const SIZE_MAP = {
-  xs: { box: 22, emoji: 'text-[11px]', crown: 11 },
-  sm: { box: 28, emoji: 'text-xs', crown: 12 },
-  md: { box: 34, emoji: 'text-sm', crown: 14 },
-  lg: { box: 46, emoji: 'text-lg', crown: 16 },
-  xl: { box: 56, emoji: 'text-xl', crown: 18 },
+  xs: { box: 22, crown: 11 },
+  sm: { box: 28, crown: 12 },
+  md: { box: 34, crown: 14 },
+  lg: { box: 46, crown: 16 },
+  xl: { box: 56, crown: 18 },
 };
+
+let avatarUidCounter = 0;
 
 /**
  * OpenMausBot-inspired faceted geometric mascot avatar.
- * Renders a sleek rounded triangular prism tinted by each bot's signature color,
- * with metallic chrome treatment for the Chief of Staff hero and optional crown badge.
+ * Uses standard SVG kebab-case attributes (`stop-color`, `stop-opacity`) for Preact
+ * compatibility and unique gradient IDs so multiple avatars never collide or fall back to black.
  */
 export function BotAvatar({
-  emoji = '🤖',
   color = '#14B89A',
   size = 'md',
   isChief = false,
@@ -29,6 +32,11 @@ export function BotAvatar({
   showCrown = false,
 }: BotAvatarProps) {
   const dim = SIZE_MAP[size];
+  const uidRef = useRef<number | null>(null);
+  if (uidRef.current === null) {
+    avatarUidCounter += 1;
+    uidRef.current = avatarUidCounter;
+  }
 
   if (isRoom) {
     return (
@@ -59,7 +67,9 @@ export function BotAvatar({
     );
   }
 
-  const gradId = `maus-${isChief ? 'chief' : color.replace(/[^a-zA-Z0-9]/g, '')}-${size}`;
+  const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : '#14B89A';
+  const gradId = `maus-grad-${uidRef.current}`;
+  const sheenId = `maus-sheen-${uidRef.current}`;
 
   return (
     <span
@@ -75,50 +85,59 @@ export function BotAvatar({
       >
         <defs>
           {isChief ? (
-            <linearGradient id={gradId} x1="8" y1="4" x2="40" y2="44" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#E4E4E9" />
-              <stop offset="48%" stopColor="#8A8A96" />
-              <stop offset="100%" stopColor="#3B3B42" />
+            <linearGradient id={gradId} x1="6" y1="4" x2="42" y2="44" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#F1F1F5" />
+              <stop offset="45%" stop-color="#9A9AA8" />
+              <stop offset="100%" stop-color="#484852" />
             </linearGradient>
           ) : (
             <linearGradient id={gradId} x1="6" y1="4" x2="42" y2="44" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor={color} stopOpacity="1" />
-              <stop offset="100%" stopColor={color} stopOpacity="0.68" />
+              <stop offset="0%" stop-color={safeColor} stop-opacity="1" />
+              <stop offset="100%" stop-color={safeColor} stop-opacity="0.72" />
             </linearGradient>
           )}
+          <linearGradient id={sheenId} x1="10" y1="6" x2="36" y2="28" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34" />
+            <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+          </linearGradient>
         </defs>
         {/* Rounded faceted triangular mascot silhouette */}
         <path
           d="M15.4 6.8C12.8 5.2 9.5 7.1 9.5 10.2V37.8C9.5 40.9 12.8 42.8 15.4 41.2L39.6 27.4C42.2 25.9 42.2 22.1 39.6 20.6L15.4 6.8Z"
           fill={`url(#${gradId})`}
         />
-        {/* Subtle inner specular ridge */}
+        {/* Soft specular top facet */}
+        <path
+          d="M15.4 6.8C12.8 5.2 9.5 7.1 9.5 10.2V24L39.6 20.6L15.4 6.8Z"
+          fill={`url(#${sheenId})`}
+        />
+        {/* Crisp edge highlight */}
         <path
           d="M13.5 10.8C13.5 9.6 14.8 8.9 15.8 9.5L35.4 20.7C36.3 21.2 36.3 22.5 35.4 23L15.8 34.2"
-          stroke="rgba(255,255,255,0.22)"
-          strokeWidth="1.5"
-          strokeLinecap="round"
+          stroke="rgba(255,255,255,0.28)"
+          stroke-width="1.4"
+          stroke-linecap="round"
         />
-        {/* Cute minimalist two-dot eyes on larger emblems when no emoji override needed */}
-        {!isChief && size !== 'xs' && (
+        {/* Minimalist expressive two-dot eyes */}
+        {size !== 'xs' && (
           <>
-            <circle cx="20.5" cy="21.5" r="1.5" fill="rgba(10,12,14,0.68)" />
-            <circle cx="26.5" cy="23.5" r="1.5" fill="rgba(10,12,14,0.68)" />
+            <ellipse
+              cx={isChief ? 21 : 20.2}
+              cy={isChief ? 21.5 : 21.2}
+              rx="1.55"
+              ry="2.2"
+              fill="rgba(14,16,20,0.78)"
+            />
+            <ellipse
+              cx={isChief ? 27 : 26.2}
+              cy={isChief ? 23.2 : 23}
+              rx="1.55"
+              ry="2.2"
+              fill="rgba(14,16,20,0.78)"
+            />
           </>
         )}
       </svg>
-
-      {/* Subtle floating emoji badge at top-left for small/medium, or subtle overlay */}
-      {size !== 'xs' && (
-        <span
-          class={`absolute -bottom-0.5 -left-0.5 leading-none pointer-events-none ${
-            size === 'xl' ? 'text-sm' : size === 'lg' ? 'text-xs' : 'text-[10px]'
-          }`}
-          style={{ filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.65))' }}
-        >
-          {emoji}
-        </span>
-      )}
 
       {showCrown && (
         <span

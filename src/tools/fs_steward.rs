@@ -519,6 +519,7 @@ mod tests {
             emoji: "📂".into(),
             color: "#10B981".into(),
             role_summary: "".into(),
+            group_name: None,
             provider_id: None,
             model: None,
             approval_mode: ApprovalMode::Full,

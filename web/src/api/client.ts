@@ -154,6 +154,7 @@ export const api = {
   createRoom: (input: {
     name: string;
     description?: string;
+    group_name?: string;
     lead_bot_id: string;
     routing_mode: RoutingMode;
     member_bot_ids: string[];
@@ -169,6 +170,31 @@ export const api = {
     }),
   deleteRoom: (roomId: string) =>
     request<{ deleted: boolean }>(`/api/rooms/${encodeURIComponent(roomId)}`, { method: 'DELETE' }),
+
+  listGroups: () => request<import('../types').BotGroup[]>('/api/groups'),
+  createGroup: (name: string, color?: string) =>
+    request<{ groups: import('../types').BotGroup[] }>('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name, color }),
+    }),
+  updateGroup: (oldName: string, patch: { name?: string; color?: string | null }) =>
+    request<{ groups: import('../types').BotGroup[] }>(
+      `/api/groups/${encodeURIComponent(oldName)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ),
+  deleteGroup: (name: string) =>
+    request<{ groups: import('../types').BotGroup[] }>(
+      `/api/groups/${encodeURIComponent(name)}`,
+      { method: 'DELETE' },
+    ),
+  reorderGroups: (order: string[]) =>
+    request<{ groups: import('../types').BotGroup[] }>('/api/groups/order', {
+      method: 'PUT',
+      body: JSON.stringify({ order }),
+    }),
 
   createThread: (botId: string, title?: string) =>
     request<Thread>(`/api/bots/${encodeURIComponent(botId)}/threads`, {
@@ -249,10 +275,14 @@ export const api = {
       body: JSON.stringify(input),
     }),
   checkUpdate: () => request<UpdateStatus>('/api/update/check', { method: 'POST' }),
-  installUpdate: (force = false) =>
+  installUpdate: (force = false, background = true) =>
     request<UpdateStatus>('/api/update/install', {
       method: 'POST',
-      body: JSON.stringify({ force }),
+      body: JSON.stringify({ force, background }),
+    }),
+  cancelUpdate: () =>
+    request<UpdateStatus>('/api/update/cancel', {
+      method: 'POST',
     }),
   uploadUpdatePackage: (
     file: File,
