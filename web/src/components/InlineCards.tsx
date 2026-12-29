@@ -188,7 +188,7 @@ export function ApprovalOrQuestionCard({ msg }: { msg: MessageRecord }) {
             onClick={() => submitDecision('deny')}
             class="px-3 py-1.5 rounded-lg text-xs border cursor-pointer"
             style={{
-              background: 'var(--bg-panel)',
+              background: 'var(--bg-modal)',
               borderColor: 'var(--border-strong)',
               color: 'var(--text-primary)',
             }}
@@ -208,8 +208,8 @@ export function ApprovalOrQuestionCard({ msg }: { msg: MessageRecord }) {
                   onClick={() => toggleOpt(opt.id)}
                   class="px-3 py-1.5 rounded-lg text-xs border cursor-pointer text-left"
                   style={{
-                    background: active ? 'var(--accent)' : 'var(--bg-panel)',
-                    color: active ? '#0b1120' : 'var(--text-primary)',
+                    background: active ? 'var(--accent)' : 'var(--bg-modal)',
+                    color: active ? 'var(--accent-contrast)' : 'var(--text-primary)',
                     borderColor: active ? 'var(--accent)' : 'var(--border-strong)',
                   }}
                 >
@@ -237,7 +237,7 @@ export function ApprovalOrQuestionCard({ msg }: { msg: MessageRecord }) {
               disabled={busy || (selected.length === 0 && !freeText.trim())}
               onClick={() => submitDecision('answer')}
               class="px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-40"
-              style={{ background: 'var(--accent)', color: '#0b1120' }}
+              style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
             >
               确认提交
             </button>

@@ -277,7 +277,7 @@ export function SettingsModal() {
     >
       <div
         class="w-full max-w-2xl max-h-[86vh] flex flex-col rounded-2xl border shadow-2xl overflow-hidden"
-        style={{ background: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+        style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div class="px-5 py-3.5 border-b flex items-center justify-between" style={{ borderColor: 'var(--border-subtle)' }}>
@@ -383,7 +383,7 @@ export function SettingsModal() {
                   <button
                     type="submit"
                     class="px-4 py-1.5 rounded-lg font-medium cursor-pointer"
-                    style={{ background: 'var(--accent)', color: '#0b1120' }}
+                    style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
                   >
                     保存
                   </button>
@@ -460,7 +460,7 @@ export function SettingsModal() {
                 <button
                   type="submit"
                   class="px-4 py-1.5 rounded-lg font-medium cursor-pointer"
-                  style={{ background: 'var(--accent)', color: '#0b1120' }}
+                  style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
                 >
                   添加目录
                 </button>
@@ -623,7 +623,7 @@ export function SettingsModal() {
                         disabled={updRunning}
                         onClick={onInstallUpdate}
                         class="px-3.5 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
-                        style={{ background: 'var(--accent)', color: '#0b1120' }}
+                        style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
                       >
                         {upd.can_self_install ? `一键更新至 v${upd.latest.version}` : '下载并校验 QPKG'}
                       </button>
@@ -705,7 +705,7 @@ export function SettingsModal() {
                 {upd?.latest && (
                   <div
                     class="p-3 rounded-lg border space-y-1.5"
-                    style={{ background: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+                    style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-subtle)' }}
                   >
                     <div class="flex flex-wrap items-center justify-between gap-2">
                       <div class="font-medium">
@@ -871,7 +871,7 @@ export function SettingsModal() {
                       type="submit"
                       disabled={updBusy}
                       class="px-4 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-50"
-                      style={{ background: 'var(--accent)', color: '#0b1120' }}
+                      style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
                     >
                       保存配置
                     </button>
@@ -895,7 +895,7 @@ export function SettingsModal() {
                     class="px-3 py-1.5 rounded-lg border cursor-pointer"
                     style={{
                       background: theme.value === 'midnight' ? 'var(--accent)' : 'transparent',
-                      color: theme.value === 'midnight' ? '#0b1120' : 'var(--text-primary)',
+                      color: theme.value === 'midnight' ? 'var(--accent-contrast)' : 'var(--text-primary)',
                       borderColor: 'var(--border-strong)',
                     }}
                   >
@@ -907,7 +907,7 @@ export function SettingsModal() {
                     class="px-3 py-1.5 rounded-lg border cursor-pointer"
                     style={{
                       background: theme.value === 'daylight' ? 'var(--accent)' : 'transparent',
-                      color: theme.value === 'daylight' ? '#0b1120' : 'var(--text-primary)',
+                      color: theme.value === 'daylight' ? 'var(--accent-contrast)' : 'var(--text-primary)',
                       borderColor: 'var(--border-strong)',
                     }}
                   >

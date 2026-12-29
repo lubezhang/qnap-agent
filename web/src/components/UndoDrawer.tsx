@@ -25,7 +25,7 @@ export function UndoDrawer() {
     >
       <div
         class="w-full max-w-md h-full flex flex-col border-l shadow-2xl"
-        style={{ background: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+        style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div class="px-4 py-3.5 border-b flex items-center justify-between" style={{ borderColor: 'var(--border-subtle)' }}>

@@ -123,11 +123,16 @@ export const api = {
       body: JSON.stringify({ theme }),
     }),
 
-  createBot: (input: Partial<BotProfile> & { name: string; soul_md?: string }) =>
-    request<{ bot: BotProfile; main_thread: Thread }>('/api/bots', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+  createBot: (
+    input: Partial<BotProfile> & { name: string; soul_md?: string; join_room_ids?: string[] },
+  ) =>
+    request<{ bot: BotProfile; main_thread: Thread; joined_rooms?: string[]; undo_id?: string }>(
+      '/api/bots',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    ),
   patchBot: (botId: string, patch: Record<string, any>) =>
     request<BotProfile>(`/api/bots/${encodeURIComponent(botId)}`, {
       method: 'PATCH',

@@ -2,29 +2,58 @@ import { useState } from 'preact/hooks';
 import { api } from '../api/client';
 import {
   activeThreadId,
-  appVersion,
   bots,
   loadBootstrap,
+  mobileLeftOpen,
   openSettings,
   rooms,
   selectThread,
+  showCreateBot,
   showToast,
   showUndoDrawer,
   threads,
   undoEntries,
-  updateStatus,
 } from '../state/store';
 import type { RoutingMode } from '../types';
+import { BotAvatar } from './BotAvatar';
 
 export function Sidebar() {
+  const [search, setSearch] = useState('');
+  const [pinnedOnly, setPinnedOnly] = useState(false);
   const [creatingRoom, setCreatingRoom] = useState(false);
   const [roomName, setRoomName] = useState('');
   const [roomLead, setRoomLead] = useState('xiaozhi');
   const [roomMode, setRoomMode] = useState<RoutingMode>('lead');
   const [roomMembers, setRoomMembers] = useState<string[]>(['xiaozhi', 'xiaowei', 'xiaozhi_fs']);
 
-  const visibleBots = bots.value.filter((b) => !b.hidden);
-  const activeThreads = threads.value.filter((t) => !t.archived && t.kind === 'direct');
+  const allVisibleBots = bots.value.filter((b) => !b.hidden);
+  const q = search.trim().toLowerCase();
+
+  const chiefBot = allVisibleBots.find((b) => b.id === 'xiaozhi') || allVisibleBots[0] || null;
+  const hubRoom = rooms.value.find((r) => r.id === 'family-hub') || null;
+  const customRooms = rooms.value.filter((r) => r.id !== 'family-hub');
+
+  const filteredBots = allVisibleBots.filter((b) => {
+    if (!q && chiefBot && b.id === chiefBot.id) return false;
+    if (pinnedOnly && !b.pinned) return false;
+    if (!q) return true;
+    return (
+      b.name.toLowerCase().includes(q) ||
+      b.role_summary.toLowerCase().includes(q) ||
+      b.id.toLowerCase().includes(q)
+    );
+  });
+
+  const filteredHub =
+    hubRoom && (!q || hubRoom.name.toLowerCase().includes(q) || hubRoom.description.toLowerCase().includes(q))
+      ? hubRoom
+      : null;
+
+  const filteredCustomRooms = customRooms.filter(
+    (r) => !q || r.name.toLowerCase().includes(q) || r.description.toLowerCase().includes(q),
+  );
+
+  const currentThread = threads.value.find((t) => t.id === activeThreadId.value) || null;
   const activeUndoCount = undoEntries.value.filter((u) => !u.reverted).length;
 
   async function onSelectBot(botId: string) {
@@ -36,36 +65,21 @@ export function Sidebar() {
       await loadBootstrap();
       await selectThread(th.id);
     }
-  }
-
-  async function onNewThread(botId: string) {
-    try {
-      const th = await api.createThread(botId);
-      await loadBootstrap();
-      await selectThread(th.id);
-    } catch (e: any) {
-      showToast(e?.message || '新建会话失败', 'error');
-    }
-  }
-
-  async function onDeleteThread(e: Event, threadId: string) {
-    e.stopPropagation();
-    try {
-      await api.deleteThread(threadId);
-      await loadBootstrap();
-    } catch (err: any) {
-      showToast(err?.message || '删除线程失败', 'error');
-    }
+    mobileLeftOpen.value = false;
   }
 
   async function onCreateRoom(e: Event) {
     e.preventDefault();
     if (!roomName.trim()) return;
-    const members = roomMembers.includes(roomLead) ? roomMembers : [...roomMembers, roomLead];
+    const validMembers = roomMembers.filter((id) => allVisibleBots.some((b) => b.id === id));
+    const lead = allVisibleBots.some((b) => b.id === roomLead)
+      ? roomLead
+      : allVisibleBots[0]?.id || 'xiaozhi';
+    const members = validMembers.includes(lead) ? validMembers : [...validMembers, lead];
     try {
       const res = await api.createRoom({
         name: roomName.trim(),
-        lead_bot_id: roomLead,
+        lead_bot_id: lead,
         routing_mode: roomMode,
         member_bot_ids: members,
       });
@@ -73,6 +87,7 @@ export function Sidebar() {
       setCreatingRoom(false);
       await loadBootstrap();
       await selectThread(res.thread.id);
+      mobileLeftOpen.value = false;
     } catch (err: any) {
       showToast(err?.message || '创建群聊失败', 'error');
     }
@@ -84,273 +99,362 @@ export function Sidebar() {
     );
   }
 
+  const chiefSelected =
+    Boolean(chiefBot) && currentThread?.kind === 'direct' && currentThread.bot_id === chiefBot?.id;
+
   return (
     <aside
-      class="w-[260px] shrink-0 h-full flex flex-col border-r select-none"
-      style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
+      class="w-[254px] shrink-0 h-full flex flex-col select-none"
+      style={{ background: 'var(--bg-sidebar)' }}
     >
-      <div class="px-4 py-3.5 border-b flex items-center justify-between" style={{ borderColor: 'var(--border-subtle)' }}>
-        <div class="flex items-center gap-2">
-          <span class="text-lg">🧭</span>
-          <span class="font-semibold text-sm tracking-wide">QnapAgent</span>
+      {/* Top Search Pill + 3 Circular Action Buttons (Pin / New Room / New Bot) */}
+      <div class="px-2.5 pt-1 pb-2 flex items-center gap-1.5">
+        <div
+          class="flex-1 min-w-0 flex items-center gap-1.5 px-2.5 h-8 rounded-full border"
+          style={{
+            background: 'var(--bg-card)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            class="shrink-0"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <input
+            type="text"
+            value={search}
+            onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
+            placeholder="搜索"
+            class="w-full min-w-0 bg-transparent text-xs outline-none"
+            style={{ color: 'var(--text-primary)' }}
+          />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              class="text-[11px] cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              ✕
+            </button>
+          )}
         </div>
+
         <button
           type="button"
-          onClick={() => openSettings('update')}
-          class="text-[10px] px-1.5 py-0.5 rounded font-mono flex items-center gap-1 cursor-pointer transition"
-          style={{
-            background: updateStatus.value?.update_available ? 'var(--warn-soft)' : 'var(--accent-soft)',
-            color: updateStatus.value?.update_available ? 'var(--warn)' : 'var(--accent)',
-          }}
-          title={
-            updateStatus.value?.update_available && updateStatus.value.latest
-              ? `发现新版本 v${updateStatus.value.latest.version}，点击前往更新`
-              : `QnapAgent v${appVersion.value}（点击检查更新）`
-          }
+          onClick={() => setPinnedOnly(!pinnedOnly)}
+          data-active={pinnedOnly ? 'true' : 'false'}
+          class="om-icon-btn w-8 h-8 shrink-0"
+          title={pinnedOnly ? '显示全部角色' : '仅显示置顶角色'}
         >
-          <span>v{appVersion.value}</span>
-          {updateStatus.value?.update_available && <span>↑ 有新版</span>}
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M16 3l5 5-2 2-2-1-4 4 1 5-2 2-4-4-5 5-1-1 5-5-4-4 2-2 5 1 4-4-1-2 2-2z" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setCreatingRoom(!creatingRoom)}
+          data-active={creatingRoom ? 'true' : 'false'}
+          class="om-icon-btn w-8 h-8 shrink-0"
+          title="新建群聊协作室"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => (showCreateBot.value = true)}
+          class="om-icon-btn w-8 h-8 shrink-0"
+          title="新建自定义 Bot 角色"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
         </button>
       </div>
 
-      <div class="flex-1 overflow-y-auto px-3 py-3 space-y-5">
-        {/* Pinned Bot Tiles */}
-        <section>
-          <div class="text-[11px] font-medium uppercase tracking-wider px-1 mb-2" style={{ color: 'var(--text-muted)' }}>
-            家庭专职团队
-          </div>
-          <div class="grid grid-cols-3 gap-1.5">
-            {visibleBots.map((b) => {
-              const isSelected =
-                threads.value.find((t) => t.id === activeThreadId.value)?.bot_id === b.id;
-              return (
-                <button
-                  key={b.id}
-                  type="button"
-                  onClick={() => onSelectBot(b.id)}
-                  class="flex flex-col items-center gap-1 p-2 rounded-xl border cursor-pointer transition"
-                  style={{
-                    background: isSelected ? 'var(--bg-elevated)' : 'var(--bg-card)',
-                    borderColor: isSelected ? b.color : 'var(--border-subtle)',
-                  }}
-                >
-                  <span class="text-xl">{b.emoji}</span>
-                  <span class="text-xs font-medium truncate w-full text-center">{b.name}</span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* Multi-Bot Rooms */}
-        <section>
-          <div class="flex items-center justify-between px-1 mb-1.5">
-            <span class="text-[11px] font-medium uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-              群聊协作室
-            </span>
+      {/* Inline Create Room Popover Card */}
+      {creatingRoom && (
+        <form
+          onSubmit={onCreateRoom}
+          class="mx-2.5 mb-2 p-2.5 rounded-2xl border space-y-2 text-xs"
+          style={{ background: 'var(--bg-card)', borderColor: 'var(--border-strong)' }}
+        >
+          <div class="flex items-center justify-between">
+            <span class="font-medium">新建群聊协作室</span>
             <button
               type="button"
-              onClick={() => setCreatingRoom(!creatingRoom)}
-              class="text-xs px-1.5 py-0.5 rounded cursor-pointer"
-              style={{ color: 'var(--accent)' }}
+              onClick={() => setCreatingRoom(false)}
+              class="text-[11px] cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
             >
-              {creatingRoom ? '取消' : '+ 新建'}
+              取消
             </button>
           </div>
-
-          {creatingRoom && (
-            <form
-              onSubmit={onCreateRoom}
-              class="mb-2 p-2.5 rounded-xl border space-y-2 text-xs"
-              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+          <input
+            type="text"
+            value={roomName}
+            onInput={(e) => setRoomName((e.target as HTMLInputElement).value)}
+            placeholder="群聊名称（如 服务器巡检群）"
+            class="w-full px-2.5 py-1.5 rounded-lg border outline-none"
+            style={{
+              background: 'var(--bg-input)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-primary)',
+            }}
+          />
+          <div class="flex flex-wrap gap-1.5">
+            {allVisibleBots.map((b) => (
+              <label key={b.id} class="inline-flex items-center gap-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={roomMembers.includes(b.id)}
+                  onChange={() => toggleMember(b.id)}
+                />
+                <span>
+                  {b.emoji} {b.name}
+                </span>
+              </label>
+            ))}
+          </div>
+          <div class="flex gap-1.5">
+            <select
+              value={roomLead}
+              onChange={(e) => setRoomLead((e.target as HTMLSelectElement).value)}
+              class="flex-1 px-2 py-1 rounded-lg border"
+              style={{
+                background: 'var(--bg-input)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-primary)',
+              }}
             >
-              <input
-                type="text"
-                value={roomName}
-                onInput={(e) => setRoomName((e.target as HTMLInputElement).value)}
-                placeholder="群聊名称（如 影音运维群）"
-                class="w-full px-2 py-1 rounded border outline-none"
-                style={{
-                  background: 'var(--bg-input)',
-                  borderColor: 'var(--border-strong)',
-                  color: 'var(--text-primary)',
-                }}
-              />
-              <div class="flex flex-wrap gap-1.5">
-                {visibleBots.map((b) => (
-                  <label key={b.id} class="inline-flex items-center gap-1 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={roomMembers.includes(b.id)}
-                      onChange={() => toggleMember(b.id)}
-                    />
-                    <span>
-                      {b.emoji}
-                      {b.name}
-                    </span>
-                  </label>
-                ))}
-              </div>
-              <div class="flex gap-1.5">
-                <select
-                  value={roomLead}
-                  onChange={(e) => setRoomLead((e.target as HTMLSelectElement).value)}
-                  class="flex-1 px-1.5 py-1 rounded border"
-                  style={{
-                    background: 'var(--bg-input)',
-                    borderColor: 'var(--border-strong)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  {visibleBots.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      主管：{b.name}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={roomMode}
-                  onChange={(e) => setRoomMode((e.target as HTMLSelectElement).value as RoutingMode)}
-                  class="px-1.5 py-1 rounded border"
-                  style={{
-                    background: 'var(--bg-input)',
-                    borderColor: 'var(--border-strong)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <option value="lead">主管兜底</option>
-                  <option value="mention_only">仅 @ 响应</option>
-                </select>
-              </div>
-              <button
-                type="submit"
-                class="w-full py-1 rounded font-medium cursor-pointer"
-                style={{ background: 'var(--accent)', color: '#0b1120' }}
-              >
-                创建群聊室
-              </button>
-            </form>
-          )}
+              {allVisibleBots.map((b) => (
+                <option key={b.id} value={b.id}>
+                  主管：{b.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={roomMode}
+              onChange={(e) => setRoomMode((e.target as HTMLSelectElement).value as RoutingMode)}
+              class="px-2 py-1 rounded-lg border"
+              style={{
+                background: 'var(--bg-input)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <option value="lead">主管兜底</option>
+              <option value="mention_only">仅 @ 响应</option>
+            </select>
+          </div>
+          <button
+            type="submit"
+            class="w-full py-1.5 rounded-lg font-medium cursor-pointer"
+            style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+          >
+            创建群聊室
+          </button>
+        </form>
+      )}
 
-          <div class="space-y-1">
-            {rooms.value.map((r) => {
+      {/* Scrollable Contact Rail */}
+      <div class="flex-1 overflow-y-auto px-2 pb-3 space-y-1">
+        {/* Centered Chief Bot Hero (OpenMausBot Signature) */}
+        {!q && chiefBot && (
+          <div class="pt-2 pb-3 flex flex-col items-center">
+            <button
+              type="button"
+              onClick={() => onSelectBot(chiefBot.id)}
+              class="group flex flex-col items-center gap-1.5 px-4 py-2 rounded-2xl transition cursor-pointer"
+              style={{
+                background: chiefSelected ? 'var(--bg-elevated)' : 'transparent',
+              }}
+              title={chiefBot.role_summary}
+            >
+              <BotAvatar
+                emoji={chiefBot.emoji}
+                color={chiefBot.color}
+                size="xl"
+                isChief
+                showCrown
+              />
+              <span
+                class="text-xs font-medium tracking-wide"
+                style={{ color: chiefSelected ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+              >
+                {chiefBot.name}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {/* Default Hub Room ("Everyone" style row) */}
+        {filteredHub && (
+          <button
+            type="button"
+            onClick={() => {
+              void selectThread(filteredHub.thread_id);
+              mobileLeftOpen.value = false;
+            }}
+            data-active={activeThreadId.value === filteredHub.thread_id ? 'true' : 'false'}
+            class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+          >
+            <BotAvatar isRoom size="sm" />
+            <div class="min-w-0 flex-1">
+              <div class="text-[13px] font-medium truncate">{filteredHub.name}</div>
+            </div>
+            <span class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+              {filteredHub.member_bot_ids.length}
+            </span>
+          </button>
+        )}
+
+        {/* Specialist & Custom Bots Contact List */}
+        <div class="space-y-0.5 pt-0.5">
+          {filteredBots.map((b) => {
+            const isSelected = currentThread?.kind === 'direct' && currentThread.bot_id === b.id;
+            return (
+              <button
+                key={b.id}
+                type="button"
+                onClick={() => onSelectBot(b.id)}
+                data-active={isSelected ? 'true' : 'false'}
+                class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+              >
+                <BotAvatar emoji={b.emoji} color={b.color} size="md" />
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-1.5">
+                    <span class="text-[13px] font-medium truncate">{b.name}</span>
+                  </div>
+                  <div
+                    class="text-[11px] truncate mt-0.5"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {b.role_summary}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Additional Custom Rooms Folder Group */}
+        {filteredCustomRooms.length > 0 && (
+          <div class="pt-3 space-y-0.5">
+            <div
+              class="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+              <span>群聊协作室</span>
+            </div>
+            {filteredCustomRooms.map((r) => {
               const active = activeThreadId.value === r.thread_id;
               return (
                 <button
                   key={r.id}
                   type="button"
-                  onClick={() => selectThread(r.thread_id)}
-                  class="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-left text-xs cursor-pointer transition"
-                  style={{
-                    background: active ? 'var(--accent-soft)' : 'transparent',
-                    color: active ? 'var(--accent)' : 'var(--text-primary)',
+                  onClick={() => {
+                    void selectThread(r.thread_id);
+                    mobileLeftOpen.value = false;
                   }}
+                  data-active={active ? 'true' : 'false'}
+                  class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
                 >
-                  <span class="font-medium truncate"># {r.name}</span>
-                  <span class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                    {r.member_bot_ids.length}人
-                  </span>
+                  <BotAvatar isRoom size="sm" />
+                  <div class="min-w-0 flex-1">
+                    <div class="text-[13px] font-medium truncate">{r.name}</div>
+                    <div class="text-[11px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                      {r.description || `${r.member_bot_ids.length} 名成员`}
+                    </div>
+                  </div>
                 </button>
               );
             })}
           </div>
-        </section>
+        )}
 
-        {/* Direct Threads */}
-        <section>
-          <div class="flex items-center justify-between px-1 mb-1.5">
-            <span class="text-[11px] font-medium uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-              私聊会话
-            </span>
-            {visibleBots[0] && (
-              <button
-                type="button"
-                onClick={() => {
-                  const currentBotId =
-                    threads.value.find((t) => t.id === activeThreadId.value)?.bot_id ||
-                    visibleBots[0].id;
-                  void onNewThread(currentBotId);
-                }}
-                class="text-xs px-1.5 py-0.5 rounded cursor-pointer"
-                style={{ color: 'var(--accent)' }}
-              >
-                + 新线程
-              </button>
-            )}
+        {q && !filteredHub && filteredBots.length === 0 && filteredCustomRooms.length === 0 && (
+          <div class="text-center py-8 text-xs" style={{ color: 'var(--text-muted)' }}>
+            未找到匹配的角色或群聊
           </div>
-          <div class="space-y-1">
-            {activeThreads.map((t) => {
-              const b = bots.value.find((x) => x.id === t.bot_id);
-              const active = activeThreadId.value === t.id;
-              return (
-                <div
-                  key={t.id}
-                  onClick={() => selectThread(t.id)}
-                  class="group flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs cursor-pointer transition"
-                  style={{
-                    background: active ? 'var(--bg-elevated)' : 'transparent',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span>{b?.emoji || '💬'}</span>
-                    <span class="truncate">{t.title}</span>
-                  </div>
-                  {!t.is_main && (
-                    <button
-                      type="button"
-                      onClick={(e) => onDeleteThread(e, t.id)}
-                      class="opacity-0 group-hover:opacity-100 text-[11px] px-1 cursor-pointer"
-                      style={{ color: 'var(--text-muted)' }}
-                      title="删除线程"
-                    >
-                      ✕
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </section>
+        )}
       </div>
 
-      {/* Footer Actions */}
-      <div
-        class="p-3 border-t flex items-center gap-2"
-        style={{ borderColor: 'var(--border-subtle)' }}
-      >
-        <button
-          type="button"
-          onClick={() => (showUndoDrawer.value = true)}
-          class="flex-1 py-2 px-2.5 rounded-lg border text-xs flex items-center justify-center gap-1.5 cursor-pointer"
-          style={{
-            background: 'var(--bg-card)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-primary)',
-          }}
-        >
-          <span>↩ 撤销账本</span>
-          {activeUndoCount > 0 && (
+      {/* Bottom Minimal Profile & Quick Dock (OpenMausBot Footer) */}
+      <div class="px-2.5 py-2 flex items-center justify-between gap-2 shrink-0">
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => openSettings('providers')}
+            class="relative w-8 h-8 rounded-full flex items-center justify-center border cursor-pointer transition"
+            style={{
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+            title="管理员设置与模型服务商"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
             <span
-              class="px-1.5 py-0.2 rounded-full text-[10px]"
-              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-            >
-              {activeUndoCount}
-            </span>
-          )}
-        </button>
+              class="absolute top-0 right-0 w-2 h-2 rounded-full"
+              style={{ background: 'var(--accent)' }}
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openSettings('roots')}
+            class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
+            style={{ color: 'var(--text-secondary)' }}
+            title="共享目录白名单与 NAS 管理"
+          >
+            <span>工具</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => (showUndoDrawer.value = true)}
+            class="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
+            style={{ color: activeUndoCount > 0 ? 'var(--accent)' : 'var(--text-secondary)' }}
+            title="打开撤销账本"
+          >
+            <span>↩</span>
+            {activeUndoCount > 0 && <span class="font-mono text-[10px]">{activeUndoCount}</span>}
+          </button>
+        </div>
+
         <button
           type="button"
-          onClick={() => openSettings('providers')}
-          class="py-2 px-3 rounded-lg border text-xs cursor-pointer"
-          style={{
-            background: 'var(--bg-card)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-primary)',
-          }}
-          title="系统设置"
+          onClick={() => (showCreateBot.value = true)}
+          class="w-7 h-7 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100 opacity-80"
+          style={{ color: 'var(--text-secondary)' }}
+          title="创建新 Bot"
         >
-          ⚙️ 设置
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+          </svg>
         </button>
       </div>
     </aside>

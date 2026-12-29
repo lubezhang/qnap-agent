@@ -53,8 +53,8 @@ export function AuthScreen() {
   return (
     <div class="min-h-full flex items-center justify-center p-4" style={{ background: 'var(--bg-app)' }}>
       <div
-        class="w-full max-w-md rounded-2xl p-6 shadow-xl border"
-        style={{ background: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+        class="w-full max-w-md rounded-2xl p-6 shadow-2xl border"
+        style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-subtle)' }}
       >
         <div class="flex items-center gap-3 mb-5">
           <div
@@ -157,7 +157,7 @@ export function AuthScreen() {
             type="submit"
             disabled={busy}
             class="w-full py-2.5 rounded-lg text-sm font-medium cursor-pointer transition opacity-95 hover:opacity-100 disabled:opacity-50"
-            style={{ background: 'var(--accent)', color: '#0b1120' }}
+            style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
           >
             {busy ? '正在验证...' : initialized ? '登录工作台' : '完成配对并进入'}
           </button>

@@ -2,24 +2,92 @@ import { useEffect, useState } from 'preact/hooks';
 import { api, ApiError } from '../api/client';
 import {
   activeBot,
+  activeRoom,
   activeThread,
+  activeThreadId,
+  allTools,
+  allowedRoots,
+  desktopRightOpen,
   loadBootstrap,
   memoryRevision,
   mobileRightOpen,
+  openSettings,
+  pressure,
   providers,
+  selectThread,
   showToast,
+  threads,
 } from '../state/store';
 import type { ApprovalMode, JournalEntry, MemoryFileView } from '../types';
+import { BotAvatar } from './BotAvatar';
 
+type InspectorView = 'overview' | 'settings';
+type SettingsSubView = 'root' | 'profile' | 'model' | 'tools' | 'roots' | 'access';
+type InspectorMode = 'activity' | 'knowledge';
 type MemTab = 'MEMORY.md' | 'SOUL.md' | 'ABOUT_ME.md' | 'TEAM.md' | 'thread';
+
+function formatRelativeTime(iso: string): string {
+  const ts = new Date(iso).getTime();
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86400)} 天前`;
+}
+
+function ChevronRight() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      class="shrink-0"
+      style={{ color: 'var(--text-muted)' }}
+    >
+      <path d="m9 18 6-6-6-6" />
+    </svg>
+  );
+}
+
+function ChevronLeft() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
+      <path d="m15 18-6-6 6-6" />
+    </svg>
+  );
+}
 
 export function BotPanel() {
   const bot = activeBot.value;
+  const room = activeRoom.value;
   const thread = activeThread.value;
   const rev = memoryRevision.value;
 
+  const [view, setView] = useState<InspectorView>('overview');
+  const [subView, setSubView] = useState<SettingsSubView>('root');
+  const [mode, setMode] = useState<InspectorMode>('activity');
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  // Profile / model quick edit drafts inside settings subviews
+  const [editName, setEditName] = useState('');
+  const [editEmoji, setEditEmoji] = useState('');
+  const [editSummary, setEditSummary] = useState('');
+  const [editModel, setEditModel] = useState('');
+
+  // Threads in Activity tab
+  const [threadSearchOpen, setThreadSearchOpen] = useState(false);
+  const [threadQuery, setThreadQuery] = useState('');
+  const [showAllThreads, setShowAllThreads] = useState(false);
+
+  // Knowledge (4-layer memory) state
   const [tab, setTab] = useState<MemTab>('MEMORY.md');
   const [fileView, setFileView] = useState<MemoryFileView | null>(null);
+  const [memoryLineCount, setMemoryLineCount] = useState<number>(0);
   const [draft, setDraft] = useState('');
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -30,10 +98,32 @@ export function BotPanel() {
   const canThreadNote = Boolean(thread && thread.kind === 'direct' && !thread.is_main);
 
   useEffect(() => {
+    setConfirmDelete(false);
+    setMoreMenuOpen(false);
+    setSubView('root');
     if (!bot) return;
+    setEditName(bot.name);
+    setEditEmoji(bot.emoji);
+    setEditSummary(bot.role_summary);
+    setEditModel(bot.model || '');
     void fetchCurrentFile();
+    void fetchMemoryCount();
     void fetchJournal();
   }, [bot?.id, thread?.id, tab, rev]);
+
+  async function fetchMemoryCount() {
+    if (!bot) return;
+    try {
+      const view = await api.getBotMemory(bot.id, 'MEMORY.md');
+      const factualLines = view.content
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith('#') && !l.startsWith('<!--')).length;
+      setMemoryLineCount(factualLines);
+    } catch {
+      setMemoryLineCount(0);
+    }
+  }
 
   async function fetchCurrentFile() {
     if (!bot) return;
@@ -83,10 +173,10 @@ export function BotPanel() {
       setDraft(updated.content);
       setDirty(false);
       showToast('记忆已保存');
+      await fetchMemoryCount();
       await fetchJournal();
     } catch (err: any) {
       if (err instanceof ApiError && err.status === 409 && err.body) {
-        // Preserve user draft and present side-by-side server text
         setConflict({
           currentHash: err.body.currentHash,
           currentText: err.body.currentText,
@@ -109,6 +199,7 @@ export function BotPanel() {
         `整理完成：去重 ${report.removed_duplicates} 条，归档 ${report.archived_lines} 行`,
       );
       await fetchCurrentFile();
+      await fetchMemoryCount();
       await fetchJournal();
     } catch (err: any) {
       showToast(err?.message || '整理失败', 'error');
@@ -122,281 +213,1307 @@ export function BotPanel() {
       setDirty(false);
       showToast('已从工作区外日记回滚');
       await fetchCurrentFile();
+      await fetchMemoryCount();
       await fetchJournal();
     } catch (err: any) {
       showToast(err?.message || '回滚失败', 'error');
     }
   }
 
-  async function onPatchBot(patch: Record<string, any>) {
+  async function onPatchBot(patch: Record<string, any>, toastText?: string) {
     if (!bot) return;
     try {
       await api.patchBot(bot.id, patch);
       await loadBootstrap();
+      if (toastText) showToast(toastText);
     } catch (err: any) {
       showToast(err?.message || '更新角色失败', 'error');
     }
   }
 
+  async function onToggleBotTool(toolName: string) {
+    if (!bot) return;
+    const has = bot.allowed_tools.includes(toolName);
+    const next = has
+      ? bot.allowed_tools.filter((t) => t !== toolName)
+      : [...bot.allowed_tools, toolName];
+    await onPatchBot({ allowed_tools: next });
+  }
+
+  async function onToggleBotRoot(root: string) {
+    if (!bot) return;
+    const has = bot.allowed_roots.includes(root);
+    const next = has
+      ? bot.allowed_roots.filter((r) => r !== root)
+      : [...bot.allowed_roots, root];
+    await onPatchBot({ allowed_roots: next });
+  }
+
+  async function onDeleteBot() {
+    if (!bot || bot.builtin) return;
+    try {
+      await api.deleteBot(bot.id);
+      setConfirmDelete(false);
+      setMoreMenuOpen(false);
+      setView('overview');
+      setSubView('root');
+      showToast(`已删除角色：${bot.emoji} ${bot.name}`);
+      await loadBootstrap();
+    } catch (err: any) {
+      showToast(err?.message || '删除角色失败', 'error');
+    }
+  }
+
+  async function onNewThread() {
+    if (!bot) return;
+    try {
+      const th = await api.createThread(bot.id);
+      await loadBootstrap();
+      await selectThread(th.id);
+    } catch (err: any) {
+      showToast(err?.message || '新建对话失败', 'error');
+    }
+  }
+
+  async function onDeleteThread(e: Event, threadId: string) {
+    e.stopPropagation();
+    try {
+      await api.deleteThread(threadId);
+      await loadBootstrap();
+    } catch (err: any) {
+      showToast(err?.message || '删除线程失败', 'error');
+    }
+  }
+
+  function closePanel() {
+    if (window.innerWidth >= 1024) {
+      desktopRightOpen.value = false;
+    } else {
+      mobileRightOpen.value = false;
+    }
+  }
+
+  function openKnowledgeFile(target: MemTab) {
+    setView('overview');
+    setSubView('root');
+    setMode('knowledge');
+    setTab(target);
+    setDirty(false);
+    setConflict(null);
+  }
+
   if (!bot) return null;
 
-  // Progress bar color (<80% gray/accent, 80-99% amber, 100% red)
+  const botThreads = threads.value
+    .filter((t) => !t.archived && t.kind === 'direct' && t.bot_id === bot.id)
+    .filter((t) =>
+      !threadQuery.trim()
+        ? true
+        : t.title.toLowerCase().includes(threadQuery.trim().toLowerCase()),
+    );
+  const visibleThreads = showAllThreads ? botThreads : botThreads.slice(0, 4);
+
+  const boundProvider = bot.provider_id
+    ? providers.value.find((p) => p.id === bot.provider_id)
+    : providers.value.find((p) => p.enabled) || providers.value[0];
+  const modelDisplay = boundProvider
+    ? `${boundProvider.name} · ${bot.model || boundProvider.default_model}`
+    : bot.model || '跟随默认';
+
   const linePct =
     fileView?.max_lines != null && fileView.max_lines > 0
       ? Math.min(100, Math.round((fileView.lines / fileView.max_lines) * 100))
       : Math.min(100, Math.round(((fileView?.bytes || 0) / (fileView?.max_bytes || 1)) * 100));
   const barColor =
-    linePct >= 100 ? 'var(--danger)' : linePct >= 80 ? 'var(--warn)' : 'var(--text-muted)';
+    linePct >= 100 ? 'var(--danger)' : linePct >= 80 ? 'var(--warn)' : 'var(--accent)';
 
-  return (
-    <aside
-      class="w-[320px] shrink-0 h-full flex flex-col border-l"
-      style={{ background: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
-    >
-      <div class="px-4 py-3 border-b flex items-center justify-between" style={{ borderColor: 'var(--border-subtle)' }}>
-        <div class="flex items-center gap-2 min-w-0">
-          <span class="text-lg">{bot.emoji}</span>
-          <div class="min-w-0">
-            <div class="text-sm font-semibold truncate">{bot.name}</div>
-            <div class="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
-              透明记忆与权限面板
-            </div>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => (mobileRightOpen.value = false)}
-          class="lg:hidden text-xs px-2 py-1 rounded border cursor-pointer"
-          style={{ borderColor: 'var(--border-strong)' }}
-        >
-          ✕
-        </button>
-      </div>
+  const pInfo = pressure.value;
 
-      {/* Model & Approval Mode */}
-      <div class="p-3 border-b space-y-2.5 text-xs" style={{ borderColor: 'var(--border-subtle)' }}>
-        <div class="flex items-center justify-between gap-2">
-          <span style={{ color: 'var(--text-secondary)' }}>默认权限</span>
-          <div class="flex rounded-lg overflow-hidden border" style={{ borderColor: 'var(--border-strong)' }}>
-            {(['full', 'ask'] as ApprovalMode[]).map((m) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => onPatchBot({ approval_mode: m })}
-                class="px-2.5 py-1 cursor-pointer"
-                style={{
-                  background: bot.approval_mode === m ? 'var(--accent)' : 'transparent',
-                  color: bot.approval_mode === m ? '#0b1120' : 'var(--text-secondary)',
-                }}
-              >
-                {m === 'full' ? 'Full + Undo' : 'Ask'}
-              </button>
-            ))}
-          </div>
-        </div>
+  // =========================================================================
+  // OpenMausBot-style Grouped "机器人设置" Drill-down View (Screenshot #2)
+  // =========================================================================
+  if (view === 'settings') {
+    const subTitleMap: Record<SettingsSubView, string> = {
+      root: '机器人设置',
+      profile: '角色资料',
+      model: '模型与服务商',
+      tools: '可用工具',
+      roots: '工作文件夹',
+      access: '访问权限',
+    };
 
-        <div class="flex items-center justify-between gap-2">
-          <span style={{ color: 'var(--text-secondary)' }}>绑定服务商</span>
-          <select
-            value={bot.provider_id || ''}
-            onChange={(e) => {
-              const val = (e.target as HTMLSelectElement).value;
-              void onPatchBot({ provider_id: val || null });
-            }}
-            class="max-w-[180px] px-2 py-1 rounded border text-xs"
-            style={{
-              background: 'var(--bg-input)',
-              borderColor: 'var(--border-strong)',
-              color: 'var(--text-primary)',
-            }}
-          >
-            <option value="">跟随默认可用</option>
-            {providers.value.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} ({p.default_model})
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      {/* Memory Layer Tabs */}
-      <div class="px-3 pt-2.5 flex flex-wrap gap-1 border-b pb-2" style={{ borderColor: 'var(--border-subtle)' }}>
-        {(
-          [
-            ['MEMORY.md', '记忆'],
-            ['SOUL.md', '人设'],
-            ['ABOUT_ME.md', '主人'],
-            ['TEAM.md', '共享'],
-            ...(canThreadNote ? [['thread', '会话笔记']] : []),
-          ] as Array<[MemTab, string]>
-        ).map(([k, label]) => (
+    return (
+      <aside
+        class="w-[300px] shrink-0 h-full flex flex-col select-none"
+        style={{ background: 'var(--bg-panel)' }}
+      >
+        {/* Header: < 机器人设置  ... */}
+        <div class="px-3.5 pt-2.5 pb-2 flex items-center justify-between gap-2 shrink-0">
           <button
-            key={k}
             type="button"
             onClick={() => {
-              setTab(k);
-              setDirty(false);
-              setConflict(null);
+              if (subView !== 'root') {
+                setSubView('root');
+              } else {
+                setView('overview');
+              }
             }}
-            class="px-2 py-1 rounded-md text-[11px] cursor-pointer"
-            style={{
-              background: tab === k ? 'var(--accent-soft)' : 'transparent',
-              color: tab === k ? 'var(--accent)' : 'var(--text-secondary)',
-            }}
+            class="inline-flex items-center gap-1.5 text-sm font-semibold cursor-pointer transition hover:opacity-85"
+            style={{ color: 'var(--text-primary)' }}
           >
-            {label}
+            <ChevronLeft />
+            <span>{subTitleMap[subView]}</span>
           </button>
-        ))}
-      </div>
 
-      {/* Budget Progress Bar */}
-      {fileView && (
-        <div class="px-3 py-2 border-b text-[11px]" style={{ borderColor: 'var(--border-subtle)' }}>
-          <div class="flex justify-between mb-1" style={{ color: 'var(--text-secondary)' }}>
-            <span>
-              {fileView.max_lines ? `${fileView.lines} / ${fileView.max_lines} 行` : `${fileView.lines} 行`}
-            </span>
-            <span>
-              {(fileView.bytes / 1024).toFixed(1)} / {(fileView.max_bytes / 1024).toFixed(0)} KB ({linePct}%)
-            </span>
-          </div>
-          <div class="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-elevated)' }}>
-            <div class="h-full transition-all" style={{ width: `${linePct}%`, background: barColor }} />
-          </div>
-        </div>
-      )}
-
-      {/* Conflict Banner (409) */}
-      {conflict && (
-        <div
-          class="mx-3 mt-2 p-2.5 rounded-lg border text-[11px] space-y-1.5"
-          style={{ background: 'var(--warn-soft)', borderColor: 'var(--warn)' }}
-        >
-          <div class="font-medium">⚠️ 检测到后台并发更新，您的草稿已保留：</div>
-          <pre
-            class="max-h-24 overflow-y-auto p-1.5 rounded text-[10px]"
-            style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
+          <button
+            type="button"
+            onClick={closePanel}
+            class="w-7 h-7 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100 opacity-75"
+            style={{ color: 'var(--text-secondary)' }}
+            title="收起右侧面板"
           >
-            {conflict.currentText}
-          </pre>
-          <div class="flex gap-1.5">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        {/* Settings Root Grouped List */}
+        {subView === 'root' && (
+          <div class="flex-1 overflow-y-auto px-3 pb-4 space-y-3 text-xs">
+            {/* Group 1: 工作方式 */}
+            <div
+              class="rounded-2xl border overflow-hidden"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div
+                class="px-3.5 pt-3 pb-1.5 text-[11px] font-medium"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {bot.name} 的工作方式
+              </div>
+
+              <button
+                type="button"
+                onClick={() => openKnowledgeFile('SOUL.md')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer"
+              >
+                <span class="flex items-center gap-2.5 min-w-0">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <path d="M14 2v6h6M16 13H8M16 17H8M10 9H8" />
+                  </svg>
+                  <span class="font-medium">指示</span>
+                </span>
+                <span class="flex items-center gap-1.5 shrink-0">
+                  <span class="text-[11px]" style={{ color: 'var(--text-muted)' }}>SOUL.md</span>
+                  <ChevronRight />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSubView('model')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer border-t"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <span class="flex items-center gap-2.5 shrink-0">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+                  </svg>
+                  <span class="font-medium">模型</span>
+                </span>
+                <span class="flex items-center gap-1.5 min-w-0">
+                  <span class="text-[11px] truncate max-w-[135px]" style={{ color: 'var(--text-muted)' }}>
+                    {modelDisplay}
+                  </span>
+                  <ChevronRight />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSubView('profile')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer border-t"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <span class="flex items-center gap-2.5 shrink-0">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <circle cx="12" cy="8" r="4" />
+                    <path d="M4 20c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5" />
+                  </svg>
+                  <span class="font-medium">角色资料</span>
+                </span>
+                <span class="flex items-center gap-1.5 min-w-0">
+                  <span class="text-[11px] truncate max-w-[120px]" style={{ color: 'var(--text-muted)' }}>
+                    {bot.emoji} {bot.name}
+                  </span>
+                  <ChevronRight />
+                </span>
+              </button>
+            </div>
+
+            {/* Group 2: 使用的内容 */}
+            <div
+              class="rounded-2xl border overflow-hidden"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div
+                class="px-3.5 pt-3 pb-1.5 text-[11px] font-medium"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                使用的内容
+              </div>
+
+              <button
+                type="button"
+                onClick={() => openKnowledgeFile('MEMORY.md')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer"
+              >
+                <span class="flex items-center gap-2.5">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z" />
+                    <path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z" />
+                  </svg>
+                  <span class="font-medium">它记住了什么</span>
+                </span>
+                <span class="flex items-center gap-1.5 shrink-0">
+                  <span class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {memoryLineCount > 0 ? `${memoryLineCount} 条` : '还没有'}
+                  </span>
+                  <ChevronRight />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSubView('tools')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer border-t"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <span class="flex items-center gap-2.5">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
+                  </svg>
+                  <span class="font-medium">可用工具</span>
+                </span>
+                <span class="flex items-center gap-1.5 shrink-0">
+                  <span class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {bot.allowed_tools.length > 0 ? `${bot.allowed_tools.length} 项` : '无'}
+                  </span>
+                  <ChevronRight />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSubView('roots')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer border-t"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <span class="flex items-center gap-2.5">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                  </svg>
+                  <span class="font-medium">工作文件夹</span>
+                </span>
+                <span class="flex items-center gap-1.5 shrink-0">
+                  <span class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {bot.allowed_roots.length > 0 ? `${bot.allowed_roots.length} 个目录` : '私有'}
+                  </span>
+                  <ChevronRight />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openSettings('nas')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer border-t"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <span class="flex items-center gap-2.5">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <rect x="2" y="3" width="20" height="14" rx="2" />
+                    <path d="M8 21h8M12 17v4" />
+                  </svg>
+                  <span class="font-medium">{bot.name} 的工作位置</span>
+                </span>
+                <span class="flex items-center gap-1.5 shrink-0">
+                  <span class="text-[11px]" style={{ color: 'var(--text-muted)' }}>QNAP NAS</span>
+                  <ChevronRight />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openSettings('providers')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer border-t"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <span class="flex items-center gap-2.5">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <rect x="3" y="11" width="18" height="11" rx="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                  <span class="font-medium">Vault</span>
+                </span>
+                <span class="flex items-center gap-1.5 shrink-0">
+                  <span class="text-[11px]" style={{ color: 'var(--text-muted)' }}>已加密</span>
+                  <ChevronRight />
+                </span>
+              </button>
+            </div>
+
+            {/* Group 3: 权限 */}
+            <div
+              class="rounded-2xl border overflow-hidden"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div
+                class="px-3.5 pt-3 pb-1.5 text-[11px] font-medium"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                权限
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSubView('access')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer"
+              >
+                <span class="flex items-center gap-2.5">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    <path d="m9 12 2 2 4-4" />
+                  </svg>
+                  <span class="font-medium">访问</span>
+                </span>
+                <span class="flex items-center gap-1.5 shrink-0">
+                  <span class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {bot.approval_mode === 'full' ? '完全访问' : '逐次审批'}
+                  </span>
+                  <ChevronRight />
+                </span>
+              </button>
+
+              <div
+                class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-t"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <span class="flex items-center gap-2.5">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <circle cx="12" cy="12" r="10" />
+                    <path d="m9 12 2 2 4-4" />
+                  </svg>
+                  <span class="font-medium">物理删除审批</span>
+                </span>
+                <span class="text-[11px]" style={{ color: 'var(--accent)' }}>始终开启</span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => openSettings('audit')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer border-t"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <span class="flex items-center gap-2.5">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <line x1="4" y1="21" x2="4" y2="14" />
+                    <line x1="4" y1="10" x2="4" y2="3" />
+                    <line x1="12" y1="21" x2="12" y2="12" />
+                    <line x1="12" y1="8" x2="12" y2="3" />
+                    <line x1="20" y1="21" x2="20" y2="16" />
+                    <line x1="20" y1="12" x2="20" y2="3" />
+                  </svg>
+                  <span class="font-medium">更多设置在高级模式中</span>
+                </span>
+                <ChevronRight />
+              </button>
+            </div>
+
+            {/* Group 4: 管理机器人 */}
+            <div
+              class="rounded-2xl border overflow-hidden"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div
+                class="px-3.5 pt-3 pb-1.5 text-[11px] font-medium"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                管理机器人
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onPatchBot({ pinned: !bot.pinned }, bot.pinned ? '已取消置顶' : '已置顶到侧边栏')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-left cursor-pointer"
+              >
+                <span class="flex items-center gap-2.5">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" style={{ color: 'var(--text-secondary)' }}>
+                    <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                  </svg>
+                  <span class="font-medium">{bot.pinned ? '取消置顶' : '置顶显示'}</span>
+                </span>
+                <span class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {bot.pinned ? '已置顶' : '未置顶'}
+                </span>
+              </button>
+
+              {!bot.builtin && (
+                <div class="border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                  {confirmDelete ? (
+                    <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                      <span class="text-[11px]" style={{ color: 'var(--danger)' }}>
+                        确认删除「{bot.name}」？
+                      </span>
+                      <div class="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={onDeleteBot}
+                          class="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                          style={{ background: 'var(--danger)', color: '#fff' }}
+                        >
+                          删除
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDelete(false)}
+                          class="px-2 py-1 rounded-lg border text-[11px] cursor-pointer"
+                          style={{ borderColor: 'var(--border-strong)' }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(true)}
+                      class="om-nav-row w-full flex items-center gap-2.5 px-3.5 py-2.5 text-left cursor-pointer"
+                      style={{ color: 'var(--danger)' }}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                        <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                      </svg>
+                      <span class="font-medium">删除</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Settings SubView: Profile */}
+        {subView === 'profile' && (
+          <div class="flex-1 overflow-y-auto px-3 pb-4 space-y-3 text-xs">
+            <div
+              class="rounded-2xl border p-3.5 space-y-3"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div class="space-y-1">
+                <label class="block text-[11px]" style={{ color: 'var(--text-secondary)' }}>名称</label>
+                <input
+                  type="text"
+                  value={editName}
+                  onInput={(e) => setEditName((e.target as HTMLInputElement).value)}
+                  class="w-full px-2.5 py-1.5 rounded-xl border outline-none"
+                  style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px]" style={{ color: 'var(--text-secondary)' }}>图标 Emoji</label>
+                <input
+                  type="text"
+                  maxLength={4}
+                  value={editEmoji}
+                  onInput={(e) => setEditEmoji((e.target as HTMLInputElement).value)}
+                  class="w-full px-2.5 py-1.5 rounded-xl border outline-none"
+                  style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px]" style={{ color: 'var(--text-secondary)' }}>职责简介</label>
+                <textarea
+                  rows={3}
+                  value={editSummary}
+                  onInput={(e) => setEditSummary((e.target as HTMLTextAreaElement).value)}
+                  class="w-full px-2.5 py-1.5 rounded-xl border outline-none resize-none"
+                  style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  await onPatchBot(
+                    {
+                      name: editName.trim() || bot.name,
+                      emoji: editEmoji.trim() || bot.emoji,
+                      role_summary: editSummary.trim() || bot.role_summary,
+                    },
+                    '角色资料已更新',
+                  );
+                  setSubView('root');
+                }}
+                class="w-full py-2 rounded-xl font-medium cursor-pointer"
+                style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+              >
+                保存资料
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Settings SubView: Model */}
+        {subView === 'model' && (
+          <div class="flex-1 overflow-y-auto px-3 pb-4 space-y-3 text-xs">
+            <div
+              class="rounded-2xl border p-3.5 space-y-3"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div class="space-y-1">
+                <label class="block text-[11px]" style={{ color: 'var(--text-secondary)' }}>绑定模型服务商</label>
+                <select
+                  value={bot.provider_id || ''}
+                  onChange={(e) => {
+                    const val = (e.target as HTMLSelectElement).value;
+                    void onPatchBot({ provider_id: val || null }, '已更新模型服务商');
+                  }}
+                  class="w-full px-2.5 py-2 rounded-xl border"
+                  style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                >
+                  <option value="">跟随默认可用</option>
+                  {providers.value.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.default_model})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div class="space-y-1">
+                <label class="block text-[11px]" style={{ color: 'var(--text-secondary)' }}>覆盖模型名称（可选）</label>
+                <div class="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={editModel}
+                    onInput={(e) => setEditModel((e.target as HTMLInputElement).value)}
+                    placeholder="留空用服务商默认模型"
+                    class="flex-1 px-2.5 py-1.5 rounded-xl border outline-none"
+                    style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onPatchBot({ model: editModel.trim() || null }, '已保存模型覆盖')}
+                    class="px-3 py-1.5 rounded-xl font-medium cursor-pointer shrink-0"
+                    style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                  >
+                    应用
+                  </button>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => openSettings('providers')}
+                class="w-full py-2 rounded-xl border text-center cursor-pointer"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+              >
+                管理全部模型服务商与 API Key →
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Settings SubView: Tools */}
+        {subView === 'tools' && (
+          <div class="flex-1 overflow-y-auto px-3 pb-4 space-y-2 text-xs">
+            <div
+              class="rounded-2xl border overflow-hidden"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              {allTools.value.map((t, idx) => {
+                const enabled = bot.allowed_tools.includes(t.name);
+                return (
+                  <label
+                    key={t.name}
+                    class="om-nav-row flex items-start gap-2.5 px-3.5 py-2.5 cursor-pointer"
+                    style={{ borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none' }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={enabled}
+                      onChange={() => onToggleBotTool(t.name)}
+                      class="mt-0.5"
+                    />
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="font-mono font-medium truncate">{t.name}</span>
+                        <span
+                          class="text-[10px] shrink-0"
+                          style={{
+                            color:
+                              t.risk === 'physical_delete'
+                                ? 'var(--danger)'
+                                : t.risk === 'reversible_write'
+                                  ? 'var(--warn)'
+                                  : 'var(--text-muted)',
+                          }}
+                        >
+                          {t.risk === 'physical_delete'
+                            ? '必审'
+                            : t.risk === 'reversible_write'
+                              ? '可逆'
+                              : '只读'}
+                        </span>
+                      </div>
+                      <div class="text-[11px] mt-0.5 leading-snug" style={{ color: 'var(--text-muted)' }}>
+                        {t.description}
+                      </div>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Settings SubView: Allowed Roots */}
+        {subView === 'roots' && (
+          <div class="flex-1 overflow-y-auto px-3 pb-4 space-y-3 text-xs">
+            <div
+              class="rounded-2xl border overflow-hidden"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              {allowedRoots.value.length === 0 ? (
+                <div class="p-4 text-center space-y-2">
+                  <div style={{ color: 'var(--text-muted)' }}>尚未配置全局白名单共享目录</div>
+                  <button
+                    type="button"
+                    onClick={() => openSettings('roots')}
+                    class="px-3 py-1.5 rounded-xl font-medium cursor-pointer"
+                    style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                  >
+                    前往全局设置添加目录
+                  </button>
+                </div>
+              ) : (
+                allowedRoots.value.map((r, idx) => {
+                  const enabled = bot.allowed_roots.includes(r);
+                  return (
+                    <label
+                      key={r}
+                      class="om-nav-row flex items-center gap-2.5 px-3.5 py-2.5 cursor-pointer"
+                      style={{ borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none' }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={enabled}
+                        onChange={() => onToggleBotRoot(r)}
+                      />
+                      <span class="font-mono text-[11px] truncate">{r}</span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Settings SubView: Access Mode */}
+        {subView === 'access' && (
+          <div class="flex-1 overflow-y-auto px-3 pb-4 space-y-2.5 text-xs">
+            {(
+              [
+                [
+                  'full',
+                  '完全访问（Full Access + Undo）',
+                  '常规只读与可逆写操作自动执行并记入撤销账本可一键回滚；物理删除始终强制弹审批卡。',
+                ],
+                [
+                  'ask',
+                  '逐次审批（Ask）',
+                  '所有可逆写与物理删除操作执行前均弹出内联审批卡，经主人允许一次后才执行。',
+                ],
+              ] as Array<[ApprovalMode, string, string]>
+            ).map(([m, title, desc]) => {
+              const active = bot.approval_mode === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => onPatchBot({ approval_mode: m }, `已切换为 ${m === 'full' ? '完全访问' : '逐次审批'}`)}
+                  class="w-full rounded-2xl border p-3.5 text-left cursor-pointer transition space-y-1"
+                  style={{
+                    background: 'var(--bg-card)',
+                    borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                  }}
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-medium">{title}</span>
+                    {active && <span style={{ color: 'var(--accent)' }}>✓</span>}
+                  </div>
+                  <p class="text-[11px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                    {desc}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </aside>
+    );
+  }
+
+  // =========================================================================
+  // OpenMausBot-style Main Right Inspector (Screenshot #1: 活动 | 资料库)
+  // =========================================================================
+  return (
+    <aside
+      class="w-[300px] shrink-0 h-full flex flex-col select-none"
+      style={{ background: 'var(--bg-panel)' }}
+    >
+      {/* Top Circular Controls Row: Settings / More / Close */}
+      <div class="px-3.5 pt-2 pb-1 flex items-center justify-between relative">
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setView('settings');
+              setSubView('root');
+            }}
+            class="om-icon-btn w-8 h-8"
+            title="机器人设置"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMoreMenuOpen(!moreMenuOpen)}
+            data-active={moreMenuOpen ? 'true' : 'false'}
+            class="om-icon-btn w-8 h-8"
+            title="更多角色操作"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+              <circle cx="5" cy="12" r="1.8" />
+              <circle cx="12" cy="12" r="1.8" />
+              <circle cx="19" cy="12" r="1.8" />
+            </svg>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={closePanel}
+          class="om-icon-btn w-8 h-8"
+          title="收起右侧面板"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+
+        {moreMenuOpen && (
+          <div
+            class="absolute left-3.5 top-12 w-48 rounded-2xl border p-1.5 shadow-2xl z-30 text-xs space-y-0.5"
+            style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-strong)' }}
+          >
             <button
               type="button"
-              onClick={() => onSave(conflict.currentHash)}
-              class="px-2 py-1 rounded cursor-pointer font-medium"
-              style={{ background: 'var(--warn)', color: '#0b1120' }}
+              onClick={() => {
+                setView('settings');
+                setSubView('root');
+                setMoreMenuOpen(false);
+              }}
+              class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
             >
-              用我的草稿覆盖
+              打开机器人设置
             </button>
             <button
               type="button"
               onClick={() => {
-                setDraft(conflict.currentText);
-                setConflict(null);
-                setDirty(false);
+                void onPatchBot({ pinned: !bot.pinned });
+                setMoreMenuOpen(false);
               }}
-              class="px-2 py-1 rounded border cursor-pointer"
-              style={{ borderColor: 'var(--border-strong)' }}
+              class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
             >
-              采用最新版本
+              {bot.pinned ? '取消置顶' : '置顶到侧边栏'}
             </button>
-          </div>
-        </div>
-      )}
-
-      {/* Editor */}
-      <div class="flex-1 p-3 flex flex-col min-h-0">
-        <textarea
-          value={draft}
-          onInput={(e) => {
-            setDraft((e.target as HTMLTextAreaElement).value);
-            setDirty(true);
-          }}
-          class="flex-1 w-full resize-none p-2.5 rounded-xl border text-xs font-mono leading-relaxed outline-none"
-          style={{
-            background: 'var(--bg-input)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-primary)',
-          }}
-        />
-
-        <div class="mt-2 flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={saving || !dirty}
-            onClick={() => onSave()}
-            class="flex-1 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-40"
-            style={{ background: 'var(--accent)', color: '#0b1120' }}
-          >
-            {saving ? '保存中...' : '保存修改'}
-          </button>
-          {tab === 'MEMORY.md' && (
             <button
               type="button"
-              onClick={onTidy}
-              class="px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer"
-              style={{
-                background: 'var(--bg-card)',
-                borderColor: 'var(--border-strong)',
-                color: 'var(--text-primary)',
+              onClick={() => {
+                openKnowledgeFile('SOUL.md');
+                setMoreMenuOpen(false);
               }}
-              title="去重、清理黑名单并按需归档"
+              class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
             >
-              一键整理
+              编辑人设 SOUL.md
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setShowJournal(!showJournal)}
-            class="px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer"
-            style={{
-              background: showJournal ? 'var(--accent-soft)' : 'var(--bg-card)',
-              borderColor: 'var(--border-strong)',
-              color: showJournal ? 'var(--accent)' : 'var(--text-primary)',
-            }}
-          >
-            日记
-          </button>
-        </div>
-
-        {/* Out-of-workspace Memory Journal */}
-        {showJournal && (
-          <div
-            class="mt-2 max-h-40 overflow-y-auto rounded-xl border p-2 space-y-1.5 text-[11px]"
-            style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
-          >
-            {journal.length === 0 ? (
-              <div style={{ color: 'var(--text-muted)' }}>暂无记忆变更日记</div>
-            ) : (
-              journal.slice(0, 12).map((j) => (
-                <div
-                  key={j.id}
-                  class="flex items-center justify-between gap-2 pb-1 border-b last:border-b-0"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  <div class="min-w-0">
-                    <div class="truncate font-mono">
-                      {j.op} · {j.rel_path}
-                    </div>
-                    <div class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                      {new Date(j.ts).toLocaleString()}
-                    </div>
-                  </div>
+            {!bot.builtin && (
+              confirmDelete ? (
+                <div class="px-2 py-1.5 flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => onRevertJournal(j.id)}
-                    class="shrink-0 px-2 py-0.5 rounded border cursor-pointer"
-                    style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+                    onClick={onDeleteBot}
+                    class="flex-1 py-1 rounded-lg font-medium cursor-pointer"
+                    style={{ background: 'var(--danger)', color: '#fff' }}
                   >
-                    撤销
+                    确认删除
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    class="px-2 py-1 rounded-lg border cursor-pointer"
+                    style={{ borderColor: 'var(--border-strong)' }}
+                  >
+                    取消
                   </button>
                 </div>
-              ))
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
+                  style={{ color: 'var(--danger)' }}
+                >
+                  删除该自定义角色
+                </button>
+              )
             )}
           </div>
         )}
       </div>
+
+      {/* Centered Bot Hero Identity */}
+      <div class="px-5 pt-2 pb-3.5 flex flex-col items-center text-center">
+        <BotAvatar
+          emoji={bot.emoji}
+          color={bot.color}
+          size="xl"
+          isChief={bot.id === 'xiaozhi'}
+          showCrown={bot.id === 'xiaozhi'}
+        />
+        <h3 class="text-[15px] font-semibold mt-2.5 tracking-tight">
+          {bot.name}
+          {room && (
+            <span
+              class="ml-1.5 text-[11px] font-normal px-1.5 py-0.5 rounded-full"
+              style={{ background: 'var(--bg-card)', color: 'var(--text-secondary)' }}
+            >
+              主管
+            </span>
+          )}
+        </h3>
+        <p
+          class="text-xs mt-1 leading-relaxed line-clamp-2"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          {bot.role_summary}
+        </p>
+
+        {/* Segmented Pill Switcher: 活动 | 资料库 */}
+        <div
+          class="mt-3.5 inline-flex p-0.5 rounded-full border text-xs"
+          style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+        >
+          {(
+            [
+              ['activity', '活动'],
+              ['knowledge', '资料库'],
+            ] as Array<[InspectorMode, string]>
+          ).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setMode(k)}
+              class="px-4 py-1 rounded-full font-medium cursor-pointer transition"
+              style={{
+                background: mode === k ? 'var(--bg-elevated)' : 'transparent',
+                color: mode === k ? 'var(--text-primary)' : 'var(--text-muted)',
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Main Content Area: Activity vs Knowledge */}
+      {mode === 'activity' ? (
+        <div class="flex-1 overflow-y-auto px-3.5 pb-4 space-y-4">
+          {/* 对话 (Threads) Section */}
+          <section class="space-y-1.5">
+            <div class="flex items-center justify-between px-1">
+              <span class="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                对话
+              </span>
+              <div class="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setThreadSearchOpen(!threadSearchOpen);
+                    if (threadSearchOpen) setThreadQuery('');
+                  }}
+                  class="w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer transition"
+                  style={{ color: threadSearchOpen ? 'var(--accent)' : 'var(--text-muted)' }}
+                  title="搜索对话线程"
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <circle cx="11" cy="11" r="7" />
+                    <path d="m20 20-3.5-3.5" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  onClick={onNewThread}
+                  class="w-6 h-6 rounded-md inline-flex items-center justify-center cursor-pointer transition"
+                  style={{ color: 'var(--text-muted)' }}
+                  title="新建对话线程"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M12 5v14M5 12h14" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            {threadSearchOpen && (
+              <input
+                type="text"
+                value={threadQuery}
+                onInput={(e) => setThreadQuery((e.target as HTMLInputElement).value)}
+                placeholder="筛选会话标题..."
+                class="w-full px-2.5 py-1.5 rounded-xl border text-xs outline-none"
+                style={{
+                  background: 'var(--bg-card)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-primary)',
+                }}
+              />
+            )}
+
+            <div
+              class="rounded-2xl border overflow-hidden"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              {visibleThreads.map((t, i) => {
+                const active = activeThreadId.value === t.id;
+                return (
+                  <div
+                    key={t.id}
+                    onClick={() => selectThread(t.id)}
+                    data-active={active ? 'true' : 'false'}
+                    class="om-nav-row group flex items-center justify-between gap-2 px-3 py-2.5 text-xs cursor-pointer"
+                    style={{
+                      borderTop: i > 0 ? '1px solid var(--border-subtle)' : 'none',
+                    }}
+                  >
+                    <div class="flex items-center gap-2 min-w-0">
+                      <svg
+                        width="13"
+                        height="13"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        class="shrink-0"
+                        style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}
+                      >
+                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                      </svg>
+                      <span class="truncate font-medium">{t.is_main ? '主线程' : t.title}</span>
+                    </div>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      <span class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {formatRelativeTime(t.updated_at)}
+                      </span>
+                      {!t.is_main && (
+                        <button
+                          type="button"
+                          onClick={(e) => onDeleteThread(e, t.id)}
+                          class="opacity-0 group-hover:opacity-100 text-[11px] px-1 cursor-pointer"
+                          style={{ color: 'var(--text-muted)' }}
+                          title="删除线程"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {botThreads.length > 4 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllThreads(!showAllThreads)}
+                  class="w-full py-2 text-[11px] text-center cursor-pointer transition border-t"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {showAllThreads ? '收起 ▴' : `显示更多 (${botThreads.length - 4}) ›`}
+                </button>
+              )}
+            </div>
+          </section>
+
+          {/* Quick Settings Entry */}
+          <section class="space-y-1.5">
+            <div class="flex items-center justify-between px-1">
+              <span class="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                权限与配置
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setView('settings');
+                  setSubView('root');
+                }}
+                class="text-[11px] cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                全部设置 ›
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setView('settings');
+                setSubView('root');
+              }}
+              class="w-full rounded-2xl border p-3 text-xs space-y-2 text-left cursor-pointer transition"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div class="flex items-center justify-between">
+                <span style={{ color: 'var(--text-secondary)' }}>访问权限</span>
+                <span
+                  class="px-2 py-0.5 rounded-full text-[11px] font-medium"
+                  style={{
+                    background: bot.approval_mode === 'ask' ? 'var(--warn-soft)' : 'var(--accent-soft)',
+                    color: bot.approval_mode === 'ask' ? 'var(--warn)' : 'var(--accent)',
+                  }}
+                >
+                  {bot.approval_mode === 'ask' ? '逐次审批' : '完全访问'}
+                </span>
+              </div>
+              <div class="flex items-center justify-between">
+                <span style={{ color: 'var(--text-secondary)' }}>可用工具 · 目录</span>
+                <span class="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {bot.allowed_tools.length} 工具 · {bot.allowed_roots.length} 目录
+                </span>
+              </div>
+            </button>
+          </section>
+
+          {/* 宿主设备 Card */}
+          <section class="space-y-1.5">
+            <div class="px-1 text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+              宿主设备
+            </div>
+            <button
+              type="button"
+              onClick={() => openSettings('nas')}
+              class="w-full rounded-2xl border p-3 flex items-center justify-between gap-3 text-left cursor-pointer transition"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div class="min-w-0">
+                <div class="text-xs font-medium truncate">{bot.name} 的宿主 NAS</div>
+                <div class="text-[11px] mt-0.5 truncate" style={{ color: 'var(--text-muted)' }}>
+                  {pInfo
+                    ? pInfo.low_memory
+                      ? `低压保护 · 可用 ${pInfo.mem_available_mb} MB`
+                      : `运行中 · 可用 ${pInfo.mem_available_mb} MB`
+                    : '点击查看系统状态'}
+                </div>
+              </div>
+              <div
+                class="w-12 h-9 rounded-xl border flex items-center justify-center shrink-0"
+                style={{ background: 'var(--bg-stage)', borderColor: 'var(--border-subtle)' }}
+              >
+                <BotAvatar emoji={bot.emoji} color={bot.color} size="xs" isChief={bot.id === 'xiaozhi'} />
+              </div>
+            </button>
+          </section>
+        </div>
+      ) : (
+        /* 资料库 (Knowledge / Transparent 4-layer Memory Editor) */
+        <div class="flex-1 flex flex-col min-h-0 px-3.5 pb-3">
+          <div class="flex flex-wrap gap-1 pb-2">
+            {(
+              [
+                ['MEMORY.md', '记忆'],
+                ['SOUL.md', '人设'],
+                ['ABOUT_ME.md', '主人'],
+                ['TEAM.md', '共享'],
+                ...(canThreadNote ? [['thread', '会话笔记']] : []),
+              ] as Array<[MemTab, string]>
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => {
+                  setTab(k);
+                  setDirty(false);
+                  setConflict(null);
+                }}
+                class="px-2.5 py-1 rounded-full text-[11px] cursor-pointer transition"
+                style={{
+                  background: tab === k ? 'var(--bg-elevated)' : 'transparent',
+                  color: tab === k ? 'var(--text-primary)' : 'var(--text-muted)',
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {fileView && (
+            <div class="pb-2 text-[11px]">
+              <div class="flex justify-between mb-1" style={{ color: 'var(--text-muted)' }}>
+                <span>
+                  {fileView.max_lines ? `${fileView.lines} / ${fileView.max_lines} 行` : `${fileView.lines} 行`}
+                </span>
+                <span>
+                  {(fileView.bytes / 1024).toFixed(1)} / {(fileView.max_bytes / 1024).toFixed(0)} KB ({linePct}%)
+                </span>
+              </div>
+              <div class="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-card)' }}>
+                <div class="h-full transition-all rounded-full" style={{ width: `${linePct}%`, background: barColor }} />
+              </div>
+            </div>
+          )}
+
+          {conflict && (
+            <div
+              class="mb-2 p-2.5 rounded-xl border text-[11px] space-y-1.5"
+              style={{ background: 'var(--warn-soft)', borderColor: 'var(--warn)' }}
+            >
+              <div class="font-medium">⚠️ 检测到后台并发更新，您的草稿已保留：</div>
+              <pre
+                class="max-h-20 overflow-y-auto p-1.5 rounded-lg text-[10px]"
+                style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
+              >
+                {conflict.currentText}
+              </pre>
+              <div class="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onSave(conflict.currentHash)}
+                  class="px-2 py-1 rounded-lg cursor-pointer font-medium"
+                  style={{ background: 'var(--warn)', color: 'var(--accent-contrast)' }}
+                >
+                  用我的草稿覆盖
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraft(conflict.currentText);
+                    setConflict(null);
+                    setDirty(false);
+                  }}
+                  class="px-2 py-1 rounded-lg border cursor-pointer"
+                  style={{ borderColor: 'var(--border-strong)' }}
+                >
+                  采用最新版本
+                </button>
+              </div>
+            </div>
+          )}
+
+          <textarea
+            value={draft}
+            onInput={(e) => {
+              setDraft((e.target as HTMLTextAreaElement).value);
+              setDirty(true);
+            }}
+            class="flex-1 w-full resize-none p-3 rounded-2xl border text-xs font-mono leading-relaxed outline-none select-text"
+            style={{
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-primary)',
+            }}
+          />
+
+          <div class="mt-2 flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={saving || !dirty}
+              onClick={() => onSave()}
+              class="flex-1 py-1.5 rounded-xl text-xs font-medium cursor-pointer disabled:opacity-40"
+              style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+            >
+              {saving ? '保存中...' : '保存修改'}
+            </button>
+            {tab === 'MEMORY.md' && (
+              <button
+                type="button"
+                onClick={onTidy}
+                class="px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer"
+                style={{
+                  background: 'var(--bg-card)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+                title="去重、清理黑名单并按需归档"
+              >
+                整理
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowJournal(!showJournal)}
+              class="px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer"
+              style={{
+                background: showJournal ? 'var(--accent-soft)' : 'var(--bg-card)',
+                borderColor: showJournal ? 'var(--accent)' : 'var(--border-subtle)',
+                color: showJournal ? 'var(--accent)' : 'var(--text-primary)',
+              }}
+            >
+              日记
+            </button>
+          </div>
+
+          {showJournal && (
+            <div
+              class="mt-2 max-h-36 overflow-y-auto rounded-2xl border p-2.5 space-y-1.5 text-[11px]"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              {journal.length === 0 ? (
+                <div style={{ color: 'var(--text-muted)' }}>暂无记忆变更日记</div>
+              ) : (
+                journal.slice(0, 12).map((j) => (
+                  <div
+                    key={j.id}
+                    class="flex items-center justify-between gap-2 pb-1.5 border-b last:border-b-0 last:pb-0"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div class="min-w-0">
+                      <div class="truncate font-mono">
+                        {j.op} · {j.rel_path}
+                      </div>
+                      <div class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        {new Date(j.ts).toLocaleString()}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onRevertJournal(j.id)}
+                      class="shrink-0 px-2 py-0.5 rounded-lg border cursor-pointer"
+                      style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+                    >
+                      撤销
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

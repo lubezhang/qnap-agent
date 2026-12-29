@@ -44,7 +44,9 @@ export const toastMessage = signal<{ text: string; kind: 'info' | 'error' | 'war
 // UI overlays
 export const showSettings = signal<boolean>(false);
 export const settingsTab = signal<'providers' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit'>('providers');
+export const showCreateBot = signal<boolean>(false);
 export const showUndoDrawer = signal<boolean>(false);
+export const desktopRightOpen = signal<boolean>(true);
 export const mobileLeftOpen = signal<boolean>(false);
 export const mobileRightOpen = signal<boolean>(false);
 
@@ -227,6 +229,9 @@ export function connectSse() {
     'request.resolved',
     'undo.recorded',
     'memory.updated',
+    'bot.created',
+    'bot.updated',
+    'bot.deleted',
     'update.status',
     'resync_required',
   ];
@@ -354,6 +359,65 @@ function reduceRuntimeEvent(type: string, ev: any) {
     }
     case 'memory.updated': {
       memoryRevision.value = memoryRevision.value + 1;
+      break;
+    }
+    case 'bot.created': {
+      const createdBot = payload?.bot as BotProfile | undefined;
+      const mainThread = payload?.main_thread as Thread | undefined;
+      const joinedRooms: string[] = Array.isArray(payload?.joined_rooms)
+        ? payload.joined_rooms
+        : [];
+      if (createdBot?.id) {
+        const rest = bots.value.filter((b) => b.id !== createdBot.id);
+        bots.value = [...rest, createdBot];
+      }
+      if (mainThread?.id) {
+        const rest = threads.value.filter((t) => t.id !== mainThread.id);
+        threads.value = [mainThread, ...rest];
+      }
+      if (createdBot?.id && joinedRooms.length > 0) {
+        rooms.value = rooms.value.map((r) =>
+          joinedRooms.includes(r.id) && !r.member_bot_ids.includes(createdBot.id)
+            ? { ...r, member_bot_ids: [...r.member_bot_ids, createdBot.id] }
+            : r,
+        );
+      }
+      if (createdBot?.name && payload?.created_by && payload.created_by !== 'owner') {
+        showToast(`✨ 已创建新角色：${createdBot.emoji} ${createdBot.name}`);
+      }
+      break;
+    }
+    case 'bot.updated': {
+      const updatedBot = payload as BotProfile | undefined;
+      if (updatedBot?.id) {
+        bots.value = bots.value.map((b) => (b.id === updatedBot.id ? updatedBot : b));
+      }
+      break;
+    }
+    case 'bot.deleted': {
+      const deletedId: string | undefined = payload?.bot_id || botId;
+      if (deletedId) {
+        bots.value = bots.value.filter((b) => b.id !== deletedId);
+        const removedThreadIds = new Set(
+          threads.value
+            .filter((t) => t.kind === 'direct' && t.bot_id === deletedId)
+            .map((t) => t.id),
+        );
+        threads.value = threads.value.filter((t) => !removedThreadIds.has(t.id));
+        rooms.value = rooms.value.map((r) => ({
+          ...r,
+          member_bot_ids: r.member_bot_ids.filter((m) => m !== deletedId),
+        }));
+        if (activeThreadId.value && removedThreadIds.has(activeThreadId.value)) {
+          const fallback =
+            threads.value.find((t) => t.id === 'thread-main-xiaozhi') || threads.value[0] || null;
+          if (fallback) {
+            void selectThread(fallback.id);
+          } else {
+            activeThreadId.value = null;
+          }
+        }
+      }
       break;
     }
     case 'update.status': {

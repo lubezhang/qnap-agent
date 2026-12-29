@@ -9,15 +9,21 @@ import {
   activeThreadId,
   appendLocalMessage,
   bots,
+  desktopRightOpen,
   loadBootstrap,
   messagesByThread,
-  mobileLeftOpen,
   mobileRightOpen,
+  openSettings,
+  providers,
   runningThreads,
+  selectThread,
+  showCreateBot,
   showToast,
   streamingDrafts,
+  threads,
 } from '../state/store';
 import type { ApprovalMode } from '../types';
+import { BotAvatar } from './BotAvatar';
 import { ActivityCapsule, ApprovalOrQuestionCard, UndoReceiptBar } from './InlineCards';
 
 marked.setOptions({ breaks: true, gfm: true });
@@ -25,6 +31,34 @@ marked.setOptions({ breaks: true, gfm: true });
 function renderMarkdown(md: string): string {
   const html = marked.parse(md || '', { async: false }) as string;
   return DOMPurify.sanitize(html);
+}
+
+function formatTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function formatDateDivider(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  const msgKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  const yesterday = new Date(now.getTime() - 86400_000);
+  const yKey = `${yesterday.getFullYear()}-${yesterday.getMonth()}-${yesterday.getDate()}`;
+  const hhmm = formatTime(iso);
+  if (msgKey === todayKey) return `今天 ${hhmm}`;
+  if (msgKey === yKey) return `昨天 ${hhmm}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+}
+
+function shouldShowDivider(prevIso: string | null, currIso: string): boolean {
+  if (!prevIso) return true;
+  const a = new Date(prevIso).getTime();
+  const b = new Date(currIso).getTime();
+  if (Number.isNaN(a) || Number.isNaN(b)) return false;
+  return b - a > 20 * 60 * 1000;
 }
 
 export function ChatStream() {
@@ -37,6 +71,8 @@ export function ChatStream() {
 
   const [input, setInput] = useState('');
   const [mentionOpen, setMentionOpen] = useState(false);
+  const [threadMenuOpen, setThreadMenuOpen] = useState(false);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -50,9 +86,29 @@ export function ChatStream() {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, activeDrafts.length, activeDrafts.map((d) => d.text.length).join(',')]);
 
+  useEffect(() => {
+    setThreadMenuOpen(false);
+    setPlusMenuOpen(false);
+  }, [tid]);
+
   const roomMembers = room
     ? bots.value.filter((b) => room.member_bot_ids.includes(b.id))
     : [];
+
+  const botThreads =
+    !room && bot
+      ? threads.value.filter((t) => !t.archived && t.kind === 'direct' && t.bot_id === bot.id)
+      : [];
+
+  const resolvedProvider = (() => {
+    const pid = thread?.provider_override || bot?.provider_id;
+    const found = pid
+      ? providers.value.find((p) => p.id === pid)
+      : providers.value.find((p) => p.enabled) || providers.value[0];
+    if (!found) return null;
+    const modelName = thread?.model_override || bot?.model || found.default_model;
+    return `${found.name} · ${modelName}`;
+  })();
 
   function onInputChange(val: string) {
     setInput(val);
@@ -64,9 +120,25 @@ export function ChatStream() {
   }
 
   function insertMention(name: string) {
-    const replaced = input.replace(/@[^\s@]*$/, `@${name} `);
+    const replaced = input.includes('@')
+      ? input.replace(/@[^\s@]*$/, `@${name} `)
+      : `${input}${input && !input.endsWith(' ') ? ' ' : ''}@${name} `;
     setInput(replaced);
     setMentionOpen(false);
+    setPlusMenuOpen(false);
+  }
+
+  async function onNewThreadForActiveBot() {
+    if (!bot || room) return;
+    try {
+      const th = await api.createThread(bot.id);
+      await loadBootstrap();
+      await selectThread(th.id);
+      setThreadMenuOpen(false);
+      setPlusMenuOpen(false);
+    } catch (err: any) {
+      showToast(err?.message || '新建会话失败', 'error');
+    }
   }
 
   async function onSend(e?: Event) {
@@ -75,6 +147,7 @@ export function ChatStream() {
     const text = input.trim();
     setInput('');
     setMentionOpen(false);
+    setPlusMenuOpen(false);
     setSending(true);
     try {
       const res = await api.submitTurn(tid, text);
@@ -107,6 +180,7 @@ export function ChatStream() {
     try {
       await api.patchThread(thread.id, { approval_override: mode });
       await loadBootstrap();
+      setPlusMenuOpen(false);
     } catch (err: any) {
       showToast(err?.message || '更新线程权限失败', 'error');
     }
@@ -114,7 +188,14 @@ export function ChatStream() {
 
   if (!thread) {
     return (
-      <main class="flex-1 flex items-center justify-center text-sm" style={{ color: 'var(--text-muted)' }}>
+      <main
+        class="flex-1 min-w-0 h-full flex items-center justify-center rounded-2xl border text-sm"
+        style={{
+          background: 'var(--bg-stage)',
+          borderColor: 'var(--border-subtle)',
+          color: 'var(--text-muted)',
+        }}
+      >
         请选择左侧角色或群聊室开始对话
       </main>
     );
@@ -123,264 +204,544 @@ export function ChatStream() {
   const effectiveMode = thread.approval_override || bot?.approval_mode || 'full';
 
   return (
-    <main class="flex-1 min-w-0 h-full flex flex-col" style={{ background: 'var(--bg-app)' }}>
-      {/* Header */}
-      <header
-        class="px-4 py-3 border-b flex items-center justify-between gap-3 shrink-0"
-        style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
-      >
-        <div class="flex items-center gap-2.5 min-w-0">
+    <main
+      class="flex-1 min-w-0 h-full flex flex-col rounded-2xl border overflow-hidden relative"
+      style={{
+        background: 'var(--bg-stage)',
+        borderColor: 'var(--border-subtle)',
+      }}
+    >
+      {/* OpenMausBot-style Minimal Floating Top Bar */}
+      <header class="h-14 px-4 flex items-center justify-between gap-2 shrink-0 relative z-10">
+        <div class="w-8 hidden sm:block" />
+
+        {/* Center Identity & Thread Switcher Pill */}
+        <div class="relative flex items-center justify-center min-w-0">
           <button
             type="button"
-            onClick={() => (mobileLeftOpen.value = true)}
-            class="md:hidden px-2 py-1 rounded border text-xs cursor-pointer"
-            style={{ borderColor: 'var(--border-strong)' }}
+            onClick={() => setThreadMenuOpen(!threadMenuOpen)}
+            class="inline-flex items-center gap-2 pl-2 pr-3 py-1 rounded-full border cursor-pointer transition max-w-full"
+            style={{
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-primary)',
+            }}
           >
-            ☰
+            {room ? (
+              <BotAvatar isRoom size="xs" />
+            ) : (
+              <BotAvatar
+                emoji={bot?.emoji}
+                color={bot?.color}
+                size="xs"
+                isChief={bot?.id === 'xiaozhi'}
+              />
+            )}
+            <span class="text-[13px] font-medium truncate">
+              {room ? room.name : bot?.name || thread.title}
+            </span>
+            {!room && !thread.is_main && (
+              <span
+                class="text-[11px] truncate max-w-[110px] hidden sm:inline"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                · {thread.title}
+              </span>
+            )}
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <path d="m6 9 6 6 6-6" />
+            </svg>
           </button>
-          <span class="text-lg">{room ? '🏠' : bot?.emoji || '💬'}</span>
-          <div class="min-w-0">
-            <h2 class="text-sm font-semibold truncate">{thread.title}</h2>
-            <p class="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
-              {room
-                ? `群聊成员：${roomMembers.map((m) => `${m.emoji}${m.name}`).join(' · ')}`
-                : bot?.role_summary || ''}
-            </p>
-          </div>
+
+          {threadMenuOpen && (
+            <div
+              class="absolute top-full mt-2 w-64 rounded-2xl border p-2 shadow-2xl z-30 text-xs"
+              style={{
+                background: 'var(--bg-modal)',
+                borderColor: 'var(--border-strong)',
+              }}
+            >
+              {room ? (
+                <div class="space-y-1.5 p-1">
+                  <div class="font-medium text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    群聊成员（{roomMembers.length}）
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    {roomMembers.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          insertMention(m.name);
+                          setThreadMenuOpen(false);
+                        }}
+                        class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border cursor-pointer"
+                        style={{
+                          background: 'var(--bg-card)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <span>{m.emoji}</span>
+                        <span>@{m.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div class="space-y-1">
+                  <div class="flex items-center justify-between px-2 py-1">
+                    <span class="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                      切换对话线程
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onNewThreadForActiveBot}
+                      class="text-[11px] cursor-pointer"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      + 新建
+                    </button>
+                  </div>
+                  <div class="max-h-52 overflow-y-auto space-y-0.5">
+                    {botThreads.map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          void selectThread(t.id);
+                          setThreadMenuOpen(false);
+                        }}
+                        data-active={t.id === tid ? 'true' : 'false'}
+                        class="om-nav-row w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer"
+                      >
+                        <span class="truncate">{t.is_main ? '主线程' : t.title}</span>
+                        <span class="text-[10px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                          {formatTime(t.updated_at)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
-        <div class="flex items-center gap-2 shrink-0">
+        {/* Right Model Pill + Quick Controls */}
+        <div class="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={() =>
-              onToggleThreadApproval(effectiveMode === 'full' ? 'ask' : 'full')
-            }
-            class="text-[11px] px-2.5 py-1 rounded-full border cursor-pointer"
+            onClick={() => openSettings('providers')}
+            class="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
+            style={{ color: 'var(--text-secondary)' }}
+            title="点击配置模型服务商"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+              <rect x="4" y="4" width="16" height="16" rx="2" />
+              <path d="M9 9h6v6H9z" />
+            </svg>
+            <span class="truncate max-w-[160px]">{resolvedProvider || '未配置模型'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onToggleThreadApproval(effectiveMode === 'full' ? 'ask' : 'full')}
+            class="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] border cursor-pointer transition"
             style={{
-              background: effectiveMode === 'ask' ? 'var(--warn-soft)' : 'var(--success-soft)',
-              borderColor: effectiveMode === 'ask' ? 'var(--warn)' : 'var(--success)',
-              color: 'var(--text-primary)',
+              background: effectiveMode === 'ask' ? 'var(--warn-soft)' : 'transparent',
+              borderColor: effectiveMode === 'ask' ? 'var(--warn)' : 'var(--border-subtle)',
+              color: effectiveMode === 'ask' ? 'var(--warn)' : 'var(--text-secondary)',
             }}
             title="点击切换当前会话权限模式（物理删除始终强制审批）"
           >
-            {effectiveMode === 'ask' ? '🛡️ Ask 逐次确认' : '⚡ Full + Undo'}
+            <span>{effectiveMode === 'ask' ? 'Ask' : 'Full'}</span>
           </button>
-          <button
-            type="button"
-            onClick={() => (mobileRightOpen.value = true)}
-            class="lg:hidden px-2 py-1 rounded border text-xs cursor-pointer"
-            style={{ borderColor: 'var(--border-strong)' }}
-          >
-            记忆
-          </button>
-        </div>
-      </header>
 
-      {/* Message Stream */}
-      <div class="flex-1 overflow-y-auto px-4 py-4 space-y-3">
-        {messages.length === 0 && activeDrafts.length === 0 && (
-          <div class="h-full flex flex-col items-center justify-center text-center py-12 opacity-80">
-            <div class="text-4xl mb-3">{room ? '🏠' : bot?.emoji || '🧭'}</div>
-            <div class="text-sm font-medium mb-1">
-              {room ? `欢迎来到 #${room.name}` : `开始与 ${bot?.name || '小智'} 对话`}
-            </div>
-            <p class="text-xs max-w-md leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-              {room
-                ? '直接发言由主管小智承接，或输入 @小维 @小知 并行点名多位专员干活。'
-                : '默认采用 Full Access + Undo 低打扰模式；物理删除始终强制弹出审批卡。'}
-            </p>
-          </div>
-        )}
-
-        {messages.map((m) => {
-          if (m.role === 'activity') return <ActivityCapsule key={m.id} msg={m} />;
-          if (m.role === 'undo') return <UndoReceiptBar key={m.id} msg={m} />;
-          if (m.role === 'approval' || m.role === 'question') {
-            return <ApprovalOrQuestionCard key={m.id} msg={m} />;
-          }
-          if (m.role === 'system') {
-            return (
-              <div
-                key={m.id}
-                class="text-xs px-3 py-2 rounded-lg border mx-auto max-w-2xl"
-                style={{
-                  background: 'var(--bg-card)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                {m.content}
-              </div>
-            );
-          }
-
-          const isUser = m.role === 'user';
-          const senderBot = m.bot_id ? bots.value.find((b) => b.id === m.bot_id) : null;
-
-          return (
-            <div key={m.id} class={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
-              <div
-                class="max-w-[85%] md:max-w-[78%] rounded-2xl px-4 py-2.5 border"
-                style={{
-                  background: isUser ? 'var(--accent-soft)' : 'var(--bg-card)',
-                  borderColor: isUser
-                    ? 'var(--accent)'
-                    : senderBot?.color
-                      ? `${senderBot.color}55`
-                      : 'var(--border-subtle)',
-                }}
-              >
-                {!isUser && senderBot && (
-                  <div class="flex items-center gap-1.5 mb-1 text-xs font-medium" style={{ color: senderBot.color }}>
-                    <span>{senderBot.emoji}</span>
-                    <span>{senderBot.name}</span>
-                  </div>
-                )}
-
-                {m.reasoning && (
-                  <details class="mb-2 text-xs">
-                    <summary class="cursor-pointer select-none" style={{ color: 'var(--text-muted)' }}>
-                      思考过程（点击展开）
-                    </summary>
-                    <div
-                      class="mt-1 p-2 rounded-lg whitespace-pre-wrap"
-                      style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
-                    >
-                      {m.reasoning}
-                    </div>
-                  </details>
-                )}
-
-                <div
-                  class="md-body text-sm"
-                  dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
-                />
-
-                {m.metadata?.steered && (
-                  <div class="text-[10px] mt-1" style={{ color: 'var(--text-muted)' }}>
-                    已作为运行中插话注入
-                  </div>
-                )}
-              </div>
-            </div>
-          );
-        })}
-
-        {/* Live Streaming Draft Bubbles */}
-        {activeDrafts.map((d) => {
-          const senderBot = bots.value.find((b) => b.id === d.bot_id);
-          return (
-            <div key={d.message_id} class="flex justify-start">
-              <div
-                class="max-w-[85%] md:max-w-[78%] rounded-2xl px-4 py-2.5 border"
-                style={{
-                  background: 'var(--bg-card)',
-                  borderColor: senderBot?.color || 'var(--accent)',
-                }}
-              >
-                <div class="flex items-center gap-1.5 mb-1 text-xs font-medium" style={{ color: senderBot?.color || 'var(--accent)' }}>
-                  <span>{senderBot?.emoji || '🤖'}</span>
-                  <span>{senderBot?.name || d.bot_id}</span>
-                  <span class="text-[10px] opacity-75">正在输出...</span>
-                </div>
-                {d.reasoning && (
-                  <details open class="mb-2 text-xs">
-                    <summary class="cursor-pointer" style={{ color: 'var(--text-muted)' }}>
-                      思考中...
-                    </summary>
-                    <div
-                      class="mt-1 p-2 rounded-lg whitespace-pre-wrap"
-                      style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
-                    >
-                      {d.reasoning}
-                    </div>
-                  </details>
-                )}
-                <div
-                  class="md-body text-sm"
-                  dangerouslySetInnerHTML={{ __html: renderMarkdown(d.text || '…') }}
-                />
-              </div>
-            </div>
-          );
-        })}
-
-        <div ref={endRef} />
-      </div>
-
-      {/* Composer */}
-      <form
-        onSubmit={onSend}
-        class="p-3 border-t relative shrink-0"
-        style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
-      >
-        {mentionOpen && roomMembers.length > 0 && (
-          <div
-            class="absolute bottom-full left-3 mb-2 rounded-xl border p-1.5 shadow-lg flex flex-wrap gap-1.5 z-20"
-            style={{ background: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
-          >
-            {roomMembers.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => insertMention(m.name)}
-                class="px-2.5 py-1 rounded-lg text-xs cursor-pointer flex items-center gap-1"
-                style={{ background: 'var(--bg-card)', color: 'var(--text-primary)' }}
-              >
-                <span>{m.emoji}</span>
-                <span>@{m.name}</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        <div class="flex items-end gap-2">
-          <textarea
-            rows={2}
-            value={input}
-            onInput={(e) => onInputChange((e.target as HTMLTextAreaElement).value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void onSend();
-              }
-            }}
-            placeholder={
-              isRunning
-                ? '角色运行中… 输入补充指令将作为 steer 插话融入下一轮'
-                : room
-                  ? '输入消息（支持 @小维 @小知 并行点名，Enter 发送）'
-                  : '输入消息（Enter 发送，Shift+Enter 换行）'
-            }
-            class="flex-1 resize-none px-3 py-2 rounded-xl border text-sm outline-none"
-            style={{
-              background: 'var(--bg-input)',
-              borderColor: 'var(--border-strong)',
-              color: 'var(--text-primary)',
-            }}
-          />
-
-          {isRunning && (
+          {!room && bot && (
             <button
               type="button"
-              onClick={onInterrupt}
-              class="px-3.5 py-2.5 rounded-xl text-xs font-medium cursor-pointer shrink-0"
-              style={{ background: 'var(--danger)', color: '#fff' }}
+              onClick={onNewThreadForActiveBot}
+              class="om-icon-btn w-7 h-7"
+              title="新建独立线程"
             >
-              停止
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+              </svg>
             </button>
           )}
 
           <button
-            type="submit"
-            disabled={sending || !input.trim()}
-            class="px-4 py-2.5 rounded-xl text-xs font-medium cursor-pointer shrink-0 disabled:opacity-40"
-            style={{ background: 'var(--accent)', color: '#0b1120' }}
+            type="button"
+            onClick={() => {
+              if (window.innerWidth >= 1024) {
+                desktopRightOpen.value = !desktopRightOpen.value;
+              } else {
+                mobileRightOpen.value = true;
+              }
+            }}
+            class="om-icon-btn w-7 h-7"
+            title="展开/收起右侧详情与资料库"
           >
-            {isRunning ? '插话' : '发送'}
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <rect x="3" y="3" width="18" height="18" rx="3" />
+              <path d="M15 3v18" />
+            </svg>
           </button>
         </div>
-      </form>
+      </header>
+
+      {/* Airy Message Stream */}
+      <div class="flex-1 overflow-y-auto px-3 sm:px-6 py-3">
+        <div class="max-w-[740px] mx-auto space-y-2.5">
+          {messages.length === 0 && activeDrafts.length === 0 && (
+            <div class="flex flex-col items-center justify-center text-center py-20 px-4">
+              {room ? (
+                <BotAvatar isRoom size="xl" />
+              ) : (
+                <BotAvatar
+                  emoji={bot?.emoji}
+                  color={bot?.color}
+                  size="xl"
+                  isChief={bot?.id === 'xiaozhi'}
+                  showCrown={bot?.id === 'xiaozhi'}
+                />
+              )}
+              <div class="text-base font-semibold mt-4">
+                {room ? room.name : bot?.name || '小智'}
+              </div>
+              <p
+                class="text-xs max-w-sm mt-1.5 leading-relaxed"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {room
+                  ? '直接发言由主管小智协调承接，或输入 @小维 @小知 并行点名多位专员处理任务。'
+                  : bot?.role_summary || '默认采用 Full Access + Undo 模式；物理删除始终强制弹审批卡。'}
+              </p>
+            </div>
+          )}
+
+          {messages.map((m, idx) => {
+            const prev = idx > 0 ? messages[idx - 1] : null;
+            const showDivider = shouldShowDivider(prev?.created_at || null, m.created_at);
+
+            const dividerNode = showDivider ? (
+              <div
+                class="text-center text-[11px] py-2 select-none"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {formatDateDivider(m.created_at)}
+              </div>
+            ) : null;
+
+            if (m.role === 'activity') {
+              return (
+                <div key={m.id}>
+                  {dividerNode}
+                  <ActivityCapsule msg={m} />
+                </div>
+              );
+            }
+            if (m.role === 'undo') {
+              return (
+                <div key={m.id}>
+                  {dividerNode}
+                  <UndoReceiptBar msg={m} />
+                </div>
+              );
+            }
+            if (m.role === 'approval' || m.role === 'question') {
+              return (
+                <div key={m.id}>
+                  {dividerNode}
+                  <ApprovalOrQuestionCard msg={m} />
+                </div>
+              );
+            }
+            if (m.role === 'system') {
+              return (
+                <div key={m.id}>
+                  {dividerNode}
+                  <div
+                    class="text-xs px-3.5 py-2 rounded-xl border mx-auto max-w-xl text-center"
+                    style={{
+                      background: 'var(--bg-card)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    {m.content}
+                  </div>
+                </div>
+              );
+            }
+
+            const isUser = m.role === 'user';
+            const senderBot = m.bot_id ? bots.value.find((b) => b.id === m.bot_id) : null;
+
+            return (
+              <div key={m.id}>
+                {dividerNode}
+                <div class={`group flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+                  {!isUser && room && senderBot && (
+                    <div class="flex items-center gap-1.5 mb-1 ml-1 text-[11px] font-medium">
+                      <BotAvatar emoji={senderBot.emoji} color={senderBot.color} size="xs" />
+                      <span style={{ color: senderBot.color }}>{senderBot.name}</span>
+                    </div>
+                  )}
+
+                  <div class={`flex items-end gap-1.5 max-w-full ${isUser ? 'justify-end' : 'justify-start'}`}>
+                    <div
+                      class={`${
+                        isUser ? 'max-w-[78%] sm:max-w-[72%]' : 'max-w-[88%] sm:max-w-[82%]'
+                      } rounded-[18px] px-4 py-2.5`}
+                      style={{
+                        background: isUser ? 'var(--bg-bubble-user)' : 'var(--bg-bubble-bot)',
+                        color: isUser ? 'var(--text-bubble-user)' : 'var(--text-primary)',
+                      }}
+                    >
+                      {m.reasoning && (
+                        <details class="mb-2 text-xs">
+                          <summary class="cursor-pointer select-none" style={{ color: 'var(--text-muted)' }}>
+                            思考过程
+                          </summary>
+                          <div
+                            class="mt-1.5 p-2.5 rounded-xl whitespace-pre-wrap leading-relaxed"
+                            style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
+                          >
+                            {m.reasoning}
+                          </div>
+                        </details>
+                      )}
+
+                      <div
+                        class="md-body text-[14px]"
+                        dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
+                      />
+
+                      {m.metadata?.steered && (
+                        <div class="text-[10px] mt-1 opacity-75">已作为运行中插话注入</div>
+                      )}
+                    </div>
+
+                    {!isUser && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(m.content);
+                          showToast('已复制回复内容');
+                        }}
+                        class="opacity-0 group-hover:opacity-100 w-6 h-6 rounded-full inline-flex items-center justify-center shrink-0 mb-1 cursor-pointer transition"
+                        style={{ color: 'var(--text-muted)' }}
+                        title="复制内容"
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                          <rect x="9" y="9" width="13" height="13" rx="2" />
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                        </svg>
+                      </button>
+                    )}
+                  </div>
+
+                  <div
+                    class={`text-[11px] mt-1 select-none ${isUser ? 'mr-1' : 'ml-1'}`}
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {formatTime(m.created_at)}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+
+          {/* Live Streaming Draft Bubbles */}
+          {activeDrafts.map((d) => {
+            const senderBot = bots.value.find((b) => b.id === d.bot_id);
+            return (
+              <div key={d.message_id} class="flex flex-col items-start">
+                {room && senderBot && (
+                  <div class="flex items-center gap-1.5 mb-1 ml-1 text-[11px] font-medium">
+                    <BotAvatar emoji={senderBot.emoji} color={senderBot.color} size="xs" />
+                    <span style={{ color: senderBot.color }}>{senderBot.name}</span>
+                  </div>
+                )}
+                <div
+                  class="max-w-[88%] sm:max-w-[82%] rounded-[18px] px-4 py-2.5"
+                  style={{
+                    background: 'var(--bg-bubble-bot)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  {d.reasoning && (
+                    <details open class="mb-2 text-xs">
+                      <summary class="cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+                        思考中...
+                      </summary>
+                      <div
+                        class="mt-1.5 p-2.5 rounded-xl whitespace-pre-wrap"
+                        style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
+                      >
+                        {d.reasoning}
+                      </div>
+                    </details>
+                  )}
+                  <div
+                    class="md-body text-[14px]"
+                    dangerouslySetInnerHTML={{ __html: renderMarkdown(d.text || '…') }}
+                  />
+                </div>
+                <div class="text-[11px] mt-1 ml-1" style={{ color: 'var(--accent)' }}>
+                  正在输出...
+                </div>
+              </div>
+            );
+          })}
+
+          <div ref={endRef} />
+        </div>
+      </div>
+
+      {/* Floating Pill Composer (OpenMausBot Signature) */}
+      <div class="px-3 sm:px-6 pb-4 pt-1.5 shrink-0">
+        <form onSubmit={onSend} class="max-w-[740px] mx-auto relative">
+          {mentionOpen && roomMembers.length > 0 && (
+            <div
+              class="absolute bottom-full left-0 mb-2 rounded-2xl border p-1.5 shadow-2xl flex flex-wrap gap-1.5 z-20"
+              style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-strong)' }}
+            >
+              {roomMembers.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => insertMention(m.name)}
+                  class="px-2.5 py-1 rounded-xl text-xs cursor-pointer flex items-center gap-1.5"
+                  style={{ background: 'var(--bg-card)', color: 'var(--text-primary)' }}
+                >
+                  <BotAvatar emoji={m.emoji} color={m.color} size="xs" />
+                  <span>@{m.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {plusMenuOpen && (
+            <div
+              class="absolute bottom-full left-0 mb-2 w-52 rounded-2xl border p-1.5 shadow-2xl z-20 text-xs space-y-0.5"
+              style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-strong)' }}
+            >
+              {!room && bot && (
+                <button
+                  type="button"
+                  onClick={onNewThreadForActiveBot}
+                  class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
+                >
+                  ✎ 新建独立会话线程
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onToggleThreadApproval(effectiveMode === 'full' ? 'ask' : 'full')}
+                class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
+              >
+                {effectiveMode === 'full' ? '🛡️ 切换为 Ask 审批模式' : '⚡ 切换为 Full + Undo'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlusMenuOpen(false);
+                  showCreateBot.value = true;
+                }}
+                class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
+              >
+                ✨ 新建自定义 Bot
+              </button>
+            </div>
+          )}
+
+          <div
+            class="flex items-end gap-2 pl-2 pr-2 py-1.5 rounded-[26px] border shadow-sm"
+            style={{
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border-strong)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setPlusMenuOpen(!plusMenuOpen)}
+              class="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer transition"
+              style={{
+                background: 'var(--bg-elevated)',
+                color: 'var(--text-secondary)',
+              }}
+              title="更多操作"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
+
+            <textarea
+              rows={1}
+              value={input}
+              onInput={(e) => onInputChange((e.target as HTMLTextAreaElement).value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void onSend();
+                }
+              }}
+              placeholder={
+                isRunning
+                  ? '运行中… 输入补充指令作为插话融入下一轮'
+                  : room
+                    ? `给 #${room.name} 发消息（支持 @角色名 点名）`
+                    : `给 ${bot?.name || '小智'} 发消息`
+              }
+              class="flex-1 resize-none bg-transparent py-1.5 text-[14px] outline-none max-h-32 leading-snug"
+              style={{ color: 'var(--text-primary)' }}
+            />
+
+            {isRunning && (
+              <button
+                type="button"
+                onClick={onInterrupt}
+                class="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer"
+                style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
+                title="中止当前轮次"
+              >
+                <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor">
+                  <rect width="10" height="10" x="1" y="1" rx="2" />
+                </svg>
+              </button>
+            )}
+
+            <button
+              type="submit"
+              disabled={sending || !input.trim()}
+              class="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer transition disabled:opacity-35"
+              style={{
+                background: 'var(--accent)',
+                color: 'var(--accent-contrast)',
+              }}
+              title={isRunning ? '发送插话' : '发送消息'}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 19V5" />
+                <path d="m5 12 7-7 7 7" />
+              </svg>
+            </button>
+          </div>
+        </form>
+      </div>
     </main>
   );
 }
