@@ -310,7 +310,9 @@ async fn http_call(
 #[tokio::test]
 async fn transmission_mcp_end_to_end() {
     let mock_url = spawn_mock_transmission().await;
-    let tmp = tempfile::tempdir().unwrap();
+    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let tmp = tempfile::tempdir_in(&base).unwrap();
     let cfg = AppConfig::new(tmp.path().join("agent-data"), "127.0.0.1".into(), 0).unwrap();
     let handles = compose_app(cfg.clone(), Some(Arc::new(DummyLlm))).unwrap();
     let state = handles.state.clone();
