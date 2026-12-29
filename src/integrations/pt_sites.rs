@@ -17,7 +17,7 @@ use url::Url;
 
 pub const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TORRENT_BYTES: usize = 5 * 1024 * 1024;
-const DEFAULT_USER_AGENT: &str = "qnap-agent-pt-sites/1.0";
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MIN_REQUEST_INTERVAL_MS: u64 = 800;
 
 pub fn cookie_vault_alias(site_id: &str) -> String {
@@ -510,12 +510,18 @@ pub fn safe_site_text(input: &str, cookie: &str, max_chars: usize) -> (String, b
 // HTTP fetching with origin pinning and byte-cap protection
 // ---------------------------------------------------------------------------
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+fn build_http_client(timeout_secs: u64, proxy_url: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(timeout_secs))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("build PT site HTTP client")
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy_str) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::updater::validate_proxy_url(proxy_str)?;
+        let proxy = reqwest::Proxy::all(proxy_str)
+            .with_context(|| format!("配置 PT 站点代理失败: {proxy_str}"))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().context("build PT site HTTP client")
 }
 
 async fn fetch_site_bytes(
@@ -535,7 +541,7 @@ async fn fetch_site_bytes(
         bail!("已阻止跨站请求: {}", current.origin().ascii_serialization());
     }
 
-    let client = build_http_client(timeout_secs)?;
+    let client = build_http_client(timeout_secs, site.proxy_url.as_deref())?;
     let ua = site
         .user_agent
         .as_deref()
@@ -565,7 +571,13 @@ async fn fetch_site_bytes(
             .headers(headers)
             .send()
             .await
-            .with_context(|| format!("连接 PT 站点失败: {}", site.id))?;
+            .map_err(|err| {
+                let mut detail = err.to_string();
+                if let Some(src) = std::error::Error::source(&err) {
+                    detail.push_str(&format!(" ({src})"));
+                }
+                anyhow!("连接 PT 站点失败 ({}): {detail}", site.id)
+            })?;
 
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -651,7 +663,7 @@ async fn fetch_site_html(
     cookie: &str,
     path_and_query: &str,
 ) -> Result<String> {
-    let bytes = fetch_site_bytes(site, cookie, path_and_query, MAX_PAGE_BYTES, 2, 20).await?;
+    let bytes = fetch_site_bytes(site, cookie, path_and_query, MAX_PAGE_BYTES, 2, 25).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

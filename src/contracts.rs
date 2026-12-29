@@ -705,6 +705,8 @@ pub struct PtSiteRecord {
     #[serde(default)]
     pub user_agent: Option<String>,
     #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
     pub rules: PtSiteRules,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -736,6 +738,7 @@ pub struct PtSiteView {
     pub origin: String,
     pub expected_account_id: Option<String>,
     pub user_agent: Option<String>,
+    pub proxy_url: Option<String>,
     pub rules: PtSiteRules,
     pub enabled: bool,
     pub allow_export: bool,

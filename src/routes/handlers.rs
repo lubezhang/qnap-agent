@@ -1787,6 +1787,7 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
                 origin: s.origin,
                 expected_account_id: s.expected_account_id,
                 user_agent: s.user_agent,
+                proxy_url: s.proxy_url,
                 rules: s.rules,
                 enabled: s.enabled,
                 allow_export: s.allow_export,
@@ -2790,6 +2791,8 @@ pub struct UpsertPtSiteInput {
     #[serde(default)]
     pub user_agent: Option<String>,
     #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
     pub rules: Option<crate::contracts::PtSiteRules>,
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -2879,6 +2882,18 @@ pub async fn upsert_pt_site(
         return json_err(StatusCode::BAD_REQUEST, "预期账号 ID 必须为纯数字");
     }
 
+    let proxy_url = input
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref p) = proxy_url
+        && let Err(e) = crate::updater::validate_proxy_url(p)
+    {
+        return json_err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+
     let name = input
         .name
         .as_deref()
@@ -2900,6 +2915,7 @@ pub async fn upsert_pt_site(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        proxy_url,
         rules: input
             .rules
             .or_else(|| existing.as_ref().map(|e| e.rules.clone()))
@@ -2928,7 +2944,7 @@ pub async fn upsert_pt_site(
             None
         }
         Err(e) => {
-            let msg = e.to_string();
+            let msg = format!("{e:#}");
             record.status = "error".into();
             record.last_error = Some(msg.clone());
             Some(msg)
@@ -3023,7 +3039,7 @@ pub async fn test_pt_site(
                 None
             }
             Err(e) => {
-                let msg = e.to_string();
+                let msg = format!("{e:#}");
                 cfg.sites[pos].status = "error".into();
                 cfg.sites[pos].last_error = Some(msg.clone());
                 Some(msg)

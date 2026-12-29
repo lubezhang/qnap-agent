@@ -497,6 +497,7 @@ export const api = {
     cookie?: string;
     expected_account_id?: string;
     user_agent?: string;
+    proxy_url?: string;
     enabled?: boolean;
     allow_export?: boolean;
     auto_grant_primary?: boolean;

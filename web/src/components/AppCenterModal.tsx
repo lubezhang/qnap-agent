@@ -173,6 +173,7 @@ export function AppCenterModal() {
   const [ptOrigin, setPtOrigin] = useState('');
   const [ptCookie, setPtCookie] = useState('');
   const [ptExpectedUid, setPtExpectedUid] = useState('');
+  const [ptProxyUrl, setPtProxyUrl] = useState('');
   const [ptAllowExport, setPtAllowExport] = useState(true);
   const [ptEnabled, setPtEnabled] = useState(true);
 
@@ -601,6 +602,7 @@ export function AppCenterModal() {
     setPtOrigin('https://');
     setPtCookie('');
     setPtExpectedUid('');
+    setPtProxyUrl('');
     setPtAllowExport(true);
     setPtEnabled(true);
     setShowPtSiteForm(true);
@@ -614,6 +616,7 @@ export function AppCenterModal() {
     setPtOrigin(site.origin);
     setPtCookie('');
     setPtExpectedUid(site.expected_account_id || '');
+    setPtProxyUrl(site.proxy_url || '');
     setPtAllowExport(site.allow_export);
     setPtEnabled(site.enabled);
     setShowPtSiteForm(true);
@@ -639,6 +642,7 @@ export function AppCenterModal() {
         origin: ptOrigin.trim(),
         cookie: ptCookie.trim() || undefined,
         expected_account_id: ptExpectedUid.trim() || undefined,
+        proxy_url: ptProxyUrl.trim() || undefined,
         enabled: ptEnabled,
         allow_export: ptAllowExport,
         auto_grant_primary: true,
@@ -2160,6 +2164,24 @@ export function AppCenterModal() {
                                 }}
                               />
                             </div>
+                          </div>
+
+                          <div class="space-y-1">
+                            <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                              代理地址（可选，Cloudflare 站点直连超时可填 http:// 或 socks5h://）
+                            </label>
+                            <input
+                              type="text"
+                              value={ptProxyUrl}
+                              onInput={(e) => setPtProxyUrl((e.target as HTMLInputElement).value)}
+                              placeholder="http://192.168.1.2:7890 或 socks5h://127.0.0.1:7891（留空直连）"
+                              class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                              style={{
+                                background: 'var(--bg-input)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            />
                           </div>
 
                           <div class="space-y-1">

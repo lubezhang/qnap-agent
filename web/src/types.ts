@@ -438,6 +438,7 @@ export interface PtSiteView {
   origin: string;
   expected_account_id: string | null;
   user_agent: string | null;
+  proxy_url: string | null;
   rules: PtSiteRules;
   enabled: boolean;
   allow_export: boolean;
