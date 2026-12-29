@@ -427,11 +427,14 @@ export function SettingsModal() {
       onClick={() => (showSettings.value = false)}
     >
       <div
-        class="w-full max-w-2xl max-h-[86vh] flex flex-col rounded-2xl border shadow-2xl overflow-hidden"
+        class="w-full max-w-[820px] h-[min(640px,86vh)] flex flex-col rounded-2xl border shadow-2xl overflow-hidden"
         style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div class="px-5 py-3.5 border-b flex items-center justify-between" style={{ borderColor: 'var(--border-subtle)' }}>
+        <div
+          class="px-5 py-3.5 border-b flex items-center justify-between shrink-0"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
           <h3 class="text-sm font-semibold">⚙️ 系统设置与 NAS 概览</h3>
           <button
             type="button"
@@ -443,39 +446,52 @@ export function SettingsModal() {
           </button>
         </div>
 
-        <div class="px-5 pt-2.5 flex gap-2 border-b pb-2 text-xs overflow-x-auto" style={{ borderColor: 'var(--border-subtle)' }}>
-          {(
-            [
-              ['providers', '模型服务商'],
-              ['roots', '白名单目录'],
-              ['nas', 'NAS 概览'],
-              ['update', '版本更新'],
-              ['appearance', '主题与账户'],
-              ['audit', '安全审计链'],
-            ] as Array<[Tab, string]>
-          ).map(([k, label]) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => setTab(k)}
-              class="px-3 py-1.5 rounded-lg cursor-pointer shrink-0 inline-flex items-center gap-1.5"
-              style={{
-                background: tab === k ? 'var(--accent-soft)' : 'transparent',
-                color: tab === k ? 'var(--accent)' : 'var(--text-secondary)',
-              }}
-            >
-              <span>{label}</span>
-              {k === 'update' && upd?.update_available && (
-                <span
-                  class="inline-block w-1.5 h-1.5 rounded-full"
-                  style={{ background: 'var(--warn)' }}
-                />
-              )}
-            </button>
-          ))}
-        </div>
+        <div class="flex-1 min-h-0 flex flex-col sm:flex-row overflow-hidden">
+          <nav
+            aria-label="设置分类"
+            class="shrink-0 flex sm:flex-col gap-1 px-3 py-2.5 sm:py-3 sm:w-44 border-b sm:border-b-0 sm:border-r text-xs overflow-x-auto sm:overflow-x-visible sm:overflow-y-auto"
+            style={{
+              background: 'var(--bg-sidebar)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            {(
+              [
+                ['providers', '模型服务商'],
+                ['roots', '白名单目录'],
+                ['nas', 'NAS 概览'],
+                ['update', '版本更新'],
+                ['appearance', '主题与账户'],
+                ['audit', '安全审计链'],
+              ] as Array<[Tab, string]>
+            ).map(([k, label]) => {
+              const active = tab === k;
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setTab(k)}
+                  class={`px-3 py-2 rounded-lg cursor-pointer shrink-0 sm:w-full text-left inline-flex items-center justify-between gap-2 transition-colors ${
+                    active ? 'font-medium' : 'hover:bg-[var(--bg-hover)]'
+                  }`}
+                  style={{
+                    background: active ? 'var(--accent-soft)' : undefined,
+                    color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                  }}
+                >
+                  <span class="truncate">{label}</span>
+                  {k === 'update' && upd?.update_available && (
+                    <span
+                      class="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ background: 'var(--warn)' }}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
 
-        <div class="flex-1 overflow-y-auto p-5 text-xs space-y-4">
+          <div class="flex-1 min-w-0 min-h-0 overflow-y-auto p-5 text-xs space-y-4">
           {tab === 'providers' && (
             <>
               <form
@@ -1302,7 +1318,7 @@ export function SettingsModal() {
                       {audit.chain_valid ? '✓ 哈希链校验通过' : '✕ 检测到链损坏'}
                     </span>
                   </div>
-                  <div class="space-y-1.5 max-h-80 overflow-y-auto">
+                  <div class="space-y-1.5">
                     {audit.entries.map((a) => (
                       <div
                         key={a.id}
@@ -1325,6 +1341,7 @@ export function SettingsModal() {
               )}
             </div>
           )}
+          </div>
         </div>
       </div>
     </div>
