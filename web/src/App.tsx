@@ -20,7 +20,6 @@ import {
   mobileRightOpen,
   openSettings,
   pressure,
-  quickCreateBot,
   rightPanelMode,
   showUndoDrawer,
   theme,
@@ -110,16 +109,6 @@ export function App() {
           >
             <span>v{appVersion.value}</span>
             {hasUpdate && <span>↑ 有新版</span>}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void quickCreateBot()}
-            class="w-6 h-6 rounded-md inline-flex items-center justify-center text-sm cursor-pointer transition hover:opacity-100 opacity-75"
-            style={{ color: 'var(--text-secondary)' }}
-            title="新建机器人"
-          >
-            +
           </button>
 
           {lowMem && (

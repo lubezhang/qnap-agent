@@ -1432,18 +1432,6 @@ export function Sidebar() {
             {activeUndoCount > 0 && <span class="font-mono text-[10px]">{activeUndoCount}</span>}
           </button>
         </div>
-
-        <button
-          type="button"
-          onClick={() => void quickCreateBot()}
-          class="w-7 h-7 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100 opacity-80"
-          style={{ color: 'var(--text-secondary)' }}
-          title="新建机器人"
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
-          </svg>
-        </button>
       </div>
 
       {/* Floating Right-Click Bot Context Menu */}
