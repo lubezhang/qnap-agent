@@ -210,6 +210,8 @@ export function ChatStream() {
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
+  const threadMenuRef = useRef<HTMLDivElement>(null);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const mentionBoxRef = useRef<HTMLDivElement>(null);
   const mentionItemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -269,6 +271,44 @@ export function ChatStream() {
       document.removeEventListener('keydown', onDocKeyDown);
     };
   }, [plusMenuOpen]);
+
+  useEffect(() => {
+    if (!threadMenuOpen) return;
+    function onDocPointerDown(e: MouseEvent) {
+      const target = e.target as Node | null;
+      if (threadMenuRef.current && target && !threadMenuRef.current.contains(target)) {
+        setThreadMenuOpen(false);
+      }
+    }
+    function onDocKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setThreadMenuOpen(false);
+    }
+    document.addEventListener('mousedown', onDocPointerDown);
+    document.addEventListener('keydown', onDocKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocPointerDown);
+      document.removeEventListener('keydown', onDocKeyDown);
+    };
+  }, [threadMenuOpen]);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    function onDocPointerDown(e: MouseEvent) {
+      const target = e.target as Node | null;
+      if (modelMenuRef.current && target && !modelMenuRef.current.contains(target)) {
+        setModelMenuOpen(false);
+      }
+    }
+    function onDocKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setModelMenuOpen(false);
+    }
+    document.addEventListener('mousedown', onDocPointerDown);
+    document.addEventListener('keydown', onDocKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocPointerDown);
+      document.removeEventListener('keydown', onDocKeyDown);
+    };
+  }, [modelMenuOpen]);
 
   useEffect(() => {
     if (!activeHitId) return;
@@ -764,10 +804,13 @@ export function ChatStream() {
         <div class="w-8 hidden sm:block" />
 
         {/* Center Identity & Thread Switcher Pill */}
-        <div class="relative flex items-center justify-center min-w-0">
+        <div class="relative flex items-center justify-center min-w-0" ref={threadMenuRef}>
           <button
             type="button"
-            onClick={() => setThreadMenuOpen(!threadMenuOpen)}
+            onClick={() => {
+              setModelMenuOpen(false);
+              setThreadMenuOpen(!threadMenuOpen);
+            }}
             class="inline-flex items-center gap-2 pl-2 pr-3 py-1 rounded-full border cursor-pointer transition max-w-full"
             style={{
               background: 'var(--bg-card)',
@@ -897,23 +940,30 @@ export function ChatStream() {
 
         {/* Right Model Pill (Inline Switcher) + Search + Quick Controls */}
         <div class="flex items-center gap-1.5 shrink-0 relative">
-          <div class="relative hidden md:block">
+          <div class="relative" ref={modelMenuRef}>
             <button
               type="button"
-              onClick={() => setModelMenuOpen(!modelMenuOpen)}
-              class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
+              onClick={() => {
+                setThreadMenuOpen(false);
+                setModelMenuOpen(!modelMenuOpen);
+              }}
+              class="inline-flex items-center gap-1.5 px-2 md:px-2.5 h-7 rounded-full text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
               style={{
                 background: modelMenuOpen ? 'var(--bg-card)' : 'transparent',
                 color: 'var(--text-secondary)',
               }}
-              title="点击切换当前会话或角色模型"
+              title={
+                resolvedProvider
+                  ? `当前模型：${resolvedProvider}（点击切换）`
+                  : '点击切换当前会话或角色模型'
+              }
             >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
                 <rect x="4" y="4" width="16" height="16" rx="2" />
                 <path d="M9 9h6v6H9z" />
               </svg>
-              <span class="truncate max-w-[160px]">{resolvedProvider || '未配置模型'}</span>
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <span class="hidden md:inline truncate max-w-[160px]">{resolvedProvider || '未配置模型'}</span>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" class="hidden md:inline">
                 <path d="m6 9 6 6 6-6" />
               </svg>
             </button>
@@ -921,7 +971,7 @@ export function ChatStream() {
             {/* OpenMausBot-style SimpleModelMenu Popover */}
             {modelMenuOpen && (
               <div
-                class="absolute right-0 top-full mt-2 w-72 rounded-2xl border p-2.5 shadow-2xl z-30 text-xs space-y-2"
+                class="fixed right-3 top-[100px] md:absolute md:right-0 md:top-full md:mt-2 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border p-2.5 shadow-2xl z-30 text-xs space-y-2"
                 style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-strong)' }}
               >
                 {!room && bot && (

@@ -8,6 +8,7 @@ import {
   allTools,
   allowedRoots,
   botPanelCommand,
+  bots,
   desktopRightOpen,
   groups,
   loadBootstrap,
@@ -22,7 +23,7 @@ import {
   showToast,
   threads,
 } from '../state/store';
-import type { ApprovalMode, JournalEntry, MemoryFileView, Thread } from '../types';
+import type { ApprovalMode, JournalEntry, MemoryFileView, RoutingMode, Thread } from '../types';
 import { BotAvatar } from './BotAvatar';
 
 type InspectorView = 'overview' | 'settings';
@@ -86,6 +87,10 @@ export function BotPanel() {
   const [view, setView] = useState<InspectorView>('overview');
   const [subView, setSubView] = useState<SettingsSubView>('root');
   const [mode, setMode] = useState<InspectorMode>('activity');
+  const [roomTab, setRoomTab] = useState<'room' | 'lead'>('room');
+  const [roomNameDraft, setRoomNameDraft] = useState<string | null>(null);
+  const [roomDescDraft, setRoomDescDraft] = useState<string | null>(null);
+  const [confirmDeleteRoom, setConfirmDeleteRoom] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -94,6 +99,7 @@ export function BotPanel() {
   const [inlineNameDraft, setInlineNameDraft] = useState<string | null>(null);
   const [inlineSummaryDraft, setInlineSummaryDraft] = useState<string | null>(null);
   const avatarEditorRef = useRef<HTMLDivElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
 
   // Profile / model quick edit drafts inside settings subviews
   const [editName, setEditName] = useState('');
@@ -147,6 +153,35 @@ export function BotPanel() {
     void fetchMemoryCount();
     void fetchJournal();
   }, [bot?.id, thread?.id, tab, rev]);
+
+  useEffect(() => {
+    setRoomTab('room');
+    setRoomNameDraft(null);
+    setRoomDescDraft(null);
+    setConfirmDeleteRoom(false);
+  }, [room?.id]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+        setConfirmDelete(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMoreMenuOpen(false);
+        setConfirmDelete(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [moreMenuOpen]);
 
   useEffect(() => {
     if (!avatarEditorOpen) return;
@@ -290,6 +325,45 @@ export function BotPanel() {
       await fetchJournal();
     } catch (err: any) {
       showToast(err?.message || '回滚失败', 'error');
+    }
+  }
+
+  async function onPatchRoom(patch: Record<string, any>, toastText?: string) {
+    if (!room) return;
+    try {
+      await api.patchRoom(room.id, patch);
+      await loadBootstrap();
+      if (toastText) showToast(toastText);
+    } catch (err: any) {
+      showToast(err?.message || '更新群聊失败', 'error');
+    }
+  }
+
+  async function onToggleRoomMember(memberId: string) {
+    if (!room) return;
+    if (memberId === room.lead_bot_id) {
+      showToast('群主管不能直接移出，请先更换主管', 'warn');
+      return;
+    }
+    const exists = room.member_bot_ids.includes(memberId);
+    const next = exists
+      ? room.member_bot_ids.filter((id) => id !== memberId)
+      : [...room.member_bot_ids, memberId];
+    await onPatchRoom({ member_bot_ids: next });
+  }
+
+  async function onDeleteActiveRoom() {
+    if (!room || room.id === 'family-hub') return;
+    try {
+      await api.deleteRoom(room.id);
+      setConfirmDeleteRoom(false);
+      await loadBootstrap();
+      const fallback =
+        threads.value.find((t) => t.id === 'thread-main-xiaozhi') || threads.value[0] || null;
+      if (fallback) await selectThread(fallback.id);
+      showToast(`已删除群聊：${room.name}`);
+    } catch (err: any) {
+      showToast(err?.message || '删除群聊失败', 'error');
     }
   }
 
@@ -519,6 +593,359 @@ export function BotPanel() {
 
   const pInfo = pressure.value;
   const tryAskingPrompts = TRY_ASKING_BY_BOT[bot.id] || [];
+  const visibleBots = bots.value.filter((b) => !b.hidden);
+
+  // =========================================================================
+  // Dedicated Group Room Inspector (with toggle to inspect Lead Bot)
+  // =========================================================================
+  if (room && roomTab === 'room') {
+    const isCustomRoom = room.id !== 'family-hub';
+    const activeMembers = visibleBots.filter((b) => room.member_bot_ids.includes(b.id));
+
+    return (
+      <aside
+        class="w-[300px] shrink-0 h-full flex flex-col select-none"
+        style={{ background: 'var(--bg-panel)' }}
+      >
+        <div class="px-3.5 pt-2 pb-1 flex items-center justify-between gap-2">
+          <div
+            class="inline-flex p-0.5 rounded-full border text-[11px]"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+          >
+            <button
+              type="button"
+              onClick={() => setRoomTab('room')}
+              class="px-3 py-1 rounded-full font-medium cursor-pointer transition"
+              style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
+            >
+              群聊管理
+            </button>
+            <button
+              type="button"
+              onClick={() => setRoomTab('lead')}
+              class="px-3 py-1 rounded-full font-medium cursor-pointer transition"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              主管 {bot.name}
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={closePanel}
+            class="om-icon-btn w-8 h-8 shrink-0"
+            title="收起右侧面板"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="px-5 pt-2 pb-3 flex flex-col items-center text-center">
+          <BotAvatar isRoom size="xl" />
+
+          <div class="mt-2 max-w-full flex items-center justify-center">
+            {isCustomRoom && roomNameDraft !== null ? (
+              <input
+                autoFocus
+                maxLength={40}
+                value={roomNameDraft}
+                onInput={(e) => setRoomNameDraft((e.target as HTMLInputElement).value)}
+                onBlur={() => {
+                  const next = roomNameDraft.trim();
+                  setRoomNameDraft(null);
+                  if (next && next !== room.name) {
+                    void onPatchRoom({ name: next }, `群聊已重命名为「${next}」`);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if ((e as any).isComposing) return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    (e.target as HTMLInputElement).blur();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setRoomNameDraft(null);
+                  }
+                }}
+                class="w-48 text-center px-2 py-0.5 rounded-lg border text-[15px] font-semibold outline-none"
+                style={{
+                  background: 'var(--bg-input)',
+                  borderColor: 'var(--accent)',
+                  color: 'var(--text-primary)',
+                }}
+              />
+            ) : isCustomRoom ? (
+              <button
+                type="button"
+                onClick={() => setRoomNameDraft(room.name)}
+                class="group/name inline-flex items-center gap-1 px-2 py-0.5 rounded-lg cursor-pointer transition hover:opacity-90 max-w-full"
+                title="点击重命名群聊"
+              >
+                <span class="text-[15px] font-semibold tracking-tight truncate">{room.name}</span>
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  class="opacity-0 group-hover/name:opacity-70 shrink-0 transition"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+                </svg>
+              </button>
+            ) : (
+              <div class="text-[15px] font-semibold tracking-tight">{room.name}</div>
+            )}
+          </div>
+
+          <div class="mt-0.5 max-w-full w-full flex justify-center">
+            {isCustomRoom && roomDescDraft !== null ? (
+              <input
+                autoFocus
+                value={roomDescDraft}
+                onInput={(e) => setRoomDescDraft((e.target as HTMLInputElement).value)}
+                onBlur={() => {
+                  const next = roomDescDraft.trim();
+                  setRoomDescDraft(null);
+                  if (next !== room.description) {
+                    void onPatchRoom({ description: next }, '群聊简介已更新');
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if ((e as any).isComposing) return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    (e.target as HTMLInputElement).blur();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setRoomDescDraft(null);
+                  }
+                }}
+                placeholder="输入群聊简介..."
+                class="w-full text-center px-2 py-0.5 rounded-lg border text-xs outline-none"
+                style={{
+                  background: 'var(--bg-input)',
+                  borderColor: 'var(--accent)',
+                  color: 'var(--text-primary)',
+                }}
+              />
+            ) : isCustomRoom ? (
+              <button
+                type="button"
+                onClick={() => setRoomDescDraft(room.description || '')}
+                class="px-2 py-0.5 rounded-lg text-xs leading-relaxed line-clamp-2 cursor-pointer transition hover:opacity-90"
+                style={{ color: 'var(--text-secondary)' }}
+                title="点击编辑群聊简介"
+              >
+                {room.description || '点击添加群聊简介…'}
+              </button>
+            ) : (
+              <div class="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                {room.description || `全员协作群聊 · ${activeMembers.length} 位成员`}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div class="flex-1 overflow-y-auto px-3.5 pb-4 space-y-3 text-xs">
+          {/* Routing & Lead */}
+          <div
+            class="rounded-2xl border p-3 space-y-2.5"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div class="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+              协作规则
+            </div>
+            <div class="space-y-1">
+              <label class="block text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                群主管（兜底协调）
+              </label>
+              <select
+                value={room.lead_bot_id}
+                onChange={(e) => {
+                  const nextLead = (e.target as HTMLSelectElement).value;
+                  const nextMembers = room.member_bot_ids.includes(nextLead)
+                    ? room.member_bot_ids
+                    : [...room.member_bot_ids, nextLead];
+                  void onPatchRoom(
+                    { lead_bot_id: nextLead, member_bot_ids: nextMembers },
+                    '已更新群主管',
+                  );
+                }}
+                class="w-full px-2.5 py-1.5 rounded-xl border outline-none cursor-pointer"
+                style={{
+                  background: 'var(--bg-input)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                {visibleBots.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.emoji} {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div class="space-y-1">
+              <label class="block text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                消息路由模式
+              </label>
+              <select
+                value={room.routing_mode}
+                onChange={(e) =>
+                  void onPatchRoom(
+                    { routing_mode: (e.target as HTMLSelectElement).value as RoutingMode },
+                    '已更新群聊路由模式',
+                  )
+                }
+                class="w-full px-2.5 py-1.5 rounded-xl border outline-none cursor-pointer"
+                style={{
+                  background: 'var(--bg-input)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <option value="lead">主管兜底（未 @ 时由主管回复）</option>
+                <option value="mention_only">仅 @ 响应（需明确 @角色 或 @everyone）</option>
+              </select>
+            </div>
+
+            {isCustomRoom && (
+              <div class="space-y-1">
+                <label class="block text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                  所属分组
+                </label>
+                <select
+                  value={room.group_name || ''}
+                  onChange={(e) => {
+                    const val = (e.target as HTMLSelectElement).value;
+                    void onPatchRoom(
+                      { group_name: val },
+                      val ? `已移入分组「${val}」` : '已移回顶层未分组',
+                    );
+                  }}
+                  class="w-full px-2.5 py-1.5 rounded-xl border outline-none cursor-pointer"
+                  style={{
+                    background: 'var(--bg-input)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <option value="">顶层（未分组）</option>
+                  {groups.value.map((g) => (
+                    <option key={g.name} value={g.name}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          {/* Room Members */}
+          <div
+            class="rounded-2xl border overflow-hidden"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div class="px-3.5 pt-3 pb-1.5 flex items-center justify-between">
+              <span class="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                群聊成员（{activeMembers.length}）
+              </span>
+              <span class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                勾选增删成员
+              </span>
+            </div>
+            {visibleBots.map((b, idx) => {
+              const inRoom = room.member_bot_ids.includes(b.id);
+              const isLead = room.lead_bot_id === b.id;
+              return (
+                <label
+                  key={b.id}
+                  class="om-nav-row flex items-center justify-between gap-2 px-3.5 py-2 cursor-pointer"
+                  style={{ borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none' }}
+                >
+                  <span class="flex items-center gap-2 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={inRoom}
+                      disabled={isLead}
+                      onChange={() => void onToggleRoomMember(b.id)}
+                    />
+                    <BotAvatar
+                      emoji={b.emoji}
+                      color={b.color}
+                      size="xs"
+                      isChief={b.id === 'xiaozhi'}
+                    />
+                    <span class="truncate font-medium">{b.name}</span>
+                  </span>
+                  {isLead && (
+                    <span
+                      class="px-1.5 py-0.5 rounded-full text-[10px] shrink-0"
+                      style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                    >
+                      主管
+                    </span>
+                  )}
+                </label>
+              );
+            })}
+          </div>
+
+          {/* Delete Custom Room */}
+          {isCustomRoom && (
+            <div
+              class="rounded-2xl border overflow-hidden"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              {confirmDeleteRoom ? (
+                <div class="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span class="text-[11px]" style={{ color: 'var(--danger)' }}>
+                    确认删除群聊「{room.name}」？
+                  </span>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void onDeleteActiveRoom()}
+                      class="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                      style={{ background: 'var(--danger)', color: '#fff' }}
+                    >
+                      删除
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteRoom(false)}
+                      class="px-2 py-1 rounded-lg border text-[11px] cursor-pointer"
+                      style={{ borderColor: 'var(--border-strong)' }}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteRoom(true)}
+                  class="om-nav-row w-full flex items-center gap-2 px-3.5 py-2.5 text-left cursor-pointer"
+                  style={{ color: 'var(--danger)' }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                    <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                  </svg>
+                  <span class="font-medium">删除此群聊</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </aside>
+    );
+  }
 
   // =========================================================================
   // OpenMausBot-style Grouped "机器人设置" Drill-down View
@@ -1232,8 +1659,23 @@ export function BotPanel() {
       style={{ background: 'var(--bg-panel)' }}
     >
       {/* Top Circular Controls Row: Settings / More / Close */}
-      <div class="px-3.5 pt-2 pb-1 flex items-center justify-between relative">
+      <div class="px-3.5 pt-2 pb-1 flex items-center justify-between relative" ref={moreMenuRef}>
         <div class="flex items-center gap-1.5">
+          {room && (
+            <button
+              type="button"
+              onClick={() => setRoomTab('room')}
+              class="inline-flex items-center gap-1 px-2.5 h-8 rounded-full border text-[11px] cursor-pointer transition"
+              style={{
+                background: 'var(--bg-card)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+              title="返回群聊管理"
+            >
+              <span>‹ 群聊</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -2006,7 +2448,7 @@ export function BotPanel() {
                         {j.op} · {j.rel_path}
                       </div>
                       <div class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        {new Date(j.ts).toLocaleString()}
+                        {new Date(j.ts).toLocaleString('zh-CN')}
                       </div>
                     </div>
                     <button

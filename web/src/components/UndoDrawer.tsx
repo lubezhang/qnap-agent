@@ -1,10 +1,21 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api/client';
-import { showToast, showUndoDrawer, undoEntries } from '../state/store';
+import { bots, showToast, showUndoDrawer, undoEntries } from '../state/store';
 
 export function UndoDrawer() {
   const [busyId, setBusyId] = useState<string | null>(null);
-  if (!showUndoDrawer.value) return null;
+  const open = showUndoDrawer.value;
+
+  useEffect(() => {
+    if (!open) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') showUndoDrawer.value = false;
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open]);
+
+  if (!open) return null;
 
   async function onRevert(id: string) {
     setBusyId(id);
@@ -51,40 +62,48 @@ export function UndoDrawer() {
               暂无可撤销操作记录
             </div>
           ) : (
-            undoEntries.value.map((u) => (
-              <div
-                key={u.id}
-                class="p-3 rounded-xl border text-xs flex items-start justify-between gap-3"
-                style={{
-                  background: 'var(--bg-card)',
-                  borderColor: 'var(--border-subtle)',
-                  opacity: u.reverted ? 0.6 : 1,
-                }}
-              >
-                <div class="min-w-0 space-y-1">
-                  <div class="font-medium break-all">{u.summary}</div>
-                  <div class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                    {u.bot_id} · {new Date(u.created_at).toLocaleString()}
-                    {u.reverted ? ' · 已撤销' : ''}
+            undoEntries.value.map((u) => {
+              const matchedBot = bots.value.find((b) => b.id === u.bot_id);
+              const actorLabel = matchedBot
+                ? `${matchedBot.emoji} ${matchedBot.name}`
+                : u.bot_id === 'shared'
+                  ? '共享记忆'
+                  : u.bot_id;
+              return (
+                <div
+                  key={u.id}
+                  class="p-3 rounded-xl border text-xs flex items-start justify-between gap-3"
+                  style={{
+                    background: 'var(--bg-card)',
+                    borderColor: 'var(--border-subtle)',
+                    opacity: u.reverted ? 0.6 : 1,
+                  }}
+                >
+                  <div class="min-w-0 space-y-1">
+                    <div class="font-medium break-all">{u.summary}</div>
+                    <div class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                      {actorLabel} · {new Date(u.created_at).toLocaleString('zh-CN')}
+                      {u.reverted ? ' · 已撤销' : ''}
+                    </div>
                   </div>
+                  {!u.reverted && (
+                    <button
+                      type="button"
+                      disabled={busyId === u.id}
+                      onClick={() => onRevert(u.id)}
+                      class="shrink-0 px-2.5 py-1 rounded-lg border font-medium cursor-pointer"
+                      style={{
+                        borderColor: 'var(--accent)',
+                        color: 'var(--accent)',
+                        background: 'var(--accent-soft)',
+                      }}
+                    >
+                      {busyId === u.id ? '回滚中...' : '撤销'}
+                    </button>
+                  )}
                 </div>
-                {!u.reverted && (
-                  <button
-                    type="button"
-                    disabled={busyId === u.id}
-                    onClick={() => onRevert(u.id)}
-                    class="shrink-0 px-2.5 py-1 rounded-lg border font-medium cursor-pointer"
-                    style={{
-                      borderColor: 'var(--accent)',
-                      color: 'var(--accent)',
-                      background: 'var(--accent-soft)',
-                    }}
-                  >
-                    {busyId === u.id ? '回滚中...' : '撤销'}
-                  </button>
-                )}
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

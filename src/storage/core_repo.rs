@@ -486,6 +486,10 @@ pub fn upsert_room(conn: &Connection, room: &Room) -> Result<()> {
             room.group_name,
         ],
     )?;
+    conn.execute(
+        "UPDATE threads SET title = ?1, updated_at = ?2 WHERE id = ?3 AND kind = 'room'",
+        params![room.name, room.updated_at.to_rfc3339(), room.thread_id],
+    )?;
     conn.execute("DELETE FROM room_members WHERE room_id = ?1", params![room.id])?;
     for bot_id in &room.member_bot_ids {
         conn.execute(
@@ -500,6 +504,11 @@ pub fn delete_room(conn: &Connection, id: &str) -> Result<bool> {
     if id == "family-hub" {
         bail!("默认 Everyone 全员群聊室不可删除");
     }
+    conn.execute("DELETE FROM room_members WHERE room_id = ?1", params![id])?;
+    conn.execute(
+        "DELETE FROM threads WHERE kind = 'room' AND room_id = ?1",
+        params![id],
+    )?;
     let n = conn.execute("DELETE FROM rooms WHERE id = ?1", params![id])?;
     Ok(n > 0)
 }

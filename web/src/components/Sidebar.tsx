@@ -34,6 +34,12 @@ interface GroupMenuState {
   y: number;
 }
 
+interface RoomMenuState {
+  roomId: string;
+  x: number;
+  y: number;
+}
+
 const GROUP_COLORS = ['#14B8A6', '#38BDF8', '#10B981', '#F59E0B', '#EA584D', '#EC4899', '#A855F7'];
 const COLLAPSED_STORAGE_KEY = 'qnap_agent_collapsed_groups_v1';
 const BOT_DRAG_MIME = 'application/x-qnap-agent-bot-id';
@@ -82,13 +88,16 @@ export function Sidebar() {
   const [draggingBotId, setDraggingBotId] = useState<string | null>(null);
   const [dropZone, setDropZone] = useState<string | null>(null);
 
-  // Right-click Bot context menu & archived bots drawer
+  // Right-click Bot & Room context menu & archived bots drawer
   const [botMenu, setBotMenu] = useState<BotMenuState | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [roomMenu, setRoomMenu] = useState<RoomMenuState | null>(null);
+  const [confirmDeleteRoomId, setConfirmDeleteRoomId] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
 
   const menuRef = useRef<HTMLDivElement>(null);
   const botMenuRef = useRef<HTMLDivElement>(null);
+  const roomMenuRef = useRef<HTMLDivElement>(null);
   const groupMenuRef = useRef<HTMLDivElement>(null);
   const newGroupInputRef = useRef<HTMLInputElement>(null);
   const renameGroupInputRef = useRef<HTMLInputElement>(null);
@@ -132,6 +141,28 @@ export function Sidebar() {
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [botMenu]);
+
+  useEffect(() => {
+    if (!roomMenu) return;
+    function onDocMouseDown(e: MouseEvent) {
+      if (roomMenuRef.current && !roomMenuRef.current.contains(e.target as Node)) {
+        setRoomMenu(null);
+        setConfirmDeleteRoomId(null);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setRoomMenu(null);
+        setConfirmDeleteRoomId(null);
+      }
+    }
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [roomMenu]);
 
   useEffect(() => {
     if (!groupMenu) return;
@@ -291,6 +322,7 @@ export function Sidebar() {
     e.preventDefault();
     e.stopPropagation();
     setGroupMenu(null);
+    setRoomMenu(null);
     setConfirmDeleteId(null);
     const menuW = 216;
     const menuH = Math.min(400, 260 + orderedGroups.length * 30);
@@ -299,10 +331,57 @@ export function Sidebar() {
     setBotMenu({ botId, x, y });
   }
 
+  function openRoomContextMenu(e: MouseEvent, roomId: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    setBotMenu(null);
+    setGroupMenu(null);
+    setConfirmDeleteRoomId(null);
+    const menuW = 216;
+    const menuH = Math.min(360, 180 + orderedGroups.length * 30);
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    setRoomMenu({ roomId, x, y });
+  }
+
+  async function onMoveRoomToGroup(room: Room, targetGroup: string) {
+    setRoomMenu(null);
+    if ((room.group_name || '') === targetGroup) return;
+    try {
+      await api.patchRoom(room.id, { group_name: targetGroup });
+      await loadBootstrap();
+      showToast(
+        targetGroup
+          ? `已将群聊「${room.name}」移入分组「${targetGroup}」`
+          : `已将群聊「${room.name}」移回顶层`,
+      );
+    } catch (err: any) {
+      showToast(err?.message || '移动群聊分组失败', 'error');
+    }
+  }
+
+  async function onDeleteRoom(room: Room) {
+    setRoomMenu(null);
+    setConfirmDeleteRoomId(null);
+    try {
+      await api.deleteRoom(room.id);
+      await loadBootstrap();
+      if (activeThreadId.value === room.thread_id) {
+        const fallback =
+          threads.value.find((t) => t.id === 'thread-main-xiaozhi') || threads.value[0] || null;
+        if (fallback) await selectThread(fallback.id);
+      }
+      showToast(`已删除群聊：${room.name}`);
+    } catch (err: any) {
+      showToast(err?.message || '删除群聊失败', 'error');
+    }
+  }
+
   function openGroupContextMenu(e: MouseEvent, name: string) {
     e.preventDefault();
     e.stopPropagation();
     setBotMenu(null);
+    setRoomMenu(null);
     setConfirmDeleteGroup(null);
     const menuW = 216;
     const menuH = 310;
@@ -638,24 +717,35 @@ export function Sidebar() {
   function renderRoomRow(r: Room) {
     const active = activeThreadId.value === r.thread_id;
     return (
-      <button
+      <div
         key={r.id}
-        type="button"
         onClick={() => {
           void selectThread(r.thread_id);
           mobileLeftOpen.value = false;
         }}
+        onContextMenu={(e) => openRoomContextMenu(e as unknown as MouseEvent, r.id)}
         data-active={active ? 'true' : 'false'}
-        class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+        class="om-nav-row group relative w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
       >
         <BotAvatar isRoom size="sm" />
         <div class="min-w-0 flex-1">
-          <div class="text-[13px] font-medium truncate">{r.name}</div>
+          <div class="flex items-center justify-between gap-1">
+            <span class="text-[13px] font-medium truncate">{r.name}</span>
+            <button
+              type="button"
+              onClick={(e) => openRoomContextMenu(e as unknown as MouseEvent, r.id)}
+              class="opacity-0 group-hover:opacity-100 w-5 h-5 rounded-md inline-flex items-center justify-center shrink-0 cursor-pointer transition"
+              style={{ color: 'var(--text-muted)' }}
+              title="群聊操作菜单"
+            >
+              ⋯
+            </button>
+          </div>
           <div class="text-[11px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
             {r.description || `${r.member_bot_ids.length} 名成员`}
           </div>
         </div>
-      </button>
+      </div>
     );
   }
 
@@ -663,6 +753,7 @@ export function Sidebar() {
     Boolean(chiefBot) && currentThread?.kind === 'direct' && currentThread.bot_id === chiefBot?.id;
   const chiefStatus = chiefBot ? getBotLiveStatus(chiefBot.id) : 'idle';
   const contextBot = botMenu ? bots.value.find((b) => b.id === botMenu.botId) || null : null;
+  const contextRoom = roomMenu ? rooms.value.find((r) => r.id === roomMenu.roomId) || null : null;
   const contextGroupIndex = groupMenu
     ? orderedGroups.findIndex((g) => g.name === groupMenu.name)
     : -1;
@@ -1620,6 +1711,115 @@ export function Sidebar() {
               <span>🗑️</span>
               <span>删除分组</span>
             </button>
+          )}
+        </div>
+      )}
+
+      {/* Floating Room Context Menu */}
+      {roomMenu && contextRoom && (
+        <div
+          ref={roomMenuRef}
+          style={{
+            left: `${roomMenu.x}px`,
+            top: `${roomMenu.y}px`,
+            background: 'var(--bg-modal)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-primary)',
+          }}
+          class="fixed z-50 w-52 max-h-[82vh] overflow-y-auto rounded-2xl border p-1.5 shadow-2xl text-xs space-y-0.5"
+        >
+          <button
+            type="button"
+            onClick={async () => {
+              const target = contextRoom;
+              setRoomMenu(null);
+              await selectThread(target.thread_id);
+              mobileLeftOpen.value = false;
+              openBotInspector('overview');
+            }}
+            class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+          >
+            <span>⚙️</span>
+            <span>管理群聊与成员</span>
+          </button>
+
+          {contextRoom.id !== 'family-hub' && orderedGroups.length > 0 && (
+            <>
+              <div class="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+              <div class="px-2.5 py-1 text-[10px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                移动到分组
+              </div>
+              <button
+                type="button"
+                onClick={() => void onMoveRoomToGroup(contextRoom, '')}
+                class="om-nav-row w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-left cursor-pointer"
+              >
+                <span class="truncate">顶层（未分组）</span>
+                {!contextRoom.group_name && <span style={{ color: 'var(--accent)' }}>✓</span>}
+              </button>
+              {orderedGroups.map((g) => (
+                <button
+                  key={g.name}
+                  type="button"
+                  onClick={() => void onMoveRoomToGroup(contextRoom, g.name)}
+                  class="om-nav-row w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-left cursor-pointer"
+                >
+                  <span class="flex items-center gap-1.5 truncate">
+                    {g.color && (
+                      <span
+                        class="w-2 h-2 rounded-full shrink-0"
+                        style={{ background: g.color }}
+                      />
+                    )}
+                    <span class="truncate">{g.name}</span>
+                  </span>
+                  {contextRoom.group_name === g.name && (
+                    <span style={{ color: 'var(--accent)' }}>✓</span>
+                  )}
+                </button>
+              ))}
+            </>
+          )}
+
+          {contextRoom.id !== 'family-hub' && (
+            <>
+              <div class="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+              {confirmDeleteRoomId === contextRoom.id ? (
+                <div class="px-2 py-1.5 flex items-center justify-between gap-1.5">
+                  <span class="text-[11px]" style={{ color: 'var(--danger)' }}>
+                    确认删除群聊？
+                  </span>
+                  <div class="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void onDeleteRoom(contextRoom)}
+                      class="px-2 py-0.5 rounded-lg text-[11px] font-medium cursor-pointer"
+                      style={{ background: 'var(--danger)', color: '#fff' }}
+                    >
+                      删除
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteRoomId(null)}
+                      class="px-1.5 py-0.5 rounded-lg border text-[11px] cursor-pointer"
+                      style={{ borderColor: 'var(--border-strong)' }}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteRoomId(contextRoom.id)}
+                  class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+                  style={{ color: 'var(--danger)' }}
+                >
+                  <span>🗑️</span>
+                  <span>删除群聊</span>
+                </button>
+              )}
+            </>
           )}
         </div>
       )}

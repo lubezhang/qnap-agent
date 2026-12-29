@@ -405,7 +405,35 @@ pub async fn probe_provider(
         .ok()
         .flatten()
         .map(|z| z.as_str().to_string());
-    let result = state.llm.probe(&provider, key.as_deref()).await;
+    let mut result = state.llm.probe(&provider, key.as_deref()).await;
+    if result.ok && !result.models.is_empty() {
+        let mut merged: Vec<String> = Vec::new();
+        if !provider.default_model.trim().is_empty() {
+            merged.push(provider.default_model.trim().to_string());
+        }
+        let mut cleaned_models: Vec<String> = Vec::new();
+        for raw in &result.models {
+            let m = raw.trim();
+            if m.is_empty() || m == "-" || m == "null" {
+                continue;
+            }
+            if !cleaned_models.iter().any(|x| x == m) {
+                cleaned_models.push(m.to_string());
+            }
+            if !merged.iter().any(|x| x == m) && merged.len() < 200 {
+                merged.push(m.to_string());
+            }
+        }
+        result.models = cleaned_models;
+        if merged != provider.models {
+            let mut updated = provider.clone();
+            updated.models = merged;
+            updated.updated_at = Utc::now();
+            let _ = state
+                .storage
+                .with_core_write(|c| core_repo::upsert_provider(c, &updated));
+        }
+    }
     Json(result).into_response()
 }
 
@@ -966,10 +994,14 @@ pub async fn patch_room(
     };
 
     if let Some(v) = patch.name {
-        room.name = v;
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            return json_err(StatusCode::BAD_REQUEST, "群聊名称不能为空");
+        }
+        room.name = trimmed.to_string();
     }
     if let Some(v) = patch.description {
-        room.description = v;
+        room.description = v.trim().to_string();
     }
     if let Some(v) = patch.group_name {
         let trimmed = v.trim();
@@ -987,6 +1019,9 @@ pub async fn patch_room(
     }
     if let Some(v) = patch.member_bot_ids {
         room.member_bot_ids = v;
+    }
+    if !room.member_bot_ids.iter().any(|m| m == &room.lead_bot_id) {
+        room.member_bot_ids.push(room.lead_bot_id.clone());
     }
     room.updated_at = Utc::now();
 

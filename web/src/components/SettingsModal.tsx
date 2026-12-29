@@ -24,6 +24,13 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function formatDateTime(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN');
+}
+
 function formatSpeed(bps?: number): string {
   if (!bps || bps <= 0) return '';
   return `${formatBytes(bps)}/s`;
@@ -52,6 +59,8 @@ function stageLabel(stage: UpdateStage): string {
 
 export function SettingsModal() {
   const [tab, setTab] = useState<Tab>('providers');
+  const [editingProviderId, setEditingProviderId] = useState<string | null>(null);
+  const [confirmDeleteProviderId, setConfirmDeleteProviderId] = useState<string | null>(null);
   const [provName, setProvName] = useState('');
   const [provKind, setProvKind] = useState<ProviderKind>('openai_compat');
   const [provBaseUrl, setProvBaseUrl] = useState('https://api.deepseek.com/v1');
@@ -80,11 +89,25 @@ export function SettingsModal() {
   const [dragActive, setDragActive] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
+  const open = showSettings.value;
+
   useEffect(() => {
-    if (showSettings.value) {
+    if (open) {
       setTab(settingsTab.value);
+    } else {
+      setEditingProviderId(null);
+      setConfirmDeleteProviderId(null);
     }
-  }, [showSettings.value, settingsTab.value]);
+  }, [open, settingsTab.value]);
+
+  useEffect(() => {
+    if (!open) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') showSettings.value = false;
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open]);
 
   useEffect(() => {
     if (!showSettings.value) return;
@@ -147,20 +170,48 @@ export function SettingsModal() {
 
   if (!showSettings.value) return null;
 
+  function startEditProvider(p: (typeof providers.value)[number]) {
+    setEditingProviderId(p.id);
+    setConfirmDeleteProviderId(null);
+    setProvName(p.name);
+    setProvKind(p.kind);
+    setProvBaseUrl(p.base_url);
+    setProvModel(p.default_model);
+    setProvKey('');
+  }
+
+  function cancelEditProvider() {
+    setEditingProviderId(null);
+    setProvName('');
+    setProvKind('openai_compat');
+    setProvBaseUrl('https://api.deepseek.com/v1');
+    setProvModel('deepseek-chat');
+    setProvKey('');
+  }
+
   async function onAddProvider(e: Event) {
     e.preventDefault();
+    const editingExisting = editingProviderId
+      ? providers.value.find((p) => p.id === editingProviderId)
+      : null;
     try {
       await api.upsertProvider({
+        id: editingProviderId || undefined,
         name: provName.trim(),
         kind: provKind,
         base_url: provBaseUrl.trim(),
         default_model: provModel.trim(),
+        models: editingExisting?.models,
         api_key: provKey.trim() || undefined,
-        enabled: true,
+        enabled: editingExisting ? editingExisting.enabled : true,
       });
-      setProvName('');
-      setProvKey('');
-      showToast('服务商已保存（API Key 已加密写入 vault.bin）');
+      const wasEditing = Boolean(editingProviderId);
+      cancelEditProvider();
+      showToast(
+        wasEditing
+          ? '服务商配置已更新'
+          : '服务商已保存（API Key 已加密写入 vault.bin）',
+      );
       await loadBootstrap();
     } catch (err: any) {
       showToast(err?.message || '保存服务商失败', 'error');
@@ -175,6 +226,9 @@ export function SettingsModal() {
         ...p,
         [id]: `${res.ok ? '✅' : '❌'} ${res.message} (${res.latency_ms}ms)`,
       }));
+      if (res.ok) {
+        await loadBootstrap();
+      }
     } catch (err: any) {
       setProbeMsg((p) => ({ ...p, [id]: `❌ ${err?.message || '探测失败'}` }));
     }
@@ -183,6 +237,11 @@ export function SettingsModal() {
   async function onDeleteProvider(id: string) {
     try {
       await api.deleteProvider(id);
+      setConfirmDeleteProviderId(null);
+      if (editingProviderId === id) {
+        cancelEditProvider();
+      }
+      showToast('已删除模型服务商');
       await loadBootstrap();
     } catch (err: any) {
       showToast(err?.message || '删除失败', 'error');
@@ -422,9 +481,28 @@ export function SettingsModal() {
               <form
                 onSubmit={onAddProvider}
                 class="p-3.5 rounded-xl border space-y-2.5"
-                style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+                style={{
+                  background: 'var(--bg-card)',
+                  borderColor: editingProviderId ? 'var(--accent)' : 'var(--border-subtle)',
+                }}
               >
-                <div class="font-medium">添加 / 更新模型服务商（API Key 只写不回显）</div>
+                <div class="flex items-center justify-between gap-2">
+                  <div class="font-medium">
+                    {editingProviderId
+                      ? `编辑模型服务商：${provName || editingProviderId}`
+                      : '添加模型服务商（API Key 只写不回显）'}
+                  </div>
+                  {editingProviderId && (
+                    <button
+                      type="button"
+                      onClick={cancelEditProvider}
+                      class="text-[11px] cursor-pointer"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      取消编辑
+                    </button>
+                  )}
+                </div>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <input
                     type="text"
@@ -468,7 +546,11 @@ export function SettingsModal() {
                     type="password"
                     value={provKey}
                     onInput={(e) => setProvKey((e.target as HTMLInputElement).value)}
-                    placeholder="API Key（可选；局域网 Ollama 可留空）"
+                    placeholder={
+                      editingProviderId
+                        ? '留空保留现有 API Key，输入新值可覆盖'
+                        : 'API Key（可选；局域网 Ollama 可留空）'
+                    }
                     class="flex-1 px-2.5 py-1.5 rounded-lg border outline-none"
                     style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
                   />
@@ -477,7 +559,7 @@ export function SettingsModal() {
                     class="px-4 py-1.5 rounded-lg font-medium cursor-pointer"
                     style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
                   >
-                    保存
+                    {editingProviderId ? '保存修改' : '保存'}
                   </button>
                 </div>
               </form>
@@ -490,16 +572,20 @@ export function SettingsModal() {
                     <div
                       key={p.id}
                       class="p-3 rounded-xl border flex flex-col gap-1.5"
-                      style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+                      style={{
+                        background: 'var(--bg-card)',
+                        borderColor:
+                          editingProviderId === p.id ? 'var(--accent)' : 'var(--border-subtle)',
+                      }}
                     >
-                      <div class="flex items-center justify-between gap-2">
-                        <div>
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex flex-wrap items-center gap-1.5">
                           <span class="font-medium text-sm">{p.name}</span>
-                          <span class="ml-2 px-1.5 py-0.5 rounded text-[10px]" style={{ background: 'var(--bg-elevated)' }}>
-                            {p.kind}
+                          <span class="px-1.5 py-0.5 rounded text-[10px]" style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}>
+                            {p.kind === 'anthropic' ? 'Anthropic' : 'OpenAI-Compatible'}
                           </span>
                           <span
-                            class="ml-2 px-1.5 py-0.5 rounded text-[10px]"
+                            class="px-1.5 py-0.5 rounded text-[10px]"
                             style={{
                               background: p.has_api_key ? 'var(--success-soft)' : 'var(--bg-elevated)',
                               color: p.has_api_key ? 'var(--success)' : 'var(--text-muted)',
@@ -507,8 +593,24 @@ export function SettingsModal() {
                           >
                             {p.has_api_key ? 'API Key 已配置' : '无 Key'}
                           </span>
+                          {p.models && p.models.length > 1 && (
+                            <span
+                              class="px-1.5 py-0.5 rounded text-[10px]"
+                              style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+                            >
+                              {p.models.length} 个模型
+                            </span>
+                          )}
                         </div>
-                        <div class="flex gap-1.5">
+                        <div class="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => startEditProvider(p)}
+                            class="px-2.5 py-1 rounded border cursor-pointer"
+                            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                          >
+                            编辑
+                          </button>
                           <button
                             type="button"
                             onClick={() => onProbe(p.id)}
@@ -517,17 +619,38 @@ export function SettingsModal() {
                           >
                             一键探测
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteProvider(p.id)}
-                            class="px-2 py-1 rounded border cursor-pointer"
-                            style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
-                          >
-                            删除
-                          </button>
+                          {confirmDeleteProviderId === p.id ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void onDeleteProvider(p.id)}
+                                class="px-2 py-1 rounded font-medium cursor-pointer"
+                                style={{ background: 'var(--danger)', color: '#fff' }}
+                              >
+                                确认删除
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteProviderId(null)}
+                                class="px-2 py-1 rounded border cursor-pointer"
+                                style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteProviderId(p.id)}
+                              class="px-2 py-1 rounded border cursor-pointer"
+                              style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                            >
+                              删除
+                            </button>
+                          )}
                         </div>
                       </div>
-                      <div class="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      <div class="font-mono text-[11px] break-all" style={{ color: 'var(--text-secondary)' }}>
                         {p.base_url} · {p.default_model}
                       </div>
                       {probeMsg[p.id] && <div class="text-[11px]">{probeMsg[p.id]}</div>}
@@ -655,7 +778,7 @@ export function SettingsModal() {
                           </span>
                           <span style={{ color: q.enable ? 'var(--success)' : 'var(--text-muted)' }}>
                             {q.enable ? '运行中' : '已停用'}
-                            {q.web_port ? ` :${q.web_port}` : ''}
+                            {q.web_port && Number(q.web_port) > 0 ? ` :${q.web_port}` : ''}
                           </span>
                         </div>
                       ))
@@ -821,7 +944,7 @@ export function SettingsModal() {
                           : upd.last_install.status}
                     </div>
                     <div class="opacity-85 mt-0.5">
-                      {upd.last_install.message}（{upd.last_install.finished_at}）
+                      {upd.last_install.message}（{formatDateTime(upd.last_install.finished_at)}）
                     </div>
                   </div>
                 )}
@@ -868,8 +991,8 @@ export function SettingsModal() {
                 })()}
 
                 <div class="flex flex-wrap justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  <span>上次检查：{upd?.last_checked_at ? new Date(upd.last_checked_at).toLocaleString() : '尚未检查'}</span>
-                  <span>下次自动检查：{upd?.next_check_at ? new Date(upd.next_check_at).toLocaleString() : '已关闭'}</span>
+                  <span>上次检查：{upd?.last_checked_at ? formatDateTime(upd.last_checked_at) : '尚未检查'}</span>
+                  <span>下次自动检查：{upd?.next_check_at ? formatDateTime(upd.next_check_at) : '已关闭'}</span>
                 </div>
               </div>
 

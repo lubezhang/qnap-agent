@@ -165,11 +165,21 @@ export function ApprovalOrQuestionCard({ msg }: { msg: MessageRecord }) {
       )}
 
       {resolved ? (
-        <div class="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-          已处理：{resolved.approved ? '已允许 / 已确认' : '已拒绝 / 已取消'}（{resolved.decision}）
-          {Array.isArray(resolved.selected) && resolved.selected.length > 0
-            ? ` · 选项: ${resolved.selected.join(', ')}`
-            : ''}
+        <div class="text-xs font-medium space-y-0.5" style={{ color: 'var(--text-secondary)' }}>
+          <div>
+            已处理：{formatResolvedDecision(resolved.decision, resolved.approved)}
+            {Array.isArray(resolved.selected) && resolved.selected.length > 0
+              ? ` · 已选：${resolved.selected
+                  .map((id: string) => {
+                    const matched = (req?.options || []).find((o) => o.id === id);
+                    return matched ? matched.label : id;
+                  })
+                  .join('、')}`
+              : ''}
+          </div>
+          {resolved.free_text && (
+            <div class="font-normal opacity-90">补充说明：{resolved.free_text}</div>
+          )}
         </div>
       ) : isApproval ? (
         <div class="flex items-center gap-2">
@@ -246,6 +256,21 @@ export function ApprovalOrQuestionCard({ msg }: { msg: MessageRecord }) {
       )}
     </div>
   );
+}
+
+function formatResolvedDecision(decision?: string, approved?: boolean): string {
+  switch (decision) {
+    case 'allow':
+      return '已允许执行';
+    case 'deny':
+      return '已拒绝';
+    case 'answer':
+      return '已提交确认';
+    case 'timeout':
+      return '已超时自动取消';
+    default:
+      return approved ? '已确认' : '已取消';
+  }
 }
 
 function calcRemain(expiresAt?: string): number {

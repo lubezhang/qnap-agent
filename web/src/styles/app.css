@@ -195,8 +195,53 @@ select:focus-visible {
 }
 .md-body ul,
 .md-body ol {
-  padding-left: 1.3rem;
-  margin: 0.4em 0;
+  padding-left: 1.35rem;
+  margin: 0.45em 0;
+}
+.md-body ul {
+  list-style-type: disc;
+}
+.md-body ol {
+  list-style-type: decimal;
+}
+.md-body ul ul {
+  list-style-type: circle;
+}
+.md-body li {
+  margin: 0.2em 0;
+}
+.md-body h1,
+.md-body h2,
+.md-body h3,
+.md-body h4 {
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 0.7em 0 0.35em;
+}
+.md-body h1:first-child,
+.md-body h2:first-child,
+.md-body h3:first-child,
+.md-body h4:first-child {
+  margin-top: 0;
+}
+.md-body h1 {
+  font-size: 1.15em;
+}
+.md-body h2 {
+  font-size: 1.08em;
+}
+.md-body h3 {
+  font-size: 1.02em;
+}
+.md-body a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-body hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: 0.75em 0;
 }
 .md-body table {
   border-collapse: collapse;

@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api/client';
 import {
   allTools,
@@ -37,8 +37,18 @@ export function CreateBotModal() {
   const [joinRooms, setJoinRooms] = useState<string[]>([]);
   const [pinned, setPinned] = useState(true);
   const [busy, setBusy] = useState(false);
+  const open = showCreateBot.value;
 
-  if (!showCreateBot.value) return null;
+  useEffect(() => {
+    if (!open) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') showCreateBot.value = false;
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open]);
+
+  if (!open) return null;
 
   function resetForm() {
     setName('');

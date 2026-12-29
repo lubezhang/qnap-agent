@@ -240,7 +240,13 @@ pub fn parse_qpkg_conf(raw: &str) -> Vec<QpkgEntry> {
                 "Version" => entry.version = Some(val),
                 "Enable" => entry.enable = val.eq_ignore_ascii_case("TRUE") || val == "1",
                 "Install_Path" => entry.install_path = Some(val),
-                "Web_Port" => entry.web_port = Some(val),
+                "Web_Port" => {
+                    entry.web_port = val
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|&p| p > 0)
+                        .map(|p| p.to_string());
+                }
                 "Author" => entry.author = Some(val),
                 "Name" | "Shell" | "WebUI" | "QPKG_File" => {
                     entry.extra.insert(key.to_string(), val);
@@ -362,13 +368,14 @@ Password = should-never-appear
 Display_Name = Media Hub
 Version = 1.2.0
 Enable = FALSE
-Web_Port = 8620
+Web_Port = -1
 "#;
         let list = parse_qpkg_conf(ini);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "QnapAgent");
         assert!(list[0].enable);
         assert_eq!(list[0].web_port.as_deref(), Some("8630"));
+        assert_eq!(list[1].web_port, None);
         let serialized = serde_json::to_string(&list).unwrap();
         assert!(!serialized.contains("super-secret-key"));
         assert!(!serialized.contains("should-never-appear"));
