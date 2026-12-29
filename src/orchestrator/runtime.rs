@@ -19,7 +19,9 @@ use crate::orchestrator::memory_layers::MemoryLayers;
 use crate::orchestrator::pressure::PressureMonitor;
 use crate::orchestrator::prompt_split::build_prompt_split;
 use crate::orchestrator::provenance::tag_provenance;
-use crate::orchestrator::router::{RouteDecision, route_room_message};
+use crate::orchestrator::router::{
+    RouteDecision, route_direct_message, route_room_message_with_context,
+};
 use crate::orchestrator::undo::UndoManager;
 use crate::storage::{Storage, core_repo, messages_repo};
 use crate::tools::{ToolContext, ToolRegistry};
@@ -212,35 +214,41 @@ impl RuntimeEngine {
             .storage
             .with_core_write(|c| core_repo::touch_thread(c, thread_id));
 
-        // 4. Determine target bot(s)
+        // 4. Determine target bot(s) (both direct chats and rooms support @Bot, @Room, @Group, @everyone)
+        let all_bots = self
+            .storage
+            .with_core_read(core_repo::list_bots)
+            .map_err(|e| SubmitError::Internal(e.to_string()))?;
+        let all_rooms = self
+            .storage
+            .with_core_read(core_repo::list_rooms)
+            .map_err(|e| SubmitError::Internal(e.to_string()))?;
+
         let target_bots: Vec<String> = match thread.kind {
             ThreadKind::Direct => {
                 let bid = thread
                     .bot_id
                     .clone()
                     .ok_or_else(|| SubmitError::Internal("单聊线程缺少 bot_id".into()))?;
-                vec![bid]
+                route_direct_message(&bid, &all_bots, &all_rooms, trimmed)
             }
             ThreadKind::Room => {
                 let room_id = thread
                     .room_id
                     .clone()
                     .ok_or_else(|| SubmitError::Internal("群聊线程缺少 room_id".into()))?;
-                let room = self
-                    .storage
-                    .with_core_read(|c| core_repo::get_room(c, &room_id))
-                    .map_err(|e| SubmitError::Internal(e.to_string()))?
+                let room = all_rooms
+                    .iter()
+                    .find(|r| r.id == room_id)
+                    .cloned()
                     .ok_or_else(|| SubmitError::NotFound(format!("未找到群聊室: {room_id}")))?;
-                let all_bots = self
-                    .storage
-                    .with_core_read(core_repo::list_bots)
-                    .map_err(|e| SubmitError::Internal(e.to_string()))?;
                 let members: Vec<BotProfile> = all_bots
-                    .into_iter()
-                    .filter(|b| room.member_bot_ids.iter().any(|m| m == &b.id))
+                    .iter()
+                    .filter(|b| !b.hidden && room.member_bot_ids.iter().any(|m| m == &b.id))
+                    .cloned()
                     .collect();
 
-                match route_room_message(&room, &members, trimmed) {
+                match route_room_message_with_context(&room, &members, &all_bots, &all_rooms, trimmed) {
                     RouteDecision::Dispatch(ids) => ids,
                     RouteDecision::MentionRequired => {
                         let sys_msg = MessageRecord {

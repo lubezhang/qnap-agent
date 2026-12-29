@@ -13,12 +13,14 @@ import {
   bots,
   desktopRightOpen,
   dismissedStarterThreads,
+  groups,
   loadBootstrap,
   memoryRevision,
   messagesByThread,
   mobileRightOpen,
   openSettings,
   providers,
+  rooms,
   runningThreads,
   selectThread,
   showCreateBot,
@@ -150,6 +152,33 @@ function shouldShowDivider(prevIso: string | null, currIso: string): boolean {
   return b - a > 20 * 60 * 1000;
 }
 
+interface MentionCandidate {
+  id: string;
+  section: 'bots' | 'groups';
+  insertName: string;
+  title: string;
+  subtitle: string;
+  bot?: { id: string; emoji: string; color: string };
+  kind?: 'everyone' | 'room' | 'folder';
+  groupColor?: string | null;
+}
+
+function detectMentionAt(text: string, caret: number): { atPos: number; query: string } | null {
+  const safeCaret = Math.max(0, Math.min(caret, text.length));
+  const before = text.slice(0, safeCaret);
+  const atPos = before.lastIndexOf('@');
+  if (atPos < 0) return null;
+  if (atPos > 0) {
+    const prev = before[atPos - 1];
+    if (/[0-9A-Za-z_]/.test(prev)) return null;
+  }
+  const query = before.slice(atPos + 1);
+  if (/[\r\n@]/.test(query)) return null;
+  // Avoid staying open far into a normal sentence after multiple spaces
+  if (query.length > 40) return null;
+  return { atPos, query };
+}
+
 export function ChatStream() {
   const thread = activeThread.value;
   const room = activeRoom.value;
@@ -159,7 +188,9 @@ export function ChatStream() {
   const isRunning = tid ? Boolean(runningThreads.value[tid]) : false;
 
   const [input, setInput] = useState('');
-  const [mentionOpen, setMentionOpen] = useState(false);
+  const [caretPos, setCaretPos] = useState(0);
+  const [dismissedMentionAt, setDismissedMentionAt] = useState<number | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
   const [threadMenuOpen, setThreadMenuOpen] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelScope, setModelScope] = useState<'thread' | 'bot'>('thread');
@@ -173,6 +204,8 @@ export function ChatStream() {
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
+  const mentionBoxRef = useRef<HTMLDivElement>(null);
+  const mentionItemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const msgNodesRef = useRef<Record<string, HTMLDivElement | null>>({});
 
   const activeDrafts = tid
@@ -189,6 +222,8 @@ export function ChatStream() {
     setThreadMenuOpen(false);
     setModelMenuOpen(false);
     setPlusMenuOpen(false);
+    setDismissedMentionAt(null);
+    setMentionIdx(0);
     setFindOpen(false);
     setFindQuery('');
     setFindIdx(0);
@@ -329,9 +364,181 @@ export function ChatStream() {
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [showStarterCard, bot?.id, tid, applyingStarter]);
 
+  const visibleBots = bots.value.filter((b) => !b.hidden);
   const roomMembers = room
-    ? bots.value.filter((b) => room.member_bot_ids.includes(b.id))
+    ? visibleBots.filter((b) => room.member_bot_ids.includes(b.id))
     : [];
+
+  // Build OpenMausBot-style Bots + Groups mention candidates
+  const mentionTrigger = detectMentionAt(input, caretPos);
+  const activeMentionTrigger =
+    mentionTrigger && dismissedMentionAt !== mentionTrigger.atPos ? mentionTrigger : null;
+
+  const { mentionBots, mentionGroups, mentionItems } = (() => {
+    if (!activeMentionTrigger) {
+      return {
+        mentionBots: [] as MentionCandidate[],
+        mentionGroups: [] as MentionCandidate[],
+        mentionItems: [] as MentionCandidate[],
+      };
+    }
+    const q = activeMentionTrigger.query.trim().toLowerCase();
+
+    // Sort bots: in rooms put current room members first; in direct chat put other bots first
+    const orderedBots = [...visibleBots].sort((a, b) => {
+      if (room) {
+        const am = room.member_bot_ids.includes(a.id) ? 0 : 1;
+        const bm = room.member_bot_ids.includes(b.id) ? 0 : 1;
+        if (am !== bm) return am - bm;
+      } else if (bot) {
+        const ac = a.id === bot.id ? 1 : 0;
+        const bc = b.id === bot.id ? 1 : 0;
+        if (ac !== bc) return ac - bc;
+      }
+      if (a.id === 'xiaozhi') return 1;
+      if (b.id === 'xiaozhi') return -1;
+      return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+    });
+
+    const botCandidates: MentionCandidate[] = orderedBots
+      .filter((b) => {
+        if (!q) return true;
+        return (
+          b.name.toLowerCase().includes(q) ||
+          b.role_summary.toLowerCase().includes(q) ||
+          (b.group_name || '').toLowerCase().includes(q) ||
+          b.id.toLowerCase().includes(q)
+        );
+      })
+      .map((b) => ({
+        id: `bot:${b.id}`,
+        section: 'bots',
+        insertName: b.name,
+        title: b.name,
+        subtitle: b.role_summary || (b.group_name ? `分组：${b.group_name}` : ''),
+        bot: { id: b.id, emoji: b.emoji, color: b.color },
+      }));
+
+    const groupCandidates: MentionCandidate[] = [];
+    const seenGroupNames = new Set<string>();
+
+    // 1. Always include `everyone` at the top of Groups
+    const everyoneCount = room ? roomMembers.length : visibleBots.length;
+    const everyoneItem: MentionCandidate = {
+      id: 'group:everyone',
+      section: 'groups',
+      insertName: 'everyone',
+      title: 'everyone',
+      subtitle: room
+        ? `当前群聊全部 ${everyoneCount} 位成员`
+        : `全部 ${everyoneCount} 位机器人`,
+      kind: 'everyone',
+    };
+    if (
+      !q ||
+      'everyone'.includes(q) ||
+      'all'.includes(q) ||
+      '所有人'.includes(q) ||
+      '全员'.includes(q)
+    ) {
+      groupCandidates.push(everyoneItem);
+    }
+    seenGroupNames.add('everyone');
+
+    // 2. All custom group chats (rooms except default family-hub which is already `everyone`)
+    for (const r of rooms.value) {
+      if (r.id === 'family-hub') continue;
+      const key = r.name.trim().toLowerCase();
+      if (!key || seenGroupNames.has(key)) continue;
+      seenGroupNames.add(key);
+      const activeCount = r.member_bot_ids.filter((id) =>
+        visibleBots.some((b) => b.id === id),
+      ).length;
+      if (
+        !q ||
+        r.name.toLowerCase().includes(q) ||
+        (r.description || '').toLowerCase().includes(q) ||
+        (r.group_name || '').toLowerCase().includes(q)
+      ) {
+        groupCandidates.push({
+          id: `room:${r.id}`,
+          section: 'groups',
+          insertName: r.name,
+          title: r.name,
+          subtitle: r.description || `群聊 · ${activeCount} 位成员`,
+          kind: 'room',
+        });
+      }
+    }
+
+    // 3. Custom sidebar folder groups that have >= 1 visible bot and aren't duplicated by a room name
+    const folderMap = new Map<string, { color?: string | null; count: number }>();
+    for (const g of groups.value) {
+      folderMap.set(g.name, { color: g.color, count: 0 });
+    }
+    for (const b of visibleBots) {
+      const gn = b.group_name?.trim();
+      if (!gn) continue;
+      const prev = folderMap.get(gn) || { color: null, count: 0 };
+      folderMap.set(gn, { ...prev, count: prev.count + 1 });
+    }
+    for (const [gName, info] of folderMap.entries()) {
+      const key = gName.trim().toLowerCase();
+      if (info.count <= 0 || seenGroupNames.has(key)) continue;
+      seenGroupNames.add(key);
+      if (!q || gName.toLowerCase().includes(q)) {
+        groupCandidates.push({
+          id: `folder:${gName}`,
+          section: 'groups',
+          insertName: gName,
+          title: gName,
+          subtitle: `分组 · ${info.count} 位机器人`,
+          kind: 'folder',
+          groupColor: info.color,
+        });
+      }
+    }
+
+    return {
+      mentionBots: botCandidates,
+      mentionGroups: groupCandidates,
+      mentionItems: [...botCandidates, ...groupCandidates],
+    };
+  })();
+
+  const mentionOpen = Boolean(activeMentionTrigger && mentionItems.length > 0);
+  const safeMentionIdx = mentionItems.length > 0 ? mentionIdx % mentionItems.length : 0;
+
+  useEffect(() => {
+    setMentionIdx(0);
+  }, [activeMentionTrigger?.atPos, activeMentionTrigger?.query]);
+
+  useEffect(() => {
+    if (!mentionOpen) return;
+    const activeItem = mentionItems[safeMentionIdx];
+    if (activeItem) {
+      mentionItemRefs.current[activeItem.id]?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [mentionOpen, safeMentionIdx]);
+
+  useEffect(() => {
+    if (!mentionOpen) return;
+    function onDocMouseDown(e: MouseEvent) {
+      const target = e.target as Node;
+      if (
+        mentionBoxRef.current &&
+        !mentionBoxRef.current.contains(target) &&
+        inputRef.current &&
+        !inputRef.current.contains(target)
+      ) {
+        if (activeMentionTrigger) {
+          setDismissedMentionAt(activeMentionTrigger.atPos);
+        }
+      }
+    }
+    document.addEventListener('mousedown', onDocMouseDown);
+    return () => document.removeEventListener('mousedown', onDocMouseDown);
+  }, [mentionOpen, activeMentionTrigger?.atPos]);
 
   const botThreads =
     !room && bot
@@ -348,22 +555,65 @@ export function ChatStream() {
     return `${found.name} · ${modelName}`;
   })();
 
-  function onInputChange(val: string) {
+  function syncComposerValue(val: string, caret: number) {
     setInput(val);
-    if (room && /(?:^|\s)@[^\s@]*$/.test(val)) {
-      setMentionOpen(true);
-    } else {
-      setMentionOpen(false);
+    setCaretPos(caret);
+    const trig = detectMentionAt(val, caret);
+    if (!trig || (dismissedMentionAt !== null && trig.atPos !== dismissedMentionAt)) {
+      setDismissedMentionAt(null);
     }
   }
 
   function insertMention(name: string) {
-    const replaced = input.includes('@')
-      ? input.replace(/@[^\s@]*$/, `@${name} `)
-      : `${input}${input && !input.endsWith(' ') ? ' ' : ''}@${name} `;
-    setInput(replaced);
-    setMentionOpen(false);
+    const el = inputRef.current;
+    const curCaret = el?.selectionStart ?? caretPos;
+    const trig = detectMentionAt(input, curCaret);
+    let nextText: string;
+    let nextCaret: number;
+    if (trig) {
+      const before = input.slice(0, trig.atPos);
+      const after = input.slice(curCaret);
+      const inserted = `@${name} `;
+      nextText = `${before}${inserted}${after}`;
+      nextCaret = before.length + inserted.length;
+    } else {
+      const sep = input && !/\s$/.test(input) ? ' ' : '';
+      const inserted = `${sep}@${name} `;
+      nextText = `${input}${inserted}`;
+      nextCaret = nextText.length;
+    }
+    setInput(nextText);
+    setCaretPos(nextCaret);
+    setDismissedMentionAt(null);
+    setMentionIdx(0);
     setPlusMenuOpen(false);
+    requestAnimationFrame(() => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  }
+
+  function triggerMentionAtCursor() {
+    setPlusMenuOpen(false);
+    const el = inputRef.current;
+    const curCaret = el?.selectionStart ?? input.length;
+    const before = input.slice(0, curCaret);
+    const after = input.slice(curCaret);
+    const needsSpace = before.length > 0 && !/\s$/.test(before);
+    const inserted = needsSpace ? ' @' : '@';
+    const nextText = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    setInput(nextText);
+    setCaretPos(nextCaret);
+    setDismissedMentionAt(null);
+    requestAnimationFrame(() => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
   }
 
   async function onNewThreadForActiveBot() {
@@ -384,7 +634,8 @@ export function ChatStream() {
     if (!tid || !input.trim() || sending) return;
     const text = input.trim();
     setInput('');
-    setMentionOpen(false);
+    setCaretPos(0);
+    setDismissedMentionAt(null);
     setPlusMenuOpen(false);
     setSending(true);
     try {
@@ -949,9 +1200,14 @@ export function ChatStream() {
               >
                 {dividerNode}
                 <div class={`group flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-                  {!isUser && room && senderBot && (
+                  {!isUser && senderBot && (room || senderBot.id !== bot?.id) && (
                     <div class="flex items-center gap-1.5 mb-1 ml-1 text-[11px] font-medium">
-                      <BotAvatar emoji={senderBot.emoji} color={senderBot.color} size="xs" />
+                      <BotAvatar
+                        emoji={senderBot.emoji}
+                        color={senderBot.color}
+                        size="xs"
+                        isChief={senderBot.id === 'xiaozhi'}
+                      />
                       <span style={{ color: senderBot.color }}>{senderBot.name}</span>
                     </div>
                   )}
@@ -1027,9 +1283,14 @@ export function ChatStream() {
             const senderBot = bots.value.find((b) => b.id === d.bot_id);
             return (
               <div key={d.message_id} class="flex flex-col items-start">
-                {room && senderBot && (
+                {senderBot && (room || senderBot.id !== bot?.id) && (
                   <div class="flex items-center gap-1.5 mb-1 ml-1 text-[11px] font-medium">
-                    <BotAvatar emoji={senderBot.emoji} color={senderBot.color} size="xs" />
+                    <BotAvatar
+                      emoji={senderBot.emoji}
+                      color={senderBot.color}
+                      size="xs"
+                      isChief={senderBot.id === 'xiaozhi'}
+                    />
                     <span style={{ color: senderBot.color }}>{senderBot.name}</span>
                   </div>
                 )}
@@ -1142,31 +1403,156 @@ export function ChatStream() {
       {/* Floating Pill Composer (OpenMausBot Signature) */}
       <div class="px-3 sm:px-6 pb-4 pt-1.5 shrink-0">
         <form onSubmit={onSend} class="max-w-[740px] mx-auto relative">
-          {mentionOpen && roomMembers.length > 0 && (
+          {mentionOpen && (
             <div
-              class="absolute bottom-full left-0 mb-2 rounded-2xl border p-1.5 shadow-2xl flex flex-wrap gap-1.5 z-20"
+              ref={mentionBoxRef}
+              role="listbox"
+              aria-label="提及机器人或群聊"
+              class="absolute bottom-full left-0 mb-2 w-[320px] max-w-[calc(100vw-2rem)] max-h-[320px] overflow-y-auto rounded-2xl border p-1.5 shadow-2xl z-30"
               style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-strong)' }}
             >
-              {roomMembers.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => insertMention(m.name)}
-                  class="px-2.5 py-1 rounded-xl text-xs cursor-pointer flex items-center gap-1.5"
-                  style={{ background: 'var(--bg-card)', color: 'var(--text-primary)' }}
-                >
-                  <BotAvatar emoji={m.emoji} color={m.color} size="xs" />
-                  <span>@{m.name}</span>
-                </button>
-              ))}
+              {mentionBots.length > 0 && (
+                <div>
+                  <div
+                    class="px-2.5 pt-1.5 pb-1 text-[11px] font-medium select-none"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    Bots
+                  </div>
+                  <div class="space-y-0.5">
+                    {mentionBots.map((item) => {
+                      const idx = mentionItems.indexOf(item);
+                      const active = idx === safeMentionIdx;
+                      return (
+                        <button
+                          key={item.id}
+                          ref={(el) => {
+                            mentionItemRefs.current[item.id] = el;
+                          }}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          onMouseEnter={() => setMentionIdx(idx)}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            insertMention(item.insertName);
+                          }}
+                          class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer transition"
+                          style={{
+                            background: active ? 'var(--bg-elevated)' : 'transparent',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          <BotAvatar
+                            emoji={item.bot?.emoji}
+                            color={item.bot?.color}
+                            size="sm"
+                            isChief={item.bot?.id === 'xiaozhi'}
+                          />
+                          <div class="min-w-0 flex-1">
+                            <div class="text-[13px] font-semibold truncate leading-tight">
+                              {item.title}
+                            </div>
+                            {item.subtitle && (
+                              <div
+                                class="text-[11px] truncate mt-0.5"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                {item.subtitle}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {mentionGroups.length > 0 && (
+                <div class={mentionBots.length > 0 ? 'mt-1.5 pt-1 border-t' : ''} style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div
+                    class="px-2.5 pt-1.5 pb-1 text-[11px] font-medium select-none"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    Groups
+                  </div>
+                  <div class="space-y-0.5">
+                    {mentionGroups.map((item) => {
+                      const idx = mentionItems.indexOf(item);
+                      const active = idx === safeMentionIdx;
+                      return (
+                        <button
+                          key={item.id}
+                          ref={(el) => {
+                            mentionItemRefs.current[item.id] = el;
+                          }}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          onMouseEnter={() => setMentionIdx(idx)}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            insertMention(item.insertName);
+                          }}
+                          class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer transition"
+                          style={{
+                            background: active ? 'var(--bg-elevated)' : 'transparent',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          {item.kind === 'folder' ? (
+                            <span
+                              class="w-7 h-7 rounded-xl inline-flex items-center justify-center shrink-0 relative"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                              </svg>
+                              {item.groupColor && (
+                                <span
+                                  class="absolute bottom-0.5 right-0.5 w-2 h-2 rounded-full"
+                                  style={{ background: item.groupColor }}
+                                />
+                              )}
+                            </span>
+                          ) : (
+                            <BotAvatar isRoom size="sm" />
+                          )}
+                          <div class="min-w-0 flex-1">
+                            <div class="text-[13px] font-semibold truncate leading-tight">
+                              {item.title}
+                            </div>
+                            {item.subtitle && (
+                              <div
+                                class="text-[11px] truncate mt-0.5"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                {item.subtitle}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
           {plusMenuOpen && (
             <div
-              class="absolute bottom-full left-0 mb-2 w-52 rounded-2xl border p-1.5 shadow-2xl z-20 text-xs space-y-0.5"
+              class="absolute bottom-full left-0 mb-2 w-56 rounded-2xl border p-1.5 shadow-2xl z-20 text-xs space-y-0.5"
               style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-strong)' }}
             >
+              <button
+                type="button"
+                onClick={triggerMentionAtCursor}
+                class="om-nav-row w-full text-left px-2.5 py-2 rounded-xl cursor-pointer"
+              >
+                @ 提及机器人或群聊
+              </button>
               {!room && bot && (
                 <button
                   type="button"
@@ -1222,9 +1608,47 @@ export function ChatStream() {
               ref={inputRef}
               rows={1}
               value={input}
-              onInput={(e) => onInputChange((e.target as HTMLTextAreaElement).value)}
+              onInput={(e) => {
+                const el = e.target as HTMLTextAreaElement;
+                syncComposerValue(el.value, el.selectionStart ?? el.value.length);
+              }}
+              onClick={(e) => {
+                const el = e.target as HTMLTextAreaElement;
+                setCaretPos(el.selectionStart ?? el.value.length);
+              }}
+              onKeyUp={(e) => {
+                const el = e.target as HTMLTextAreaElement;
+                if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+                  setCaretPos(el.selectionStart ?? el.value.length);
+                }
+              }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (mentionOpen) {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setMentionIdx((prev) => (prev + 1) % mentionItems.length);
+                    return;
+                  }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setMentionIdx((prev) => (prev - 1 + mentionItems.length) % mentionItems.length);
+                    return;
+                  }
+                  if ((e.key === 'Enter' || e.key === 'Tab') && !(e as any).isComposing) {
+                    e.preventDefault();
+                    const picked = mentionItems[safeMentionIdx];
+                    if (picked) insertMention(picked.insertName);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    if (activeMentionTrigger) {
+                      setDismissedMentionAt(activeMentionTrigger.atPos);
+                    }
+                    return;
+                  }
+                }
+                if (e.key === 'Enter' && !e.shiftKey && !(e as any).isComposing) {
                   e.preventDefault();
                   void onSend();
                 }
@@ -1233,8 +1657,8 @@ export function ChatStream() {
                 isRunning
                   ? '运行中… 输入补充指令作为插话融入下一轮'
                   : room
-                    ? `给 #${room.name} 发消息（支持 @角色名 点名）`
-                    : `给 ${bot?.name || '主助手'} 发消息`
+                    ? `给 #${room.name} 发消息（输入 @ 提及机器人或群聊）`
+                    : `给 ${bot?.name || '主助手'} 发消息（输入 @ 可召唤其他机器人或群聊）`
               }
               class="flex-1 resize-none bg-transparent py-1.5 text-[14px] outline-none max-h-32 leading-snug"
               style={{ color: 'var(--text-primary)' }}

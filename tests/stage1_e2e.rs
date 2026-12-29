@@ -464,6 +464,48 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
     assert_eq!(ev_turn["target_bots"].as_array().unwrap().len(), 3);
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
+    // 8b. Direct chat cross-bot & @group summoning (`@小维` and `@服务器` from primary bot's DM)
+    let (st, dm_cross) = req_json(
+        &app,
+        Method::POST,
+        "/api/threads/thread-main-xiaozhi/turns",
+        Some(&token),
+        Some(json!({ "content": "@小维 帮我检查下状态" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dm_cross["target_bots"], json!([ops_bot_id]));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let (st, dm_group) = req_json(
+        &app,
+        Method::POST,
+        "/api/threads/thread-main-xiaozhi/turns",
+        Some(&token),
+        Some(json!({ "content": "@服务器 巡检一下" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dm_group["target_bots"], json!([ops_bot_id]));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let (_, dm_msgs) = req_json(
+        &app,
+        Method::GET,
+        "/api/threads/thread-main-xiaozhi/messages",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert!(
+        dm_msgs["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["bot_id"] == ops_bot_id && m["content"].as_str().unwrap_or("").contains("小维运维汇报")),
+        "summoned bot must reply inside the direct chat thread"
+    );
+
     // 9. Mid-turn `steer` & Low-memory 503 protection
     let (st, _) = req_json(
         &app,
