@@ -302,37 +302,75 @@ pub fn normalize_origin(raw: &str) -> Result<String> {
 }
 
 pub fn validate_cookie_header(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
+    // Strip BOM / zero-width chars and optional leading "Cookie:" header label
+    let stripped: String = raw
+        .chars()
+        .filter(|&c| !matches!(c, '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}'))
+        .map(|c| match c {
+            '\r' | '\n' | '\t' | '\u{3000}' | '\u{00A0}' => ' ',
+            other => other,
+        })
+        .collect();
+    let mut trimmed = stripped.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("Cookie:")
+        .or_else(|| trimmed.strip_prefix("cookie:"))
+        .or_else(|| trimmed.strip_prefix("COOKIE:"))
+    {
+        trimmed = rest.trim();
+    }
     if trimmed.is_empty() {
         bail!("Cookie 不能为空");
     }
     if trimmed.len() > 16 * 1024 {
         bail!("Cookie 长度超过 16KB 上限");
     }
-    if !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        bail!("Cookie 包含非 ASCII 可打印字符");
-    }
-    let mut names = HashSet::new();
+
+    let mut ordered_keys: Vec<String> = Vec::new();
+    let mut kv_map: HashMap<String, String> = HashMap::new();
+
     for pair in trimmed.split(';') {
         let p = pair.trim();
         if p.is_empty() {
             continue;
         }
-        let Some((name, _val)) = p.split_once('=') else {
+        let Some((name, val)) = p.split_once('=') else {
             bail!("Cookie 格式无效，应为 key=value; key2=value2");
         };
         let key = name.trim();
-        if key.is_empty() {
-            bail!("Cookie 存在空字段名");
+        if key.is_empty() || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            bail!("Cookie 字段名无效: {key}");
         }
-        if !names.insert(key.to_string()) {
-            bail!("Cookie 存在重复字段名: {key}");
+        // Encode any non-ASCII bytes in value so HTTP HeaderValue always accepts it
+        let mut clean_val = String::with_capacity(val.trim().len());
+        for b in val.trim().bytes() {
+            if (0x20..=0x7e).contains(&b) {
+                clean_val.push(b as char);
+            } else if b >= 0x80 {
+                clean_val.push_str(&format!("%{b:02X}"));
+            } else {
+                bail!("Cookie 字段 {key} 包含非法控制字符");
+            }
         }
+        if !kv_map.contains_key(key) {
+            ordered_keys.push(key.to_string());
+        }
+        kv_map.insert(key.to_string(), clean_val);
     }
-    if names.is_empty() {
+    if ordered_keys.is_empty() {
         bail!("Cookie 至少包含一个 key=value 键值对");
     }
-    Ok(trimmed.to_string())
+
+    let normalized = ordered_keys
+        .into_iter()
+        .map(|k| format!("{k}={}", kv_map.get(&k).map(String::as_str).unwrap_or("")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if normalized.len() > 16 * 1024 {
+        bail!("Cookie 长度超过 16KB 上限");
+    }
+    HeaderValue::from_str(&normalized).context("规范化后的 Cookie 无法作为 HTTP 请求头")?;
+    Ok(normalized)
 }
 
 // ---------------------------------------------------------------------------
@@ -1975,6 +2013,18 @@ pub async fn download_torrent_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_cookie_normalizes_multiline_prefix_and_unicode() {
+        let raw = "\u{FEFF}Cookie: c_secure_uid=12345;\n\tc_secure_pass=abc123; Hm_lvt_1=1794221947;\r\n theme=暗黑; c_secure_uid=67890;";
+        let cleaned = validate_cookie_header(raw).expect("should normalize cookie");
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains('\r'));
+        assert!(cleaned.contains("c_secure_uid=67890"));
+        assert!(cleaned.contains("c_secure_pass=abc123"));
+        assert!(cleaned.contains("theme=%E6%9A%97%E9%BB%91"));
+        assert!(cleaned.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+    }
 
     #[test]
     fn sanitize_hides_cookie_and_passkey() {

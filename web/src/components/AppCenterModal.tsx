@@ -2168,6 +2168,7 @@ export function AppCenterModal() {
                             </label>
                             <textarea
                               rows={2}
+                              spellcheck={false}
                               value={ptCookie}
                               onInput={(e) => setPtCookie((e.target as HTMLTextAreaElement).value)}
                               placeholder={
