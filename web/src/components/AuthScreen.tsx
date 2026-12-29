@@ -1,6 +1,7 @@
 import { useState } from 'preact/hooks';
 import { api, ApiError } from '../api/client';
 import { authState, connectSse, loadBootstrap, showToast } from '../state/store';
+import { BrandIcon } from './BrandIcon';
 
 export function AuthScreen() {
   const initialized = authState.value.initialized;
@@ -57,12 +58,7 @@ export function AuthScreen() {
         style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-subtle)' }}
       >
         <div class="flex items-center gap-3 mb-5">
-          <div
-            class="w-11 h-11 rounded-xl flex items-center justify-center text-2xl"
-            style={{ background: 'var(--accent-soft)' }}
-          >
-            🧭
-          </div>
+          <BrandIcon size={44} variant="badge" className="shadow-md" />
           <div>
             <h1 class="text-lg font-semibold">QnapAgent</h1>
             <p class="text-xs" style={{ color: 'var(--text-secondary)' }}>

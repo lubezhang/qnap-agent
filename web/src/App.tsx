@@ -2,6 +2,7 @@ import { useEffect } from 'preact/hooks';
 import { api } from './api/client';
 import { AuthScreen } from './components/AuthScreen';
 import { BotPanel } from './components/BotPanel';
+import { BrandIcon } from './components/BrandIcon';
 import { ChatStream } from './components/ChatStream';
 import { CreateBotModal } from './components/CreateBotModal';
 import { SettingsModal } from './components/SettingsModal';
@@ -32,8 +33,12 @@ export function App() {
 
   if (!authState.value.checked) {
     return (
-      <div class="h-full flex items-center justify-center text-sm" style={{ color: 'var(--text-secondary)' }}>
-        正在连接 QnapAgent...
+      <div
+        class="h-full flex flex-col items-center justify-center gap-3 text-sm"
+        style={{ color: 'var(--text-secondary)' }}
+      >
+        <BrandIcon size={48} variant="badge" className="shadow-lg" />
+        <span>正在连接 QnapAgent...</span>
       </div>
     );
   }
@@ -82,10 +87,7 @@ export function App() {
             }}
             title="查看 QNAP NAS 宿主状态"
           >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-              <rect x="2" y="3" width="20" height="14" rx="2" />
-              <path d="M8 21h8M12 17v4" />
-            </svg>
+            <BrandIcon size={15} variant="mark" />
             <span class="truncate">QNAP NAS</span>
           </button>
 

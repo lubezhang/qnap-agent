@@ -235,6 +235,10 @@ export async function sendQuickPrompt(threadId: string, text: string) {
 export function applyTheme(t: 'midnight' | 'daylight') {
   theme.value = t;
   document.documentElement.setAttribute('data-theme', t);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute('content', t === 'daylight' ? '#f2f2f4' : '#111112');
+  }
 }
 
 onUnauthorized(() => {

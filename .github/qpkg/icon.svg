@@ -1,18 +1,69 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80">
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#1E293B"/>
-      <stop offset="100%" stop-color="#0F172A"/>
+    <linearGradient id="qa-bg" x1="48" y1="20" x2="464" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#272B34"/>
+      <stop offset="46%" stop-color="#16181F"/>
+      <stop offset="100%" stop-color="#0D0F14"/>
     </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#818CF8"/>
+    <linearGradient id="qa-rim" x1="56" y1="16" x2="456" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.28"/>
+    </linearGradient>
+    <radialGradient id="qa-glow" cx="256" cy="238" r="172" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14B89A" stop-opacity="0.30"/>
+      <stop offset="60%" stop-color="#14B89A" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#14B89A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="qa-amber-glow" cx="256" cy="432" r="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="qa-ring" x1="124" y1="104" x2="388" y2="372" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#DCE3EC"/>
+      <stop offset="100%" stop-color="#A3AFBF"/>
+    </linearGradient>
+    <linearGradient id="qa-tail" x1="318" y1="298" x2="398" y2="378" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5CF2D6"/>
+      <stop offset="55%" stop-color="#1AD1B0"/>
+      <stop offset="100%" stop-color="#0E9F86"/>
+    </linearGradient>
+    <linearGradient id="qa-core-tl" x1="190" y1="164" x2="256" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#99FBE8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+    <linearGradient id="qa-core-bl" x1="190" y1="236" x2="256" y2="308" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#11A68B"/>
+    </linearGradient>
+    <linearGradient id="qa-core-tr" x1="256" y1="164" x2="328" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#26C9AC"/>
+      <stop offset="100%" stop-color="#0F9882"/>
+    </linearGradient>
+    <linearGradient id="qa-core-br" x1="256" y1="236" x2="328" y2="308" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E8C78"/>
+      <stop offset="100%" stop-color="#075E52"/>
     </linearGradient>
   </defs>
-  <rect width="80" height="80" rx="18" fill="url(#bg)"/>
-  <circle cx="40" cy="34" r="14" fill="none" stroke="url(#accent)" stroke-width="4.5"/>
-  <circle cx="35" cy="33" r="2.2" fill="#38BDF8"/>
-  <circle cx="45" cy="33" r="2.2" fill="#818CF8"/>
-  <path d="M24 60 C24 51, 56 51, 56 60" fill="none" stroke="url(#accent)" stroke-width="4.5" stroke-linecap="round"/>
-  <circle cx="62" cy="18" r="5" fill="#22C55E"/>
+
+  <rect x="12" y="12" width="488" height="488" rx="114" fill="url(#qa-bg)"/>
+  <rect x="12" y="12" width="488" height="488" rx="114" fill="url(#qa-glow)"/>
+  <rect x="12" y="12" width="488" height="488" rx="114" fill="url(#qa-amber-glow)"/>
+  <rect x="16" y="16" width="480" height="480" rx="110" stroke="url(#qa-rim)" stroke-width="5"/>
+
+  <path d="M376 282 V168 A54 54 0 0 0 322 114 H190 A54 54 0 0 0 136 168 V300 A54 54 0 0 0 190 354 H292"
+        stroke="url(#qa-ring)" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M324 302 L388 366"
+        stroke="url(#qa-tail)" stroke-width="36" stroke-linecap="round"/>
+
+  <path d="M256 160 C256 204 226 234 182 234 L256 234 Z" fill="url(#qa-core-tl)"/>
+  <path d="M182 234 C226 234 256 264 256 308 L256 234 Z" fill="url(#qa-core-bl)"/>
+  <path d="M256 160 C256 204 286 234 330 234 L256 234 Z" fill="url(#qa-core-tr)"/>
+  <path d="M330 234 C286 234 256 264 256 308 L256 234 Z" fill="url(#qa-core-br)"/>
+  <path d="M256 218 L272 234 L256 250 L240 234 Z" fill="#ECFEFF" fill-opacity="0.92"/>
+
+  <rect x="184" y="422" width="32" height="14" rx="7" fill="#2DD4BF"/>
+  <rect x="230" y="422" width="52" height="14" rx="7" fill="#F59E0B"/>
+  <rect x="296" y="422" width="32" height="14" rx="7" fill="#14B89A"/>
 </svg>

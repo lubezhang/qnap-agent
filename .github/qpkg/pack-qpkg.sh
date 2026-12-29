@@ -81,13 +81,20 @@ rsvg-convert -w 80 -h 80 /work/.github/qpkg/icon.svg -o /tmp/icon80.png
 python3 - <<'PYEOF'
 from PIL import Image
 
+def save_clean_gif(im_rgba, out_path, grayscale=False):
+    alpha = im_rgba.getchannel("A")
+    base = im_rgba.convert("L").convert("RGB") if grayscale else im_rgba.convert("RGB")
+    quantized = base.quantize(colors=255, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+    transparent_mask = alpha.point(lambda a: 255 if a < 128 else 0)
+    quantized.paste(255, transparent_mask)
+    quantized.save(out_path, format="GIF", transparency=255, disposal=2)
+
 im64 = Image.open("/tmp/icon64.png").convert("RGBA")
 im80 = Image.open("/tmp/icon80.png").convert("RGBA")
-im64_gray = im64.convert("LA").convert("RGBA")
 
-im64.save("/tmp/qpkg-stage/icons/QnapAgent.gif", format="GIF")
-im80.save("/tmp/qpkg-stage/icons/QnapAgent_80.gif", format="GIF")
-im64_gray.save("/tmp/qpkg-stage/icons/QnapAgent_gray.gif", format="GIF")
+save_clean_gif(im64, "/tmp/qpkg-stage/icons/QnapAgent.gif", grayscale=False)
+save_clean_gif(im80, "/tmp/qpkg-stage/icons/QnapAgent_80.gif", grayscale=False)
+save_clean_gif(im64, "/tmp/qpkg-stage/icons/QnapAgent_gray.gif", grayscale=True)
 
 for name in ("QnapAgent.gif", "QnapAgent_80.gif", "QnapAgent_gray.gif"):
     with open(f"/tmp/qpkg-stage/icons/{name}", "rb") as f:
