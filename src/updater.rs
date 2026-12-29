@@ -39,9 +39,10 @@ pub const UPDATER_TOKEN_ALIAS: &str = "updater/github_token";
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 pub const MAX_QPKG_BYTES: u64 = 80 * 1024 * 1024; // 80 MB upper safety cap
 const MAX_RELEASE_BODY_CHARS: usize = 12_000;
-const DEFAULT_RESPONSE_TIMEOUT_MS: u64 = 25_000; // 25s waiting for HTTP headers (incl. redirects)
-const DEFAULT_STALL_TIMEOUT_MS: u64 = 20_000; // 20s with zero incoming bytes -> stall abort
+const DEFAULT_RESPONSE_TIMEOUT_MS: u64 = 90_000; // 90s waiting for HTTP headers (incl. GitHub 302 -> CDN redirects)
+const DEFAULT_STALL_TIMEOUT_MS: u64 = 60_000; // 60s with zero incoming bytes -> stall abort
 const DOWNLOAD_TOTAL_TIMEOUT_SECS: u64 = 600; // 10 min overall cap for slow-but-steady links
+const TRANSIENT_RETRY_DELAY_MS: u64 = 1_500;
 const CANCELLED_MARKER: &str = "__QNAP_AGENT_UPDATE_CANCELLED__";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,8 +638,9 @@ impl UpdaterService {
 
         let client = build_http_client(
             cfg.http_proxy.as_deref(),
+            Duration::from_secs(30),
             Duration::from_secs(20),
-            Duration::from_secs(15),
+            Duration::from_secs(25),
         )?;
         let token = self.vault.get_secret(UPDATER_TOKEN_ALIAS)?;
         let result = fetch_latest_release(&client, &cfg, token.as_deref().map(|s| s.as_str())).await;
@@ -962,10 +964,16 @@ impl UpdaterService {
             self.emit_status(&snap);
         }
 
+        let resp_timeout = self.response_timeout();
+        let stall_timeout = self.stall_timeout();
+        let download_io_timeout = resp_timeout
+            .max(stall_timeout)
+            .saturating_add(Duration::from_secs(5));
         let download_client = build_http_client(
             cfg.http_proxy.as_deref(),
             Duration::from_secs(DOWNLOAD_TOTAL_TIMEOUT_SECS),
-            self.stall_timeout().saturating_add(Duration::from_secs(2)),
+            resp_timeout.saturating_add(Duration::from_secs(5)),
+            download_io_timeout,
         )?;
         let download_url = apply_mirror_prefix(&release.asset_url, cfg.mirror_prefix.as_deref());
 
@@ -1013,11 +1021,12 @@ impl UpdaterService {
         }
 
         if let Some(checksum_url) = &release.checksum_url {
-            let checksum_timeout = self.response_timeout().min(Duration::from_secs(15));
+            let checksum_timeout = self.response_timeout().min(Duration::from_secs(45));
             let checksum_client = build_http_client(
                 cfg.http_proxy.as_deref(),
-                checksum_timeout,
-                checksum_timeout,
+                checksum_timeout.saturating_add(Duration::from_secs(5)),
+                checksum_timeout.saturating_add(Duration::from_secs(5)),
+                checksum_timeout.saturating_add(Duration::from_secs(5)),
             )?;
             let expected = match fetch_expected_sha256(
                 &checksum_client,
@@ -1569,14 +1578,9 @@ impl UpdaterService {
         let resp_timeout = self.response_timeout();
         let stall_timeout = self.stall_timeout();
 
-        let mut resp = send_download_request_cancellable(
-            client,
-            primary_url,
-            token,
-            resp_timeout,
-            cancel_rx,
-        )
-        .await;
+        let mut resp = self
+            .send_download_with_retry(client, primary_url, token, resp_timeout, cancel_rx)
+            .await;
         if let Err(ref primary_err) = resp
             && primary_url != fallback_url
             && !is_cancelled_err(primary_err)
@@ -1586,14 +1590,9 @@ impl UpdaterService {
                 "mirror download failed, falling back to direct release URL"
             );
             self.update_stage_detail("加速镜像连接失败或超时，正在切换源站直连...");
-            resp = send_download_request_cancellable(
-                client,
-                fallback_url,
-                token,
-                resp_timeout,
-                cancel_rx,
-            )
-            .await;
+            resp = self
+                .send_download_with_retry(client, fallback_url, token, resp_timeout, cancel_rx)
+                .await;
         }
         let resp = resp?;
         let total = resp.content_length().unwrap_or(hint_size);
@@ -1719,6 +1718,42 @@ impl UpdaterService {
         }
 
         Ok(hex::encode(hasher.finalize()))
+    }
+
+    async fn send_download_with_retry(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        token: Option<&str>,
+        response_timeout: Duration,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<reqwest::Response> {
+        match send_download_request_cancellable(client, url, token, response_timeout, cancel_rx)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(first_err) => {
+                if is_cancelled_err(&first_err) || !is_transient_connect_err(&first_err) {
+                    return Err(first_err);
+                }
+                tracing::warn!(
+                    error = %first_err,
+                    "transient download connection failure, retrying once"
+                );
+                self.update_stage_detail("下载连接中断，正在自动重试...");
+                let retry_delay = Duration::from_millis(TRANSIENT_RETRY_DELAY_MS)
+                    .min(response_timeout / 2);
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(cancel_rx) => {
+                        bail!("{CANCELLED_MARKER}");
+                    }
+                    _ = tokio::time::sleep(retry_delay) => {}
+                }
+                send_download_request_cancellable(client, url, token, response_timeout, cancel_rx)
+                    .await
+            }
+        }
     }
 
     fn update_stage_detail(&self, detail: &str) {
@@ -1986,11 +2021,12 @@ fn read_last_install_outcome(updates_dir: &Path) -> Option<LastInstallOutcome> {
 fn build_http_client(
     http_proxy: Option<&str>,
     total_timeout: Duration,
+    connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("QnapAgent/{}", crate::APP_VERSION))
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
         .tcp_keepalive(Duration::from_secs(15))
         .pool_idle_timeout(Duration::from_secs(30))
@@ -2001,6 +2037,18 @@ fn build_http_client(
         builder = builder.proxy(proxy);
     }
     builder.build().context("build updater HTTP client")
+}
+
+fn is_transient_connect_err(err: &anyhow::Error) -> bool {
+    if is_cancelled_err(err) {
+        return false;
+    }
+    let msg = format!("{err:#}");
+    // Do not retry after a full response-header timeout (already waited response_timeout)
+    if msg.contains("连接下载服务器超时") || msg.contains("下载返回 HTTP 4") {
+        return false;
+    }
+    msg.contains("安装包下载连接失败") || msg.contains("下载返回 HTTP 5")
 }
 
 fn is_cancelled_err(err: &anyhow::Error) -> bool {
@@ -2171,6 +2219,7 @@ async fn send_download_request_cancellable(
             req = req.bearer_auth(tok);
         }
     }
+    let started = Instant::now();
     let resp = tokio::select! {
         biased;
         _ = wait_cancelled(cancel_rx) => {
@@ -2180,9 +2229,14 @@ async fn send_download_request_cancellable(
             match timed {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) if e.is_timeout() => {
+                    let waited = started.elapsed().as_secs().max(1);
+                    let phase = if e.is_connect() {
+                        "建立连接超时"
+                    } else {
+                        "等待响应超时"
+                    };
                     bail!(
-                        "连接下载服务器超时（{} 秒内未收到响应）。可能是当前网络访问受限，建议配置下载镜像/代理或使用下方手工上传安装包",
-                        response_timeout.as_secs().max(1)
+                        "连接下载服务器超时（{phase}，已等待 {waited} 秒）。可能是当前网络访问受限，建议配置下载镜像/代理或使用下方手工上传安装包"
                     );
                 }
                 Ok(Err(e)) => {
@@ -2212,9 +2266,9 @@ async fn fetch_expected_sha256(
     timeout: Duration,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<String> {
-    // Prefer direct official checksum URL to prevent mirror tampering; fall back to mirror swiftly if unreachable
+    // Prefer direct official checksum URL to prevent mirror tampering; fall back to mirror if unreachable
     let direct_timeout = if mirror_prefix.is_some() {
-        timeout.min(Duration::from_secs(10))
+        timeout.min(Duration::from_secs(20))
     } else {
         timeout
     };

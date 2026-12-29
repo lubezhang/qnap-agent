@@ -778,9 +778,9 @@ export function SettingsModal() {
                           />
                         </div>
                       )}
-                      {upd.stage === 'downloading' && upd.download_bytes === 0 && elapsedSec >= 8 && (
+                      {upd.stage === 'downloading' && upd.download_bytes === 0 && elapsedSec >= 10 && (
                         <div class="text-[11px]" style={{ color: 'var(--warn)' }}>
-                          等待下载服务器响应较慢（超过 25 秒无响应将自动中止）。若当前网络直连受限，可点击右侧「取消」，在下方配置下载加速镜像/代理，或直接手工上传 .qpkg 安装包。
+                          正在等待下载服务器响应（可能正在重定向至海外节点，超过 90 秒无响应将自动中止）。若当前网络直连较慢，可继续等待，或点击右侧「取消」在下方配置下载镜像/代理，也可直接手工上传 .qpkg 安装包。
                         </div>
                       )}
                       {upd.stage === 'downloaded' && upd.downloaded_path && (

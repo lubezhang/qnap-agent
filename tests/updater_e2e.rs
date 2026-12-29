@@ -873,3 +873,127 @@ fn resolve_version_script_bumps_minor_on_feat_and_patch_on_fix() {
     assert!(!resolve(&[("INPUT_VERSION", "1.2")]).0);
     assert!(!resolve(&[("INPUT_VERSION", "1234.5678.90")]).0);
 }
+
+#[tokio::test]
+async fn updater_retries_once_on_transient_download_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base_tmp).unwrap();
+    let dir = tempfile::tempdir_in(&base_tmp).unwrap();
+    let cfg = AppConfig::new(dir.path().join("data"), "127.0.0.1".into(), 0).unwrap();
+
+    let handles = compose_app(cfg.clone(), None).unwrap();
+    let pair_code = handles.pairing_code.clone().unwrap();
+    let state = handles.state.clone();
+    state
+        .updater
+        .set_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+    let app = build_router(state.clone());
+
+    let (_, body) = req_json(
+        &app,
+        Method::POST,
+        "/api/auth/pair",
+        None,
+        Some(json!({ "pairing_code": pair_code, "password": "AdminPassword123!" })),
+    )
+    .await;
+    let token = body["token"].as_str().unwrap().to_string();
+
+    let mut fake_qpkg = vec![b'R'; 2048];
+    fake_qpkg.extend_from_slice(b"QNAPQPKG  9.9.7\0\0\0\0");
+    let digest = hex::encode(Sha256::digest(&fake_qpkg));
+    let sums_txt = format!("{digest}  QnapAgent_9.9.7_arm_64.qpkg\n");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let attempts = Arc::new(AtomicUsize::new(0));
+
+    let qpkg_arc = Arc::new(fake_qpkg);
+    let sums_arc = Arc::new(sums_txt);
+    let attempts_dl = Arc::clone(&attempts);
+    let base_rel = base.clone();
+    let qpkg_len = qpkg_arc.len() as u64;
+
+    let mock_router = Router::new()
+        .route(
+            "/repos/lubezhang/qnap-agent/releases/latest",
+            get(move || {
+                let base_url = base_rel.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "tag_name": "v9.9.7",
+                            "name": "QnapAgent v9.9.7",
+                            "body": "Transient retry test",
+                            "html_url": "https://github.com/lubezhang/qnap-agent/releases/tag/v9.9.7",
+                            "published_at": "2026-12-29T01:00:00Z",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": [
+                                {
+                                    "name": "QnapAgent_9.9.7_arm_64.qpkg",
+                                    "browser_download_url": format!("{base_url}/download/QnapAgent_9.9.7_arm_64.qpkg"),
+                                    "size": qpkg_len
+                                },
+                                {
+                                    "name": "SHA256SUMS.txt",
+                                    "browser_download_url": format!("{base_url}/download/SHA256SUMS.txt"),
+                                    "size": 128
+                                }
+                            ]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/download/QnapAgent_9.9.7_arm_64.qpkg",
+            get(move || {
+                let n = attempts_dl.fetch_add(1, Ordering::SeqCst);
+                let bytes = (*qpkg_arc).clone();
+                async move {
+                    if n == 0 {
+                        (StatusCode::BAD_GATEWAY, Vec::new())
+                    } else {
+                        (StatusCode::OK, bytes)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/download/SHA256SUMS.txt",
+            get(move || {
+                let body = (*sums_arc).clone();
+                async move { (StatusCode::OK, body) }
+            }),
+        );
+
+    let mock_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        "/api/update/config",
+        Some(&token),
+        Some(json!({ "api_base_url": base })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = req_json(&app, Method::POST, "/api/update/check", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, inst) = req_json(&app, Method::POST, "/api/update/install", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK, "expected retry to succeed, got: {inst}");
+    assert_eq!(inst["stage"], "downloaded");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2, "must retry exactly once");
+
+    mock_srv.abort();
+}
