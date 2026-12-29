@@ -10,6 +10,7 @@ import {
   allTools,
   allowedRoots,
   appendLocalMessage,
+  botProgressByThread,
   bots,
   desktopRightOpen,
   dismissedStarterThreads,
@@ -202,6 +203,29 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const TOOL_FRIENDLY_LABELS: Record<string, string> = {
+  nas_health: 'NAS 健康巡检',
+  qpkg_inspect: 'QPKG 插件巡检',
+  fs_list_search: '检索文件目录',
+  fs_read_preview: '读取文件预览',
+  fs_organize_move: '整理移动文件',
+  fs_dedup_scan: '扫描重复文件',
+  fs_delete: '删除文件',
+  memory_update: '更新长期记忆',
+  session_search: '检索历史对话',
+  ask_user: '向你发起确认',
+  list_bots: '查询机器人名册',
+  create_bot: '创建新机器人',
+};
+
+function friendlyToolName(raw?: string | null): string {
+  if (!raw) return '工具';
+  if (TOOL_FRIENDLY_LABELS[raw]) return TOOL_FRIENDLY_LABELS[raw];
+  if (raw.startsWith('composio_')) return raw.replace(/^composio_/, 'Composio · ');
+  if (raw.startsWith('mcp_')) return raw.replace(/^mcp_[^_]+_/, 'MCP · ');
+  return raw;
+}
+
 export function ChatStream() {
   const thread = activeThread.value;
   const room = activeRoom.value;
@@ -225,6 +249,8 @@ export function ChatStream() {
   const [sending, setSending] = useState(false);
   const [pendingImages, setPendingImages] = useState<PendingImageUpload[]>([]);
   const [dragOverComposer, setDragOverComposer] = useState(false);
+  const [expandedProgressBot, setExpandedProgressBot] = useState<string | null>(null);
+  const [progressNow, setProgressNow] = useState(() => Date.now());
   const [applyingStarter, setApplyingStarter] = useState<string | null>(null);
   const [appliedStarterLabel, setAppliedStarterLabel] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -243,9 +269,42 @@ export function ChatStream() {
         .map(([, v]) => v)
     : [];
 
+  const activeProgressList = (() => {
+    if (!tid) return [];
+    const map = botProgressByThread.value[tid] || {};
+    const list = Object.values(map);
+    if (list.length > 0) return list;
+    if ((isRunning || sending) && bot) {
+      return [
+        {
+          bot_id: bot.id,
+          phase: 'thinking' as const,
+          currentTool: null,
+          completedTools: [],
+          step: 1,
+          startedAt: Date.now(),
+        },
+      ];
+    }
+    return [];
+  })();
+
+  // Live 1s elapsed timer while any bot is processing in the active thread
+  useEffect(() => {
+    if (activeProgressList.length === 0) return;
+    setProgressNow(Date.now());
+    const timer = window.setInterval(() => setProgressNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [activeProgressList.length, tid]);
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, activeDrafts.length, activeDrafts.map((d) => d.text.length).join(',')]);
+  }, [
+    messages.length,
+    activeDrafts.length,
+    activeDrafts.map((d) => d.text.length).join(','),
+    activeProgressList.map((p) => `${p.bot_id}:${p.phase}:${p.currentTool || ''}:${p.completedTools.length}`).join(','),
+  ]);
 
   useEffect(() => {
     setModelMenuOpen(false);
@@ -1575,6 +1634,130 @@ export function ChatStream() {
               </div>
             );
           })}
+
+          {/* Bot Live Processing Status & Progress Indicator */}
+          {activeProgressList
+            .filter((p) => {
+              // Hide standalone indicator once this bot already has non-empty streaming text visible
+              const hasStreamingText = activeDrafts.some(
+                (d) => d.bot_id === p.bot_id && d.text.trim().length > 0,
+              );
+              return !hasStreamingText || p.phase === 'tool' || p.phase === 'waiting_approval';
+            })
+            .map((p) => {
+              const targetBot = bots.value.find((b) => b.id === p.bot_id) || bot;
+              const elapsedSec = Math.max(0, Math.floor((progressNow - p.startedAt) / 1000));
+              const statusText =
+                p.phase === 'queued'
+                  ? '排队等待执行中'
+                  : p.phase === 'waiting_approval'
+                    ? '等待你的确认'
+                    : p.phase === 'tool'
+                      ? `正在执行 · ${friendlyToolName(p.currentTool)}`
+                      : p.phase === 'writing'
+                        ? '正在撰写回复'
+                        : p.completedTools.length > 0
+                          ? '正在整理结果并思考'
+                          : '正在仔细思考';
+              const showBotName = Boolean(room && targetBot);
+              const isExpanded = expandedProgressBot === p.bot_id;
+
+              return (
+                <div key={`progress-${p.bot_id}`} class="flex flex-col items-start py-1.5">
+                  <div class="flex items-center gap-2.5 flex-wrap">
+                    <div class="om-avatar-breathe shrink-0">
+                      <BotAvatar
+                        emoji={targetBot?.emoji}
+                        color={targetBot?.color}
+                        size="sm"
+                        isChief={targetBot?.id === 'xiaozhi'}
+                      />
+                    </div>
+                    <div class="flex items-center gap-2 flex-wrap min-w-0">
+                      {showBotName && (
+                        <span
+                          class="text-xs font-medium shrink-0"
+                          style={{ color: targetBot?.color || 'var(--text-primary)' }}
+                        >
+                          {targetBot?.name}
+                        </span>
+                      )}
+                      <span class="om-status-shimmer text-[13.5px] font-medium tracking-tight">
+                        {statusText}
+                      </span>
+
+                      <div
+                        class="inline-flex items-center gap-1.5 text-[11px] font-mono"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {p.step > 1 && (
+                          <span
+                            class="px-1.5 py-0 rounded-md border"
+                            style={{
+                              background: 'var(--bg-card)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                            }}
+                          >
+                            步骤 {p.step}
+                          </span>
+                        )}
+                        {p.completedTools.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedProgressBot(isExpanded ? null : p.bot_id)
+                            }
+                            class="px-1.5 py-0 rounded-md border cursor-pointer transition hover:opacity-100"
+                            style={{
+                              background: 'var(--bg-card)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                            }}
+                            title="点击查看已执行的工具进度"
+                          >
+                            工具 {p.completedTools.length} {isExpanded ? '▴' : '▾'}
+                          </button>
+                        )}
+                        {elapsedSec >= 1 && <span>{elapsedSec}s</span>}
+                      </div>
+                    </div>
+                  </div>
+
+                  {isExpanded && p.completedTools.length > 0 && (
+                    <div
+                      class="mt-2 ml-9 px-3 py-2 rounded-xl border space-y-1 text-[11px] max-w-md"
+                      style={{
+                        background: 'var(--bg-card)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    >
+                      {p.completedTools.map((t, idx) => (
+                        <div
+                          key={`${t.name}-${idx}`}
+                          class="flex items-center justify-between gap-3"
+                        >
+                          <span class="flex items-center gap-1.5 min-w-0">
+                            <span
+                              class="w-1.5 h-1.5 rounded-full shrink-0"
+                              style={{ background: t.ok ? 'var(--accent)' : 'var(--danger)' }}
+                            />
+                            <span class="truncate" style={{ color: 'var(--text-primary)' }}>
+                              {friendlyToolName(t.name)}
+                            </span>
+                          </span>
+                          {t.elapsedMs !== undefined && (
+                            <span class="font-mono text-[10px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                              {t.elapsedMs}ms
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
 
           {/* OpenMausBot-style Inline "选择一个起点" Recommended Role Card */}
           {showStarterCard && bot && (

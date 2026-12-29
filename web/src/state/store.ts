@@ -36,9 +36,19 @@ export const pendingRequests = signal<PendingRequest[]>([]);
 export const assignments = signal<Assignment[]>([]);
 export const undoEntries = signal<UndoEntry[]>([]);
 
+export interface BotTurnProgress {
+  bot_id: string;
+  phase: 'queued' | 'thinking' | 'tool' | 'writing' | 'waiting_approval';
+  currentTool?: string | null;
+  completedTools: Array<{ name: string; ok: boolean; elapsedMs?: number }>;
+  step: number;
+  startedAt: number;
+}
+
 export const activeThreadId = signal<string | null>(null);
 export const messagesByThread = signal<Record<string, MessageRecord[]>>({});
 export const runningThreads = signal<Record<string, boolean>>({});
+export const botProgressByThread = signal<Record<string, Record<string, BotTurnProgress>>>({});
 export const streamingDrafts = signal<
   Record<string, { message_id: string; bot_id: string; text: string; reasoning: string }>
 >({});
@@ -319,6 +329,40 @@ export async function loadBootstrap() {
   lastEventSeq = Math.max(lastEventSeq, data.latest_seq || 0);
   applyTheme(data.theme || 'midnight');
 
+  // Rehydrate live progress & running state from active assignments
+  const restoredProgress: Record<string, Record<string, BotTurnProgress>> = {};
+  const restoredRunning: Record<string, boolean> = {};
+  const pendingAssignmentIds = new Set(
+    (data.pending_requests || []).map((r) => r.assignment_id),
+  );
+  for (const a of data.assignments || []) {
+    if (
+      a.status === 'queued' ||
+      a.status === 'running' ||
+      a.status === 'waiting' ||
+      a.status === 'needs_input'
+    ) {
+      restoredRunning[a.thread_id] = true;
+      if (!restoredProgress[a.thread_id]) restoredProgress[a.thread_id] = {};
+      const phase: BotTurnProgress['phase'] =
+        pendingAssignmentIds.has(a.id) || a.status === 'needs_input' || a.status === 'waiting'
+          ? 'waiting_approval'
+          : a.status === 'queued'
+            ? 'queued'
+            : 'thinking';
+      restoredProgress[a.thread_id][a.bot_id] = {
+        bot_id: a.bot_id,
+        phase,
+        currentTool: null,
+        completedTools: [],
+        step: Math.max(1, a.evidence?.steps || 1),
+        startedAt: Date.parse(a.created_at) || Date.now(),
+      };
+    }
+  }
+  runningThreads.value = restoredRunning;
+  botProgressByThread.value = restoredProgress;
+
   if (!activeThreadId.value || !data.threads.some((t) => t.id === activeThreadId.value)) {
     const defaultThread =
       data.threads.find((t) => t.id === 'thread-main-xiaozhi') || data.threads[0] || null;
@@ -417,6 +461,43 @@ export function connectSse() {
   };
 }
 
+function upsertBotProgress(
+  threadId: string,
+  botId: string,
+  updater: (prev: BotTurnProgress | undefined) => BotTurnProgress,
+) {
+  const prevThread = botProgressByThread.value[threadId] || {};
+  const nextEntry = updater(prevThread[botId]);
+  botProgressByThread.value = {
+    ...botProgressByThread.value,
+    [threadId]: {
+      ...prevThread,
+      [botId]: nextEntry,
+    },
+  };
+}
+
+function clearBotProgress(threadId: string, botId?: string) {
+  const prevThread = botProgressByThread.value[threadId];
+  if (!prevThread) return;
+  if (!botId) {
+    const copy = { ...botProgressByThread.value };
+    delete copy[threadId];
+    botProgressByThread.value = copy;
+    return;
+  }
+  if (!prevThread[botId]) return;
+  const nextThread = { ...prevThread };
+  delete nextThread[botId];
+  const copy = { ...botProgressByThread.value };
+  if (Object.keys(nextThread).length === 0) {
+    delete copy[threadId];
+  } else {
+    copy[threadId] = nextThread;
+  }
+  botProgressByThread.value = copy;
+}
+
 function reduceRuntimeEvent(type: string, ev: any) {
   if (type === 'resync_required') {
     void loadBootstrap();
@@ -431,6 +512,16 @@ function reduceRuntimeEvent(type: string, ev: any) {
     case 'turn.started': {
       if (threadId) {
         runningThreads.value = { ...runningThreads.value, [threadId]: true };
+        if (botId) {
+          upsertBotProgress(threadId, botId, (prev) => ({
+            bot_id: botId,
+            phase: 'thinking',
+            currentTool: null,
+            completedTools: prev?.completedTools || [],
+            step: Math.max(1, prev?.step || 1),
+            startedAt: prev?.startedAt || Date.now(),
+          }));
+        }
       }
       break;
     }
@@ -451,18 +542,66 @@ function reduceRuntimeEvent(type: string, ev: any) {
         next.text += payload.delta || '';
       }
       streamingDrafts.value = { ...streamingDrafts.value, [key]: next };
+      upsertBotProgress(threadId, botId, (p) => ({
+        bot_id: botId,
+        phase: payload.channel === 'reasoning_text' ? 'thinking' : 'writing',
+        currentTool: null,
+        completedTools: p?.completedTools || [],
+        step: Math.max(1, p?.step || 1),
+        startedAt: p?.startedAt || Date.now(),
+      }));
+      break;
+    }
+    case 'item.started': {
+      if (threadId && botId && payload.tool) {
+        upsertBotProgress(threadId, botId, (p) => ({
+          bot_id: botId,
+          phase: 'tool',
+          currentTool: String(payload.tool),
+          completedTools: p?.completedTools || [],
+          step: Math.max(1, p?.step || 1),
+          startedAt: p?.startedAt || Date.now(),
+        }));
+      }
       break;
     }
     case 'item.completed': {
       if (threadId && payload.message) {
         appendLocalMessage(threadId, payload.message);
       }
+      if (threadId && botId && payload.tool) {
+        upsertBotProgress(threadId, botId, (p) => ({
+          bot_id: botId,
+          phase: 'thinking',
+          currentTool: null,
+          completedTools: [
+            ...(p?.completedTools || []),
+            {
+              name: String(payload.tool),
+              ok: payload.ok !== false,
+              elapsedMs: typeof payload.elapsed_ms === 'number' ? payload.elapsed_ms : undefined,
+            },
+          ].slice(-12),
+          step: Math.max(1, p?.step || 1),
+          startedAt: p?.startedAt || Date.now(),
+        }));
+      }
       break;
     }
     case 'turn.completed':
     case 'runtime.error': {
       if (threadId) {
-        runningThreads.value = { ...runningThreads.value, [threadId]: false };
+        if (payload.interrupted) {
+          clearBotProgress(threadId);
+        } else if (botId) {
+          clearBotProgress(threadId, botId);
+        } else {
+          clearBotProgress(threadId);
+        }
+        const remaining = Object.keys(botProgressByThread.value[threadId] || {}).length;
+        if (remaining === 0) {
+          runningThreads.value = { ...runningThreads.value, [threadId]: false };
+        }
         if (payload.message) {
           const msg: MessageRecord = payload.message;
           const draftKey = `${threadId}:${msg.id}`;
@@ -488,6 +627,16 @@ function reduceRuntimeEvent(type: string, ev: any) {
       if (req?.req_id && !pendingRequests.value.some((r) => r.req_id === req.req_id)) {
         pendingRequests.value = [...pendingRequests.value, req];
       }
+      if (req?.thread_id && req?.bot_id) {
+        upsertBotProgress(req.thread_id, req.bot_id, (p) => ({
+          bot_id: req.bot_id,
+          phase: 'waiting_approval',
+          currentTool: req.tool_name || p?.currentTool || null,
+          completedTools: p?.completedTools || [],
+          step: Math.max(1, p?.step || 1),
+          startedAt: p?.startedAt || Date.now(),
+        }));
+      }
       if (threadId) {
         void loadThreadMessages(threadId);
       }
@@ -495,8 +644,19 @@ function reduceRuntimeEvent(type: string, ev: any) {
     }
     case 'request.resolved': {
       const reqId = payload?.req_id;
+      const resolvedReq = reqId ? pendingRequests.value.find((r) => r.req_id === reqId) : undefined;
       if (reqId) {
         pendingRequests.value = pendingRequests.value.filter((r) => r.req_id !== reqId);
+      }
+      if (resolvedReq?.thread_id && resolvedReq?.bot_id) {
+        upsertBotProgress(resolvedReq.thread_id, resolvedReq.bot_id, (p) => ({
+          bot_id: resolvedReq.bot_id,
+          phase: 'thinking',
+          currentTool: null,
+          completedTools: p?.completedTools || [],
+          step: Math.max(1, p?.step || 1),
+          startedAt: p?.startedAt || Date.now(),
+        }));
       }
       if (threadId) {
         void loadThreadMessages(threadId);
@@ -510,6 +670,38 @@ function reduceRuntimeEvent(type: string, ev: any) {
         assignments.value = [next, ...rest]
           .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
           .slice(0, 120);
+
+        if (next.status === 'queued') {
+          runningThreads.value = { ...runningThreads.value, [next.thread_id]: true };
+          upsertBotProgress(next.thread_id, next.bot_id, (p) => ({
+            bot_id: next.bot_id,
+            phase: 'queued',
+            currentTool: null,
+            completedTools: p?.completedTools || [],
+            step: Math.max(1, next.evidence?.steps || 1),
+            startedAt: p?.startedAt || Date.parse(next.created_at) || Date.now(),
+          }));
+        } else if (next.status === 'running') {
+          runningThreads.value = { ...runningThreads.value, [next.thread_id]: true };
+          upsertBotProgress(next.thread_id, next.bot_id, (p) => ({
+            bot_id: next.bot_id,
+            phase: p && p.phase !== 'queued' ? p.phase : 'thinking',
+            currentTool: p?.currentTool || null,
+            completedTools: p?.completedTools || [],
+            step: Math.max(p?.step || 1, next.evidence?.steps || 1),
+            startedAt: p?.startedAt || Date.parse(next.created_at) || Date.now(),
+          }));
+        } else if (
+          next.status === 'completed' ||
+          next.status === 'failed' ||
+          next.status === 'cancelled'
+        ) {
+          clearBotProgress(next.thread_id, next.bot_id);
+          const remaining = Object.keys(botProgressByThread.value[next.thread_id] || {}).length;
+          if (remaining === 0) {
+            runningThreads.value = { ...runningThreads.value, [next.thread_id]: false };
+          }
+        }
       }
       break;
     }
