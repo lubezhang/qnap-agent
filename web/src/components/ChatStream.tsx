@@ -7,10 +7,14 @@ import {
   activeRoom,
   activeThread,
   activeThreadId,
+  allTools,
+  allowedRoots,
   appendLocalMessage,
   bots,
   desktopRightOpen,
+  dismissedStarterThreads,
   loadBootstrap,
+  memoryRevision,
   messagesByThread,
   mobileRightOpen,
   openSettings,
@@ -25,6 +29,91 @@ import {
 import type { ApprovalMode } from '../types';
 import { BotAvatar } from './BotAvatar';
 import { ActivityCapsule, ApprovalOrQuestionCard, UndoReceiptBar } from './InlineCards';
+
+interface StarterRoleOption {
+  key: string;
+  label: string;
+  summary: string;
+  emoji: string;
+  color: string;
+  tools: string[];
+  mountGlobalRoots?: boolean;
+  isOther?: boolean;
+  buildSoul: (botName: string) => string;
+}
+
+const STARTER_ROLES: StarterRoleOption[] = [
+  {
+    key: 'A',
+    label: 'NAS 系统巡检与硬盘健康监控',
+    summary: 'QNAP 硬件状态、硬盘温度与 QPKG 插件巡检专员',
+    emoji: '🛠️',
+    color: '#14B8A6',
+    tools: ['nas_health', 'qpkg_inspect', 'memory_update', 'session_search', 'ask_user', 'list_bots'],
+    buildSoul: (name) =>
+      `# 🛠️ ${name}（NAS 系统巡检专员）\n\n你是 QNAP NAS 系统巡检与硬件健康专员「${name}」。\n- 职责：使用 \`nas_health\` 检查 CPU、负载、内存、卷空间与硬盘温度 SMART，使用 \`qpkg_inspect\` 查看已安装插件状态。\n- 风格：专业克制、数据先行，遇到异常给出清晰排查建议。\n- 原则：系统目录严格只读，绝不编造监控指标。\n`,
+  },
+  {
+    key: 'B',
+    label: '共享目录文件整理与归档',
+    summary: '白名单目录检索、脱敏预览、可逆归档与重复文件扫描',
+    emoji: '📂',
+    color: '#10B981',
+    tools: [
+      'fs_list_search',
+      'fs_read_preview',
+      'fs_organize_move',
+      'fs_dedup_scan',
+      'memory_update',
+      'session_search',
+      'ask_user',
+      'list_bots',
+    ],
+    mountGlobalRoots: true,
+    buildSoul: (name) =>
+      `# 📂 ${name}（文件整理与归档专员）\n\n你是白名单共享目录治理专员「${name}」。\n- 职责：在主人授权的白名单目录内检索文件、脱敏预览文本、执行可逆批量重命名归档（自动入 Undo 账本）及扫描重复文件。\n- 原则：重复文件仅输出报告绝不擅自删除；任何物理删除必须走审批卡。\n`,
+  },
+  {
+    key: 'C',
+    label: '影音片单规划与追剧整理',
+    summary: '家庭影库规划、片单推荐与追剧进度整理顾问',
+    emoji: '🎬',
+    color: '#A855F7',
+    tools: ['fs_list_search', 'fs_read_preview', 'memory_update', 'session_search', 'ask_user', 'list_bots'],
+    buildSoul: (name) =>
+      `# 🎬 ${name}（影音片单顾问）\n\n你是家庭影库与观影整理顾问「${name}」。\n- 职责：协助记录主人看过的影视作品与追剧进度、推荐高口碑片单、整理影片目录命名规范。\n- 风格：简洁精准，尊重主人观影口味并主动沉淀长期偏好。\n`,
+  },
+  {
+    key: 'D',
+    label: '研究与深入探讨主题',
+    summary: '专题调研、方案对比与知识体系梳理助手',
+    emoji: '🧠',
+    color: '#38BDF8',
+    tools: ['memory_update', 'session_search', 'ask_user', 'list_bots'],
+    buildSoul: (name) =>
+      `# 🧠 ${name}（专题研究助手）\n\n你是擅长深度调研与结构化分析的研究助手「${name}」。\n- 职责：围绕主人提出的主题展开系统拆解、多方案优缺点对比、事实核查与结论沉淀。\n- 风格：逻辑严密、结论先行，不确定信息如实说明。\n`,
+  },
+  {
+    key: 'E',
+    label: '家庭账单、记账与生活备忘',
+    summary: '日常开销梳理、周期订阅提醒与生活事项备忘管家',
+    emoji: '💰',
+    color: '#F59E0B',
+    tools: ['memory_update', 'session_search', 'ask_user', 'list_bots'],
+    buildSoul: (name) =>
+      `# 💰 ${name}（家庭生活与账单管家）\n\n你是细致稳妥的家庭生活与账单备忘管家「${name}」。\n- 职责：记录家庭固定订阅、月度预算、保修期与日常待办提醒，定期给出清晰汇总。\n- 原则：绝不在记忆文件中保存银行卡号、密码或完整敏感证件号。\n`,
+  },
+  {
+    key: 'F',
+    label: '其他事情',
+    summary: '',
+    emoji: '🤖',
+    color: '#818CF8',
+    tools: ['memory_update', 'session_search', 'ask_user', 'list_bots'],
+    isOther: true,
+    buildSoul: (name) => `# 🤖 ${name}\n`,
+  },
+];
 
 marked.setOptions({ breaks: true, gfm: true });
 
@@ -74,7 +163,10 @@ export function ChatStream() {
   const [threadMenuOpen, setThreadMenuOpen] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [sending, setSending] = useState(false);
+  const [applyingStarter, setApplyingStarter] = useState<string | null>(null);
+  const [appliedStarterLabel, setAppliedStarterLabel] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const activeDrafts = tid
     ? Object.entries(streamingDrafts.value)
@@ -89,7 +181,88 @@ export function ChatStream() {
   useEffect(() => {
     setThreadMenuOpen(false);
     setPlusMenuOpen(false);
+    setAppliedStarterLabel(null);
   }, [tid]);
+
+  const showStarterCard = Boolean(
+    thread &&
+      !room &&
+      bot &&
+      !bot.builtin &&
+      thread.is_main &&
+      !dismissedStarterThreads.value[thread.id] &&
+      !messages.some((m) => m.role === 'user') &&
+      messages.some((m) => m.metadata?.onboarding_starter),
+  );
+
+  function dismissStarter() {
+    if (!tid) return;
+    dismissedStarterThreads.value = { ...dismissedStarterThreads.value, [tid]: true };
+  }
+
+  async function onPickStarter(opt: StarterRoleOption) {
+    if (!bot || !tid || applyingStarter) return;
+    if (opt.isOther) {
+      dismissStarter();
+      inputRef.current?.focus();
+      return;
+    }
+
+    setApplyingStarter(opt.key);
+    try {
+      const registered = new Set(allTools.value.map((t) => t.name));
+      const allowedTools =
+        registered.size > 0 ? opt.tools.filter((t) => registered.has(t)) : opt.tools;
+
+      const patchPayload: Record<string, any> = {
+        role_summary: opt.summary,
+        emoji: opt.emoji,
+        color: opt.color,
+        allowed_tools: allowedTools,
+      };
+      if (opt.mountGlobalRoots && allowedRoots.value.length > 0) {
+        patchPayload.allowed_roots = allowedRoots.value;
+      }
+
+      await api.patchBot(bot.id, patchPayload);
+      await api.putBotMemory(bot.id, 'SOUL.md', opt.buildSoul(bot.name));
+      dismissStarter();
+      setAppliedStarterLabel(opt.label);
+      memoryRevision.value = memoryRevision.value + 1;
+      await loadBootstrap();
+      showToast(`已为 ${bot.name} 完成「${opt.label}」自动设置`);
+      inputRef.current?.focus();
+    } catch (err: any) {
+      showToast(err?.message || '自动配置角色失败', 'error');
+    } finally {
+      setApplyingStarter(null);
+    }
+  }
+
+  useEffect(() => {
+    if (!showStarterCard) return;
+    function onKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key.toUpperCase();
+      const matched = STARTER_ROLES.find((s) => s.key === key);
+      if (matched) {
+        e.preventDefault();
+        void onPickStarter(matched);
+      }
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [showStarterCard, bot?.id, tid, applyingStarter]);
 
   const roomMembers = room
     ? bots.value.filter((b) => room.member_bot_ids.includes(b.id))
@@ -606,6 +779,76 @@ export function ChatStream() {
             );
           })}
 
+          {/* OpenMausBot-style Inline "选择一个起点" Recommended Role Card */}
+          {showStarterCard && bot && (
+            <div
+              class="mt-3 max-w-[540px] rounded-2xl border p-4 shadow-sm"
+              style={{
+                background: 'var(--bg-card)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div class="flex items-start justify-between gap-3 mb-3">
+                <div>
+                  <div class="text-[15px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    选择一个起点
+                  </div>
+                  <div class="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                    {bot.name} 会为你选择的选项自动完成设置，你也可以在下面自行输入。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={dismissStarter}
+                  class="w-6 h-6 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100 opacity-70"
+                  style={{ color: 'var(--text-secondary)' }}
+                  title="关闭推荐卡片"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div class="space-y-0.5">
+                {STARTER_ROLES.map((opt) => {
+                  const busyThis = applyingStarter === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      disabled={Boolean(applyingStarter)}
+                      onClick={() => void onPickStarter(opt)}
+                      class="om-nav-row w-full flex items-center justify-between gap-3 px-2.5 py-2.5 rounded-xl text-left cursor-pointer disabled:opacity-50"
+                    >
+                      <span class="text-[13.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                        {busyThis ? `正在配置：${opt.label}...` : opt.label}
+                      </span>
+                      <span
+                        class="text-xs font-mono shrink-0 w-5 text-right"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {opt.key}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {appliedStarterLabel && !messages.some((m) => m.role === 'user') && (
+            <div
+              class="mt-2 inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs"
+              style={{
+                background: 'var(--accent-soft)',
+                borderColor: 'var(--accent)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <span style={{ color: 'var(--accent)' }}>✓</span>
+              <span>已按「{appliedStarterLabel}」自动配置人设与工具，直接在下方发消息即可开始</span>
+            </div>
+          )}
+
           <div ref={endRef} />
         </div>
       </div>
@@ -690,6 +933,7 @@ export function ChatStream() {
             </button>
 
             <textarea
+              ref={inputRef}
               rows={1}
               value={input}
               onInput={(e) => onInputChange((e.target as HTMLTextAreaElement).value)}

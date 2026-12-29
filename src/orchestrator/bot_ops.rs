@@ -3,11 +3,14 @@
 //! SOUL.md threat scanning, UndoLedger recording, and SSE broadcasting stay
 //! strictly consistent.
 
-use crate::contracts::{ApprovalMode, BotProfile, MemoryGrant, Thread, ThreadKind, UndoAction};
+use crate::contracts::{
+    ApprovalMode, BotProfile, MemoryGrant, MessageRecord, MessageRole, Thread, ThreadKind,
+    UndoAction,
+};
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::MemoryLayers;
 use crate::orchestrator::undo::UndoManager;
-use crate::storage::{Storage, core_repo};
+use crate::storage::{Storage, core_repo, messages_repo};
 use chrono::Utc;
 use serde_json::json;
 use std::collections::HashSet;
@@ -66,6 +69,7 @@ pub struct CreateBotParams {
     pub memory_grants: Vec<MemoryGrant>,
     pub pinned: bool,
     pub join_room_ids: Vec<String>,
+    pub onboarding: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +299,21 @@ pub fn create_bot_flow(
             Ok(())
         })
         .map_err(|e| BotCreateError::Internal(e.to_string()))?;
+
+    if params.onboarding {
+        let greeting = MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            thread_id: main_thread.id.clone(),
+            role: MessageRole::Assistant,
+            bot_id: Some(bot.id.clone()),
+            content: format!("你好，我是 {}。你希望我帮你做什么？", bot.name),
+            reasoning: None,
+            metadata: json!({ "onboarding_starter": true }),
+            pending_req_id: None,
+            created_at: now,
+        };
+        let _ = storage.with_messages_write(|c| messages_repo::insert_message(c, &greeting));
+    }
 
     let (undo_thread_id, undo_bot_id) = match &actor {
         CreateBotActor::Owner => (None, bot.id.clone()),

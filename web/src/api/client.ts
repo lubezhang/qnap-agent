@@ -124,7 +124,12 @@ export const api = {
     }),
 
   createBot: (
-    input: Partial<BotProfile> & { name: string; soul_md?: string; join_room_ids?: string[] },
+    input: Partial<BotProfile> & {
+      name: string;
+      soul_md?: string;
+      join_room_ids?: string[];
+      onboarding?: boolean;
+    },
   ) =>
     request<{ bot: BotProfile; main_thread: Thread; joined_rooms?: string[]; undo_id?: string }>(
       '/api/bots',

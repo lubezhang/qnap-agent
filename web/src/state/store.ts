@@ -49,6 +49,58 @@ export const showUndoDrawer = signal<boolean>(false);
 export const desktopRightOpen = signal<boolean>(true);
 export const mobileLeftOpen = signal<boolean>(false);
 export const mobileRightOpen = signal<boolean>(false);
+export const dismissedStarterThreads = signal<Record<string, boolean>>({});
+export const quickCreatingBot = signal<boolean>(false);
+
+const QUICK_BOT_PRESETS = [
+  { name: 'Maple', emoji: '🍁', color: '#EA584D' },
+  { name: '小星', emoji: '✨', color: '#F59E0B' },
+  { name: '小岚', emoji: '🌊', color: '#06B6D4' },
+  { name: '小墨', emoji: '🖋️', color: '#8B5CF6' },
+  { name: '小禾', emoji: '🌿', color: '#10B981' },
+  { name: '小樱', emoji: '🌸', color: '#EC4899' },
+  { name: '小澄', emoji: '🍊', color: '#F97316' },
+  { name: '小羽', emoji: '🪶', color: '#3B82F6' },
+];
+
+/**
+ * OpenMausBot-style instant 1-click Bot creation:
+ * Immediately spawns a fresh Bot in the sidebar with a unique preset identity,
+ * persists an initial onboarding greeting, and opens its main chat thread.
+ */
+export async function quickCreateBot() {
+  if (quickCreatingBot.value) return;
+  quickCreatingBot.value = true;
+  try {
+    const existingNames = new Set(bots.value.map((b) => b.name.trim().toLowerCase()));
+    let picked = QUICK_BOT_PRESETS.find((p) => !existingNames.has(p.name.toLowerCase()));
+    if (!picked) {
+      let idx = bots.value.length + 1;
+      while (existingNames.has(`助手 ${idx}`.toLowerCase())) {
+        idx += 1;
+      }
+      const palette = QUICK_BOT_PRESETS[idx % QUICK_BOT_PRESETS.length];
+      picked = { name: `助手 ${idx}`, emoji: palette.emoji, color: palette.color };
+    }
+
+    const res = await api.createBot({
+      name: picked.name,
+      emoji: picked.emoji,
+      color: picked.color,
+      role_summary: `你好，我是 ${picked.name}。你希望我帮你做什么？`,
+      pinned: true,
+      onboarding: true,
+    });
+
+    await loadBootstrap();
+    await selectThread(res.main_thread.id);
+    mobileLeftOpen.value = false;
+  } catch (err: any) {
+    showToast(err?.message || '快速创建机器人失败', 'error');
+  } finally {
+    quickCreatingBot.value = false;
+  }
+}
 
 let sseSource: EventSource | null = null;
 let lastEventSeq = 0;

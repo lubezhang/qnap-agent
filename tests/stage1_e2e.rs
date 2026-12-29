@@ -777,7 +777,7 @@ async fn agent_and_rest_create_bot_with_undo_approval_and_guardrails() {
         "denied create_bot must not create bot"
     );
 
-    // 4. REST POST /api/bots validation & duplicate name rejection + DELETE cascade
+    // 4. REST POST /api/bots validation & duplicate name rejection + onboarding greeting + DELETE cascade
     let (st, rest_created) = req_json(
         &app,
         Method::POST,
@@ -790,12 +790,29 @@ async fn agent_and_rest_create_bot_with_undo_approval_and_guardrails() {
             "role_summary": "家庭开销与预算统计",
             "allowed_roots": [share_str],
             "join_room_ids": ["family-hub"],
-            "pinned": true
+            "pinned": true,
+            "onboarding": true
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let rest_bot_id = rest_created["bot"]["id"].as_str().unwrap().to_string();
+    let rest_thread_id = rest_created["main_thread"]["id"].as_str().unwrap().to_string();
+
+    let (st, greeting_msgs) = req_json(
+        &app,
+        Method::GET,
+        &format!("/api/threads/{rest_thread_id}/messages"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let g_arr = greeting_msgs["messages"].as_array().unwrap();
+    assert_eq!(g_arr.len(), 1);
+    assert_eq!(g_arr[0]["role"], "assistant");
+    assert_eq!(g_arr[0]["metadata"]["onboarding_starter"], true);
+    assert!(g_arr[0]["content"].as_str().unwrap().contains("家庭账房"));
 
     // Duplicate name rejected with 400
     let (st, _) = req_json(

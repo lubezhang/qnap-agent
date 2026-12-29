@@ -391,6 +391,7 @@ impl Tool for CreateBotTool {
                 memory_grants: Vec::new(),
                 pinned,
                 join_room_ids,
+                onboarding: false,
             },
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;

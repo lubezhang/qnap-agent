@@ -8,9 +8,9 @@ import {
   mobileLeftOpen,
   openSettings,
   pendingRequests,
+  quickCreateBot,
   rooms,
   selectThread,
-  showCreateBot,
   showToast,
   showUndoDrawer,
   threads,
@@ -58,16 +58,26 @@ export function Sidebar() {
   const hubRoom = rooms.value.find((r) => r.id === 'family-hub') || null;
   const customRooms = rooms.value.filter((r) => r.id !== 'family-hub');
 
-  const filteredBots = allVisibleBots.filter((b) => {
-    if (!q && chiefBot && b.id === chiefBot.id) return false;
-    if (pinnedOnly && !b.pinned) return false;
-    if (!q) return true;
-    return (
-      b.name.toLowerCase().includes(q) ||
-      b.role_summary.toLowerCase().includes(q) ||
-      b.id.toLowerCase().includes(q)
-    );
-  });
+  const filteredBots = allVisibleBots
+    .filter((b) => {
+      if (!q && chiefBot && b.id === chiefBot.id) return false;
+      if (pinnedOnly && !b.pinned) return false;
+      if (!q) return true;
+      return (
+        b.name.toLowerCase().includes(q) ||
+        b.role_summary.toLowerCase().includes(q) ||
+        b.id.toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      // Place custom bots created via quick-create right below the hub room (newest first),
+      // keeping builtin bots in their canonical order underneath.
+      if (a.builtin !== b.builtin) return a.builtin ? 1 : -1;
+      if (!a.builtin && !b.builtin) {
+        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+      }
+      return 0;
+    });
 
   const filteredHub =
     hubRoom && (!q || hubRoom.name.toLowerCase().includes(q) || hubRoom.description.toLowerCase().includes(q))
@@ -266,7 +276,7 @@ export function Sidebar() {
               type="button"
               onClick={() => {
                 setPlusMenuOpen(false);
-                showCreateBot.value = true;
+                void quickCreateBot();
               }}
               class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
             >
@@ -571,7 +581,7 @@ export function Sidebar() {
 
         <button
           type="button"
-          onClick={() => (showCreateBot.value = true)}
+          onClick={() => void quickCreateBot()}
           class="w-7 h-7 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100 opacity-80"
           style={{ color: 'var(--text-secondary)' }}
           title="新建机器人"

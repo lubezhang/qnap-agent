@@ -509,6 +509,8 @@ pub struct CreateBotInput {
     pub pinned: bool,
     #[serde(default)]
     pub join_room_ids: Vec<String>,
+    #[serde(default)]
+    pub onboarding: bool,
 }
 
 pub async fn create_bot(
@@ -543,6 +545,7 @@ pub async fn create_bot(
             memory_grants: input.memory_grants,
             pinned: input.pinned,
             join_room_ids: input.join_room_ids,
+            onboarding: input.onboarding,
         },
     ) {
         Ok(outcome) => (
