@@ -31,6 +31,11 @@ import {
 import type { ApprovalMode } from '../types';
 import { BotAvatar } from './BotAvatar';
 import { ActivityCapsule, ApprovalOrQuestionCard, UndoReceiptBar } from './InlineCards';
+import {
+  MentionHighlightedText,
+  MentionTextarea,
+  type MentionHighlightTarget,
+} from './MentionTextarea';
 
 interface StarterRoleOption {
   key: string;
@@ -368,6 +373,39 @@ export function ChatStream() {
   const roomMembers = room
     ? visibleBots.filter((b) => room.member_bot_ids.includes(b.id))
     : [];
+
+  // All valid @mention targets with their signature colors for inline composer highlighting
+  const mentionHighlightTargets: MentionHighlightTarget[] = (() => {
+    const list: MentionHighlightTarget[] = [
+      { name: 'everyone', color: '#14B89A', kind: 'group' },
+      { name: 'all', color: '#14B89A', kind: 'group' },
+      { name: '所有人', color: '#14B89A', kind: 'group' },
+      { name: '全员', color: '#14B89A', kind: 'group' },
+    ];
+    for (const b of visibleBots) {
+      list.push({
+        name: b.name,
+        color: b.id === 'xiaozhi' ? '#14B89A' : b.color || '#14B89A',
+        kind: 'bot',
+      });
+    }
+    for (const r of rooms.value) {
+      if (r.id === 'family-hub') continue;
+      list.push({
+        name: r.name,
+        color: '#38BDF8',
+        kind: 'group',
+      });
+    }
+    for (const g of groups.value) {
+      list.push({
+        name: g.name,
+        color: g.color || '#38BDF8',
+        kind: 'group',
+      });
+    }
+    return list;
+  })();
 
   // Build OpenMausBot-style Bots + Groups mention candidates
   const mentionTrigger = detectMentionAt(input, caretPos);
@@ -1238,10 +1276,20 @@ export function ChatStream() {
                         </details>
                       )}
 
-                      <div
-                        class="md-body text-[14px]"
-                        dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
-                      />
+                      {isUser && !m.content.includes('```') ? (
+                        <div class="text-[14px] leading-[1.62] whitespace-pre-wrap break-words">
+                          <MentionHighlightedText
+                            text={m.content}
+                            targets={mentionHighlightTargets}
+                            tokenClass="om-mention-token-bubble"
+                          />
+                        </div>
+                      ) : (
+                        <div
+                          class="md-body text-[14px]"
+                          dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
+                        />
+                      )}
 
                       {m.metadata?.steered && (
                         <div class="text-[10px] mt-1 opacity-75">已作为运行中插话注入</div>
@@ -1604,24 +1652,12 @@ export function ChatStream() {
               </svg>
             </button>
 
-            <textarea
-              ref={inputRef}
-              rows={1}
+            <MentionTextarea
+              inputRef={inputRef}
               value={input}
-              onInput={(e) => {
-                const el = e.target as HTMLTextAreaElement;
-                syncComposerValue(el.value, el.selectionStart ?? el.value.length);
-              }}
-              onClick={(e) => {
-                const el = e.target as HTMLTextAreaElement;
-                setCaretPos(el.selectionStart ?? el.value.length);
-              }}
-              onKeyUp={(e) => {
-                const el = e.target as HTMLTextAreaElement;
-                if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
-                  setCaretPos(el.selectionStart ?? el.value.length);
-                }
-              }}
+              targets={mentionHighlightTargets}
+              onValueChange={(val, caret) => syncComposerValue(val, caret)}
+              onCaretChange={(caret) => setCaretPos(caret)}
               onKeyDown={(e) => {
                 if (mentionOpen) {
                   if (e.key === 'ArrowDown') {
@@ -1660,8 +1696,6 @@ export function ChatStream() {
                     ? `给 #${room.name} 发消息（输入 @ 提及机器人或群聊）`
                     : `给 ${bot?.name || '主助手'} 发消息（输入 @ 可召唤其他机器人或群聊）`
               }
-              class="flex-1 resize-none bg-transparent py-1.5 text-[14px] outline-none max-h-32 leading-snug"
-              style={{ color: 'var(--text-primary)' }}
             />
 
             {isRunning && (

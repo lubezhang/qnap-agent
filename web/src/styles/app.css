@@ -202,3 +202,67 @@ select:focus-visible {
   padding-left: 0.75rem;
   color: var(--text-secondary);
 }
+
+/* OpenMausBot-style inline @mention highlight inside composer textarea */
+.om-mention-editor {
+  position: relative;
+}
+
+.om-mention-mirror {
+  color: var(--text-primary);
+  font-family: inherit;
+  scrollbar-width: none;
+}
+
+.om-mention-mirror::-webkit-scrollbar {
+  display: none;
+}
+
+.om-mention-input {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--text-primary);
+  font-family: inherit;
+}
+
+.om-mention-input:focus-visible {
+  outline: none;
+}
+
+.om-mention-input::placeholder {
+  color: var(--text-muted);
+  -webkit-text-fill-color: var(--text-muted);
+}
+
+.om-mention-input::selection {
+  background: rgba(20, 184, 154, 0.28);
+}
+
+.om-mention-editor[data-composing="true"] .om-mention-mirror {
+  visibility: hidden;
+}
+
+.om-mention-editor[data-composing="true"] .om-mention-input {
+  color: var(--text-primary);
+  -webkit-text-fill-color: var(--text-primary);
+}
+
+.om-mention-token {
+  --mc: var(--mention-color, var(--accent));
+  color: color-mix(in srgb, var(--mc) 76%, var(--text-primary));
+  background: color-mix(in srgb, var(--mc) 22%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mc) 22%, transparent);
+  border-radius: 4px;
+  border-bottom: 1.5px solid color-mix(in srgb, var(--mc) 88%, transparent);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+.om-mention-token-bubble {
+  --mc: var(--mention-color, var(--accent));
+  color: color-mix(in srgb, var(--mc) 65%, #ffffff);
+  background: color-mix(in srgb, var(--mc) 26%, transparent);
+  border-bottom: 1.5px solid color-mix(in srgb, var(--mc) 88%, transparent);
+  border-radius: 4px;
+  padding: 0 3px;
+}
