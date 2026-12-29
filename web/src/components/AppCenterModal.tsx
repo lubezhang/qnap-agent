@@ -1468,7 +1468,7 @@ export function AppCenterModal() {
                               >
                                 {ptSitesConfig.site_count > 0
                                   ? `已配置 ${ptSitesConfig.site_count} 个站点 · ${ptSitesConfig.connected_count} 个在线`
-                                  : '尚未配置 PT 站点（支持 PTHome / NovaHD / 52PT / NexusPHP）'}
+                                  : '尚未配置 PT 站点（支持 NexusPHP / UNIT3D / TBDev）'}
                               </div>
                             )}
                             <p
@@ -2063,7 +2063,9 @@ export function AppCenterModal() {
                               class="font-medium text-[11px]"
                               style={{ color: 'var(--text-primary)' }}
                             >
-                              {ptEditingId ? `编辑 PT 站点：${ptEditingId}` : '添加 PT 站点（Cookie 加密存入 vault.bin）'}
+                              {ptEditingId
+                                ? `编辑 PT 站点：${ptEditingId}`
+                                : `添加 PT 站点（${ptProfile === 'unit3d' ? 'API Token' : 'Cookie'} 加密存入 vault.bin）`}
                             </span>
                           </div>
 
@@ -2101,10 +2103,12 @@ export function AppCenterModal() {
                                   color: 'var(--text-primary)',
                                 }}
                               >
-                                <option value="pthome">PTHome</option>
-                                <option value="novahd">NovaHD</option>
-                                <option value="52pt">52PT</option>
-                                <option value="nexusphp">通用 NexusPHP</option>
+                                <option value="pthome">PTHome (NexusPHP)</option>
+                                <option value="novahd">NovaHD (NexusPHP)</option>
+                                <option value="52pt">52PT (NexusPHP)</option>
+                                <option value="nexusphp">通用 NexusPHP (Cookie)</option>
+                                <option value="unit3d">UNIT3D (API Token，如 DarkPeers)</option>
+                                <option value="tbdev">TBDev (Cookie，如 RetroToon)</option>
                               </select>
                             </div>
                             <div class="space-y-1">
@@ -2136,7 +2140,13 @@ export function AppCenterModal() {
                                 required
                                 value={ptOrigin}
                                 onInput={(e) => setPtOrigin((e.target as HTMLInputElement).value)}
-                                placeholder="https://pthome.net"
+                                placeholder={
+                                  ptProfile === 'unit3d'
+                                    ? 'https://darkpeers.org'
+                                    : ptProfile === 'tbdev'
+                                      ? 'https://retrotoon.world'
+                                      : 'https://pthome.net'
+                                }
                                 class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
                                 style={{
                                   background: 'var(--bg-input)',
@@ -2186,7 +2196,9 @@ export function AppCenterModal() {
 
                           <div class="space-y-1">
                             <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
-                              站点 Cookie（不会回传给前端或模型）
+                              {ptProfile === 'unit3d'
+                                ? '站点 API Token（在站点个人设置中生成，不会回传给前端或模型）'
+                                : '站点 Cookie（不会回传给前端或模型）'}
                             </label>
                             <textarea
                               rows={2}
@@ -2195,8 +2207,12 @@ export function AppCenterModal() {
                               onInput={(e) => setPtCookie((e.target as HTMLTextAreaElement).value)}
                               placeholder={
                                 ptEditingId
-                                  ? '留空保持已加密保存的 Cookie'
-                                  : 'c_secure_uid=...; c_secure_pass=...; c_secure_ssl=...'
+                                  ? ptProfile === 'unit3d'
+                                    ? '留空保持已加密保存的 API Token'
+                                    : '留空保持已加密保存的 Cookie'
+                                  : ptProfile === 'unit3d'
+                                    ? '粘贴 UNIT3D 站点的 API Key / Bearer Token'
+                                    : 'c_secure_uid=...; c_secure_pass=...; c_secure_ssl=...'
                               }
                               class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono resize-none"
                               style={{

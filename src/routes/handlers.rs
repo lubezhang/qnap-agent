@@ -2833,18 +2833,24 @@ pub async fn upsert_pt_site(
     let existing = cfg.sites.iter().find(|s| s.id == site_id).cloned();
 
     let alias = crate::integrations::pt_sites::cookie_vault_alias(&site_id);
+    let uses_token = crate::integrations::pt_sites::profile_uses_api_token(&profile_id);
     let effective_cookie = if let Some(raw_cookie) = input
         .cookie
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match crate::integrations::pt_sites::validate_cookie_header(raw_cookie) {
+        let validated = if uses_token {
+            crate::integrations::pt_sites::validate_api_token(raw_cookie)
+        } else {
+            crate::integrations::pt_sites::validate_cookie_header(raw_cookie)
+        };
+        match validated {
             Ok(valid) => {
                 if let Err(e) = state.vault.set_secret(&alias, &valid) {
                     return json_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("加密保存 PT Cookie 失败: {e}"),
+                        format!("加密保存 PT 凭据失败: {e}"),
                     );
                 }
                 valid
@@ -2864,7 +2870,11 @@ pub async fn upsert_pt_site(
             None => {
                 return json_err(
                     StatusCode::BAD_REQUEST,
-                    "首次添加 PT 站点必须提供有效的 Cookie",
+                    if uses_token {
+                        "首次添加 UNIT3D 站点必须提供有效的 API Token"
+                    } else {
+                        "首次添加 PT 站点必须提供有效的 Cookie"
+                    },
                 );
             }
         }

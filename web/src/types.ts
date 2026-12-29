@@ -434,7 +434,7 @@ export interface PtSiteRules {
 export interface PtSiteView {
   id: string;
   name: string;
-  profile: 'pthome' | 'novahd' | '52pt' | 'nexusphp' | string;
+  profile: 'pthome' | 'novahd' | '52pt' | 'nexusphp' | 'unit3d' | 'tbdev' | string;
   origin: string;
   expected_account_id: string | null;
   user_agent: string | null;

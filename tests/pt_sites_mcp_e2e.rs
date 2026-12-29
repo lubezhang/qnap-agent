@@ -590,3 +590,338 @@ async fn pt_sites_mcp_full_flow() {
     assert_eq!(del_val["pt_sites_config"]["site_count"], 0);
     assert!(!state.vault.has_secret("pt_site_cookie_pthome"));
 }
+
+async fn spawn_mock_unit3d_site() -> String {
+    let app = Router::new()
+        .route(
+            "/api/user",
+            get(|headers: HeaderMap| async move {
+                let ok = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v == "Bearer UNIT3D_SECRET_TOKEN_9999");
+                if !ok {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Json(json!({
+                    "username": "dp_tester",
+                    "group": "Uploader",
+                    "uploaded": "1.5 TiB",
+                    "downloaded": "250 GiB",
+                    "ratio": "6.14",
+                    "seedbonus": 8888.5,
+                    "seeding": 19
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/api/torrents/filter",
+            get(|headers: HeaderMap| async move {
+                let ok = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v == "Bearer UNIT3D_SECRET_TOKEN_9999");
+                if !ok {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Json(json!({
+                    "data": [{
+                        "id": 9001,
+                        "attributes": {
+                            "name": "Dune.Part.Two.2024.2160p.UHD.BluRay UNIT3D_SECRET_TOKEN_9999",
+                            "size": 75161927680u64,
+                            "seeders": 64,
+                            "leechers": 4,
+                            "created_at": "2026-12-20T10:00:00Z",
+                            "category": "Movies",
+                            "type": "Full Disc",
+                            "resolution": "2160p",
+                            "freeleech": "100%",
+                            "double_upload": true
+                        }
+                    }],
+                    "meta": { "current_page": 1, "last_page": 1 }
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/api/torrents/9001",
+            get(|headers: HeaderMap| async move {
+                let ok = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v == "Bearer UNIT3D_SECRET_TOKEN_9999");
+                if !ok {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Json(json!({
+                    "data": {
+                        "id": 9001,
+                        "attributes": {
+                            "name": "Dune.Part.Two.2024.2160p.UHD.BluRay",
+                            "size": 75161927680u64,
+                            "seeders": 64,
+                            "leechers": 4,
+                            "freeleech": "100%",
+                            "download_link": "/torrents/download/9001.secretkey",
+                            "files": [
+                                { "name": "BDMV/STREAM/00001.m2ts", "size": 75000000000u64 }
+                            ]
+                        }
+                    }
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/torrents/download/9001.secretkey",
+            get(|| async move {
+                let bytes = build_mock_torrent_bytes();
+                let mut resp = Response::new(Body::from(bytes));
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-bittorrent"),
+                );
+                resp
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+async fn spawn_mock_tbdev_site() -> String {
+    let app = Router::new()
+        .route(
+            "/index.php",
+            get(|headers: HeaderMap| async move {
+                if !check_cookie(&headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Html(
+                    r#"<!doctype html><html><body>
+                    <nav>
+                        <a href="/userdetails.php?id=777">retro_user</a>
+                        <a href="/logout.php" data-post="/logout.php">Logout</a>
+                    </nav>
+                    </body></html>"#,
+                )
+                .into_response()
+            }),
+        )
+        .route(
+            "/userdetails.php",
+            get(|headers: HeaderMap| async move {
+                if !check_cookie(&headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Html(
+                    r#"<!doctype html><html><body>
+                    <table>
+                        <tr><td>Class</td><td>Toon Fan</td></tr>
+                        <tr><td>Uploaded</td><td>500.00 GiB</td></tr>
+                        <tr><td>Downloaded</td><td>100.00 GiB</td></tr>
+                        <tr><td>Ratio</td><td>5.00</td></tr>
+                    </table>
+                    </body></html>"#,
+                )
+                .into_response()
+            }),
+        )
+        .route(
+            "/browse.php",
+            get(|headers: HeaderMap| async move {
+                if !check_cookie(&headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Html(
+                    r#"<!doctype html><html><body>
+                    <nav>
+                        <a href="/userdetails.php?id=777">retro_user</a>
+                        <a href="/logout.php" data-post="/logout.php">Logout</a>
+                    </nav>
+                    <table class="browse">
+                        <tr><th>Name</th><th>Size</th><th>Seeders</th><th>Leechers</th></tr>
+                        <tr>
+                            <td><a href="/details.php?id=555"><b>Tom and Jerry Complete 1080p</b></a></td>
+                            <td>42.00 GiB</td>
+                            <td>31</td>
+                            <td>2</td>
+                        </tr>
+                    </table>
+                    </body></html>"#,
+                )
+                .into_response()
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn pt_sites_unit3d_and_tbdev_profiles_e2e() {
+    let unit3d_origin = spawn_mock_unit3d_site().await;
+    let tbdev_origin = spawn_mock_tbdev_site().await;
+    let received_metainfo = Arc::new(Mutex::new(None));
+    let tr_origin = spawn_mock_transmission(received_metainfo.clone()).await;
+
+    let base_tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-tmp");
+    std::fs::create_dir_all(&base_tmp).unwrap();
+    let tmp = tempfile::tempdir_in(&base_tmp).unwrap();
+    let cfg = AppConfig::new(tmp.path().join("agent-data"), "127.0.0.1".into(), 0).unwrap();
+    let handles = compose_app(cfg.clone(), Some(Arc::new(DummyLlm))).unwrap();
+    let state = handles.state.clone();
+    let app = build_router(state.clone());
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/pair")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "pairing_code": handles.pairing_code,
+                "password": "owner-password-123"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let session_cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Configure Transmission
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/app-center/transmission/config",
+        Some(&session_cookie),
+        Some(json!({ "base_url": tr_origin })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Add UNIT3D site (DarkPeers style)
+    let (st, val) = send_json(
+        &app,
+        Method::PUT,
+        "/api/app-center/pt-sites/sites",
+        Some(&session_cookie),
+        Some(json!({
+            "id": "darkpeers",
+            "name": "DarkPeers",
+            "profile": "unit3d",
+            "origin": unit3d_origin,
+            "cookie": "Bearer UNIT3D_SECRET_TOKEN_9999",
+            "allow_export": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "unit3d upsert: {val}");
+    assert!(val["probe_error"].is_null());
+    assert_eq!(
+        val["overview"]["pt_sites_config"]["sites"][0]["last_username"],
+        "dp_tester"
+    );
+
+    // Add TBDev site (RetroToon style)
+    let (st, val) = send_json(
+        &app,
+        Method::PUT,
+        "/api/app-center/pt-sites/sites",
+        Some(&session_cookie),
+        Some(json!({
+            "id": "retrotoon",
+            "name": "RetroToon",
+            "profile": "tbdev",
+            "origin": tbdev_origin,
+            "cookie": MOCK_COOKIE,
+            "allow_export": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "tbdev upsert: {val}");
+    assert!(val["probe_error"].is_null());
+
+    let bot = state
+        .storage
+        .with_core_read(|c| core_repo::get_bot(c, "xiaozhi"))
+        .unwrap()
+        .unwrap();
+    let ctx = ToolContext {
+        cfg,
+        storage: state.storage.clone(),
+        vault: state.vault.clone(),
+        memory: state.memory.clone(),
+        broker: state.broker.clone(),
+        undo: state.undo.clone(),
+        bus: state.bus.clone(),
+        bot,
+        thread_id: "t-pt2".into(),
+        assignment_id: "a-pt2".into(),
+        authority: Authority::Owner,
+    };
+
+    // Parallel search across UNIT3D + TBDev
+    let out = state
+        .tools
+        .get("pt_sites_search")
+        .unwrap()
+        .execute(
+            &ctx,
+            json!({
+                "site_ids": ["darkpeers", "retrotoon"],
+                "query": "Dune"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!out.content.contains("UNIT3D_SECRET_TOKEN_9999"));
+    let v: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(v["succeeded"], 2);
+    assert_eq!(v["results"][0]["items"][0]["torrent_id"], "9001");
+    assert_eq!(v["results"][0]["items"][0]["promotion"], "2X FREE");
+    assert_eq!(v["results"][1]["items"][0]["torrent_id"], "555");
+
+    // UNIT3D files & push to Transmission
+    let out = state
+        .tools
+        .get("pt_sites_files")
+        .unwrap()
+        .execute(&ctx, json!({ "site_id": "darkpeers", "torrent_id": "9001" }))
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(v["files"][0]["path"], "BDMV/STREAM/00001.m2ts");
+
+    let out = state
+        .tools
+        .get("pt_sites_export_to_transmission")
+        .unwrap()
+        .execute(&ctx, json!({ "site_id": "darkpeers", "torrent_id": "9001" }))
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(received_metainfo.lock().unwrap().is_some());
+}

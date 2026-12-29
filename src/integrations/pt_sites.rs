@@ -5,7 +5,9 @@ use chrono::{NaiveDateTime, TimeZone, Utc};
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use regex::Regex;
-use reqwest::header::{ACCEPT, COOKIE, HeaderMap, HeaderValue, LOCATION, RETRY_AFTER, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, LOCATION, RETRY_AFTER, USER_AGENT,
+};
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
@@ -53,7 +55,11 @@ pub struct SiteProfile {
 }
 
 pub fn supported_profiles() -> &'static [&'static str] {
-    &["pthome", "novahd", "52pt", "nexusphp"]
+    &["pthome", "novahd", "52pt", "nexusphp", "unit3d", "tbdev"]
+}
+
+pub fn profile_uses_api_token(profile: &str) -> bool {
+    profile.eq_ignore_ascii_case("unit3d")
 }
 
 fn nexusphp_routes() -> SiteRoutes {
@@ -265,6 +271,52 @@ pub fn get_site_profile(id: &str) -> Option<SiteProfile> {
             routes: nexusphp_routes(),
             categories: HashMap::new(),
         }),
+        "unit3d" => {
+            let mut categories = HashMap::new();
+            categories.insert(
+                "free",
+                vec![
+                    CategoryOption { value: "100", label: "Freeleech (100%)" },
+                    CategoryOption { value: "75", label: "75% Free" },
+                    CategoryOption { value: "50", label: "50% Free" },
+                    CategoryOption { value: "25", label: "25% Free" },
+                ],
+            );
+            Some(SiteProfile {
+                id: "unit3d",
+                name: "UNIT3D",
+                timezone: "UTC",
+                search_modes: &["keyword", "imdb"],
+                supports_search_paging: true,
+                supports_file_list: true,
+                supports_export: true,
+                routes: SiteRoutes {
+                    search: "/api/torrents/filter",
+                    account: "/api/user",
+                    detail: "/api/torrents",
+                    files: "/api/torrents",
+                    download: "/torrents/download",
+                },
+                categories,
+            })
+        }
+        "tbdev" => Some(SiteProfile {
+            id: "tbdev",
+            name: "TBDev",
+            timezone: "UTC",
+            search_modes: &["keyword"],
+            supports_search_paging: true,
+            supports_file_list: false,
+            supports_export: true,
+            routes: SiteRoutes {
+                search: "/browse.php",
+                account: "/index.php",
+                detail: "/details.php",
+                files: "/details.php",
+                download: "/download.php",
+            },
+            categories: HashMap::new(),
+        }),
         _ => None,
     }
 }
@@ -373,6 +425,32 @@ pub fn validate_cookie_header(raw: &str) -> Result<String> {
     Ok(normalized)
 }
 
+pub fn validate_api_token(raw: &str) -> Result<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !matches!(c, '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\r' | '\n' | '\t'))
+        .collect();
+    let mut token = cleaned.trim();
+    if let Some(rest) = token
+        .strip_prefix("Bearer ")
+        .or_else(|| token.strip_prefix("bearer "))
+    {
+        token = rest.trim();
+    }
+    if token.len() < 8 {
+        bail!("API Token 长度过短，请从 UNIT3D 站点个人设置中复制完整的 API Key");
+    }
+    if token.len() > 1024 {
+        bail!("API Token 长度超过限制");
+    }
+    if !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        bail!("API Token 包含非法空白或非 ASCII 字符");
+    }
+    HeaderValue::from_str(&format!("Bearer {token}"))
+        .context("API Token 无法作为 Authorization 请求头")?;
+    Ok(token.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Per-site rate limiter & 429 cooldown
 // ---------------------------------------------------------------------------
@@ -436,6 +514,16 @@ fn cookie_secret_values(cookie: &str) -> Vec<String> {
         Regex::new(r"(?i)pass|secret|token|auth|session|sessid|sid$|(?:^|_)key(?:$|_)").unwrap()
     });
     let mut out = HashSet::new();
+    // Handle raw API tokens (e.g. UNIT3D Bearer token) that do not contain '='
+    let trimmed = cookie.trim();
+    if !trimmed.is_empty() && !trimmed.contains('=') && trimmed.len() >= 8 {
+        out.insert(trimmed.to_string());
+        let encoded = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect::<String>();
+        if !encoded.is_empty() {
+            out.insert(encoded);
+        }
+        return out.into_iter().collect();
+    }
     for pair in cookie.split(';') {
         let Some((name, val)) = pair.split_once('=') else {
             continue;
@@ -553,17 +641,29 @@ async fn fetch_site_bytes(
 
     for hop in 0..=max_redirects {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            COOKIE,
-            HeaderValue::from_str(cookie).context("无效的 Cookie 请求头")?,
-        );
+        if profile_uses_api_token(&site.profile) {
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {cookie}"))
+                    .context("无效的 API Token 请求头")?,
+            );
+            headers.insert(
+                ACCEPT,
+                HeaderValue::from_static("application/json, */*;q=0.1"),
+            );
+        } else {
+            headers.insert(
+                COOKIE,
+                HeaderValue::from_str(cookie).context("无效的 Cookie 请求头")?,
+            );
+            headers.insert(
+                ACCEPT,
+                HeaderValue::from_static("text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.1"),
+            );
+        }
         headers.insert(
             USER_AGENT,
             HeaderValue::from_str(ua).unwrap_or_else(|_| HeaderValue::from_static(DEFAULT_USER_AGENT)),
-        );
-        headers.insert(
-            ACCEPT,
-            HeaderValue::from_static("text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.1"),
         );
 
         let resp = client
@@ -572,11 +672,26 @@ async fn fetch_site_bytes(
             .send()
             .await
             .map_err(|err| {
-                let mut detail = err.to_string();
-                if let Some(src) = std::error::Error::source(&err) {
-                    detail.push_str(&format!(" ({src})"));
+                let mut chain = Vec::new();
+                let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+                for _ in 0..8 {
+                    let Some(e) = cur else { break };
+                    let s = e.to_string();
+                    if chain.last().is_none_or(|prev| prev != &s) {
+                        chain.push(s);
+                    }
+                    cur = e.source();
                 }
-                anyhow!("连接 PT 站点失败 ({}): {detail}", site.id)
+                let mode = if site
+                    .proxy_url
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+                {
+                    "代理"
+                } else {
+                    "直连"
+                };
+                anyhow!("连接 PT 站点失败 ({} / {mode}): {}", site.id, chain.join(" -> "))
             })?;
 
         let status = resp.status().as_u16();
@@ -975,7 +1090,11 @@ pub fn parse_authenticated_page(
         .account_link
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("#info_block a[href*=\"userdetails.php?id=\"], #userinfo a[href*=\"userdetails.php?id=\"]");
+        .unwrap_or(if site.profile == "tbdev" {
+            "#info_block a[href*=\"userdetails.php?id=\"], #userinfo a[href*=\"userdetails.php?id=\"], a[href*=\"userdetails.php?id=\"]"
+        } else {
+            "#info_block a[href*=\"userdetails.php?id=\"], #userinfo a[href*=\"userdetails.php?id=\"]"
+        });
     let link_sel = sel(link_expr)?;
     let link_el = doc
         .select(&link_sel)
@@ -997,11 +1116,13 @@ pub fn parse_authenticated_page(
         .logged_in
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("a[href*=\"logout.php\"]");
+        .unwrap_or("a[href*=\"logout.php\"], form[action*=\"logout.php\"], [data-post*=\"logout.php\"]");
     let logout_sel = sel(logout_expr)?;
     let has_logout = doc.select(&logout_sel).any(|el| {
         el.value()
             .attr("href")
+            .or_else(|| el.value().attr("action"))
+            .or_else(|| el.value().attr("data-post"))
             .and_then(|h| local_url(h, &origin_url))
             .is_some_and(|u| u.path() == "/logout.php")
     });
@@ -1254,7 +1375,15 @@ pub fn parse_search_html(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("table.torrents, table#torrent_table");
     let table_sel = sel(table_expr)?;
-    let table = doc.select(&table_sel).last();
+    let mut table = doc.select(&table_sel).last();
+    if table.is_none() && site.profile == "tbdev" {
+        let any_table_sel = sel("table")?;
+        let detail_a_sel = sel("a[href*=\"details.php?id=\"]")?;
+        table = doc
+            .select(&any_table_sel)
+            .filter(|t| t.select(&detail_a_sel).next().is_some())
+            .last();
+    }
 
     let body_sel = sel("body")?;
     let body_text = doc
@@ -1489,7 +1618,7 @@ pub fn parse_search_html(
             .attr("href")
             .and_then(|h| local_url(h, &origin_url))
             .is_some_and(|u| {
-                u.path() == "/torrents.php"
+                (u.path() == "/torrents.php" || u.path() == "/browse.php")
                     && u.query_pairs()
                         .any(|(k, v)| k == "page" && v == next_nexus_page)
             })
@@ -1919,10 +2048,243 @@ pub fn parse_torrent_metainfo(bytes: &[u8]) -> Result<TorrentMetainfo> {
 }
 
 // ---------------------------------------------------------------------------
+// UNIT3D JSON API helpers (DarkPeers, BLU, Aither, LST, etc.)
+// ---------------------------------------------------------------------------
+
+async fn fetch_unit3d_json(
+    site: &PtSiteRecord,
+    token: &str,
+    path_and_query: &str,
+) -> Result<serde_json::Value> {
+    let bytes = fetch_site_bytes(site, token, path_and_query, MAX_PAGE_BYTES, 2, 25).await?;
+    serde_json::from_slice(&bytes).context("解析 UNIT3D JSON 响应失败，请确认 API Token 有效")
+}
+
+fn unit3d_parse_freeleech(val: &serde_json::Value) -> Option<f64> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim().trim_end_matches('%');
+        if let Ok(pct) = trimmed.parse::<f64>() {
+            let dl = ((100.0 - pct).max(0.0) / 100.0 * 100.0).round() / 100.0;
+            return Some(dl);
+        }
+    } else if let Some(n) = val.as_f64() {
+        let pct = if n <= 1.0 && n > 0.0 { n * 100.0 } else { n };
+        let dl = ((100.0 - pct).max(0.0) / 100.0 * 100.0).round() / 100.0;
+        return Some(dl);
+    }
+    None
+}
+
+fn unit3d_parse_torrent_item(
+    site: &PtSiteRecord,
+    token: &str,
+    item: &serde_json::Value,
+) -> Option<TorrentSummary> {
+    let attrs = item.get("attributes").unwrap_or(item);
+    let id = item
+        .get("id")
+        .or_else(|| attrs.get("id"))
+        .and_then(|v| {
+            v.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(str::to_string))
+        })?;
+    let raw_name = attrs
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let (title, _) = safe_site_text(raw_name, token, 512);
+    if title.is_empty() {
+        return None;
+    }
+
+    let size_bytes = attrs.get("size").and_then(|v| v.as_u64());
+    let seeders = attrs.get("seeders").and_then(|v| v.as_u64());
+    let leechers = attrs.get("leechers").and_then(|v| v.as_u64());
+    let published_at = attrs
+        .get("created_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_nexusphp_date(s, "UTC"));
+
+    let mut tags = Vec::new();
+    for field in ["category", "type", "resolution", "media_info"] {
+        if let Some(s) = attrs.get(field).and_then(|v| v.as_str()) {
+            let (clean, _) = safe_site_text(s, token, 48);
+            if !clean.is_empty() && field != "media_info" {
+                tags.push(clean);
+            }
+        }
+    }
+
+    let download_factor = attrs
+        .get("freeleech")
+        .and_then(unit3d_parse_freeleech);
+    let upload_factor = if attrs
+        .get("double_upload")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        Some(2.0)
+    } else {
+        None
+    };
+
+    Some(TorrentSummary {
+        site_id: site.id.clone(),
+        torrent_id: id,
+        title,
+        sub_title: None,
+        size_bytes,
+        size_human: size_bytes.map(format_bytes),
+        seeders,
+        leechers,
+        published_at,
+        tags,
+        download_factor,
+        upload_factor,
+        promotion: promotion_label(download_factor, upload_factor),
+    })
+}
+
+async fn fetch_unit3d_account(site: &PtSiteRecord, token: &str) -> Result<AccountInfo> {
+    if let Ok(json) = fetch_unit3d_json(site, token, "/api/user").await {
+        let root = json.get("data").unwrap_or(&json);
+        let username = root
+            .get("username")
+            .and_then(|v| v.as_str())
+            .map(|s| safe_site_text(s, token, 128).0)
+            .filter(|s| !s.is_empty());
+        let level = root
+            .get("group")
+            .or_else(|| root.get("level"))
+            .and_then(|v| v.as_str())
+            .map(|s| safe_site_text(s, token, 80).0)
+            .filter(|s| !s.is_empty());
+        let uploaded_bytes = root.get("uploaded").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(parse_bytes))
+        });
+        let downloaded_bytes = root.get("downloaded").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(parse_bytes))
+        });
+        let ratio = root.get("ratio").and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(parse_float))
+        });
+        let bonus = root
+            .get("seedbonus")
+            .or_else(|| root.get("bonus"))
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(parse_float)));
+        let seeding_count = root.get("seeding").and_then(|v| v.as_u64());
+        let account_id = root
+            .get("id")
+            .and_then(|v| {
+                v.as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(str::to_string))
+            })
+            .unwrap_or_else(|| "api".into());
+
+        return Ok(AccountInfo {
+            site_id: site.id.clone(),
+            account_id,
+            username,
+            level,
+            uploaded_bytes,
+            downloaded_bytes,
+            ratio,
+            bonus,
+            seeding_count,
+            sampled_at: Utc::now().to_rfc3339(),
+        });
+    }
+
+    // Fallback: verify token via filter endpoint (some UNIT3D instances disable /api/user)
+    let _ = fetch_unit3d_json(site, token, "/api/torrents/filter?perPage=1").await?;
+    Ok(AccountInfo {
+        site_id: site.id.clone(),
+        account_id: "api".into(),
+        username: Some("UNIT3D API".into()),
+        level: None,
+        uploaded_bytes: None,
+        downloaded_bytes: None,
+        ratio: None,
+        bonus: None,
+        seeding_count: None,
+        sampled_at: Utc::now().to_rfc3339(),
+    })
+}
+
+async fn search_unit3d_site(
+    site: &PtSiteRecord,
+    token: &str,
+    query_kind: &str,
+    query_value: &str,
+    filters: &HashMap<String, String>,
+    page: usize,
+) -> Result<SearchResultPage> {
+    let path = {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        if query_kind == "imdb" {
+            let digits = query_value.trim().trim_start_matches("tt").trim_start_matches("TT");
+            serializer.append_pair("imdbId", digits);
+        } else {
+            serializer.append_pair("name", query_value);
+        }
+        serializer.append_pair("page", &page.max(1).to_string());
+        serializer.append_pair("perPage", "25");
+        for (k, v) in filters {
+            if k == "free" {
+                serializer.append_pair("free[]", v);
+            } else {
+                serializer.append_pair(k, v);
+            }
+        }
+        format!("/api/torrents/filter?{}", serializer.finish())
+    };
+
+    let json = fetch_unit3d_json(site, token, &path).await?;
+    let items: Vec<TorrentSummary> = json
+        .get("data")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| unit3d_parse_torrent_item(site, token, item))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let has_more = if json
+        .get("links")
+        .and_then(|l| l.get("next"))
+        .is_some_and(|n| n.is_string())
+    {
+        Some(true)
+    } else if let (Some(cur), Some(last)) = (
+        json.get("meta").and_then(|m| m.get("current_page")).and_then(|v| v.as_u64()),
+        json.get("meta").and_then(|m| m.get("last_page")).and_then(|v| v.as_u64()),
+    ) {
+        Some(cur < last)
+    } else {
+        Some(false)
+    };
+
+    Ok(SearchResultPage {
+        items,
+        has_more,
+        account_id: "api".into(),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // High-level async operations against configured PT sites
 // ---------------------------------------------------------------------------
 
 pub async fn fetch_account(site: &PtSiteRecord, cookie: &str) -> Result<AccountInfo> {
+    if profile_uses_api_token(&site.profile) {
+        return fetch_unit3d_account(site, cookie).await;
+    }
     let profile = get_site_profile(&site.profile)
         .ok_or_else(|| anyhow!("不支持的 PT 站点 Profile: {}", site.profile))?;
     let home_html = fetch_site_html(site, cookie, profile.routes.account).await?;
@@ -1943,6 +2305,9 @@ pub async fn search_site(
     filters: &HashMap<String, String>,
     page: usize,
 ) -> Result<SearchResultPage> {
+    if profile_uses_api_token(&site.profile) {
+        return search_unit3d_site(site, cookie, query_kind, query_value, filters, page).await;
+    }
     let profile = get_site_profile(&site.profile)
         .ok_or_else(|| anyhow!("不支持的 PT 站点 Profile: {}", site.profile))?;
     if !profile.search_modes.contains(&query_kind) {
@@ -1953,12 +2318,17 @@ pub async fn search_site(
         let nexus_page = page.saturating_sub(1);
         let mut serializer = url::form_urlencoded::Serializer::new(String::new());
         serializer.append_pair("search", query_value);
-        serializer.append_pair(
-            "search_area",
-            if query_kind == "imdb" { "4" } else { "0" },
-        );
-        serializer.append_pair("search_mode", "0");
-        serializer.append_pair("page", &nexus_page.to_string());
+        if site.profile == "tbdev" {
+            serializer.append_pair("incldead", "1");
+            serializer.append_pair("page", &nexus_page.to_string());
+        } else {
+            serializer.append_pair(
+                "search_area",
+                if query_kind == "imdb" { "4" } else { "0" },
+            );
+            serializer.append_pair("search_mode", "0");
+            serializer.append_pair("page", &nexus_page.to_string());
+        }
 
         for (k, v) in filters {
             if let Some(opts) = profile.categories.get(k.as_str()) {
@@ -1980,6 +2350,13 @@ pub async fn fetch_torrent_detail(
     cookie: &str,
     torrent_id: &str,
 ) -> Result<TorrentSummary> {
+    if profile_uses_api_token(&site.profile) {
+        let path = format!("/api/torrents/{torrent_id}");
+        let json = fetch_unit3d_json(site, cookie, &path).await?;
+        let data = json.get("data").unwrap_or(&json);
+        return unit3d_parse_torrent_item(site, cookie, data)
+            .ok_or_else(|| anyhow!("UNIT3D 种子详情不存在或格式异常（id={torrent_id}）"));
+    }
     let profile = get_site_profile(&site.profile)
         .ok_or_else(|| anyhow!("不支持的 PT 站点 Profile: {}", site.profile))?;
     let path = format!("{}?id={}", profile.routes.detail, torrent_id);
@@ -1992,6 +2369,38 @@ pub async fn fetch_torrent_files(
     cookie: &str,
     torrent_id: &str,
 ) -> Result<Vec<TorrentFileEntry>> {
+    if profile_uses_api_token(&site.profile) {
+        let path = format!("/api/torrents/{torrent_id}");
+        let json = fetch_unit3d_json(site, cookie, &path).await?;
+        let attrs = json
+            .get("data")
+            .and_then(|d| d.get("attributes"))
+            .or_else(|| json.get("attributes"))
+            .unwrap_or(&json);
+        let Some(arr) = attrs.get("files").and_then(|v| v.as_array()) else {
+            bail!("该 UNIT3D 站点 API 未返回文件列表字段");
+        };
+        let mut files = Vec::new();
+        for f in arr.iter().take(10_000) {
+            let raw_name = f
+                .get("name")
+                .or_else(|| f.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let (clean, _) = safe_site_text(raw_name, cookie, 1024);
+            if clean.is_empty() {
+                continue;
+            }
+            let size_bytes = f.get("size").and_then(|v| v.as_u64());
+            files.push(TorrentFileEntry {
+                index: files.len(),
+                path: clean,
+                size_bytes,
+                size_human: size_bytes.map(format_bytes),
+            });
+        }
+        return Ok(files);
+    }
     let profile = get_site_profile(&site.profile)
         .ok_or_else(|| anyhow!("不支持的 PT 站点 Profile: {}", site.profile))?;
     if !profile.supports_file_list {
@@ -2009,6 +2418,36 @@ pub async fn download_torrent_bytes(
 ) -> Result<(Vec<u8>, TorrentMetainfo)> {
     if !site.allow_export {
         bail!("站点 {} 未开启种子导出权限，请在应用中心开启后再操作", site.id);
+    }
+    if profile_uses_api_token(&site.profile) {
+        let detail_path = format!("/api/torrents/{torrent_id}");
+        let json = fetch_unit3d_json(site, cookie, &detail_path).await?;
+        let attrs = json
+            .get("data")
+            .and_then(|d| d.get("attributes"))
+            .or_else(|| json.get("attributes"))
+            .unwrap_or(&json);
+        let download_path = if let Some(dl_url_str) = attrs.get("download_link").and_then(|v| v.as_str()) {
+            let origin_url = Url::parse(&normalize_origin(&site.origin)?)?;
+            let parsed = Url::parse(dl_url_str)
+                .or_else(|_| origin_url.join(dl_url_str))
+                .context("UNIT3D 返回的种子下载链接无效")?;
+            if parsed.origin() != origin_url.origin() {
+                bail!("已阻止跨站种子下载链接");
+            }
+            let mut p = parsed.path().to_string();
+            if let Some(q) = parsed.query() {
+                p.push('?');
+                p.push_str(q);
+            }
+            p
+        } else {
+            format!("/torrents/download/{torrent_id}")
+        };
+        let bytes = fetch_site_bytes(site, cookie, &download_path, MAX_TORRENT_BYTES, 2, 25).await?;
+        let meta = parse_torrent_metainfo(&bytes)
+            .context("UNIT3D 站点返回的响应不是有效的 BitTorrent v1 种子文件")?;
+        return Ok((bytes, meta));
     }
     let profile = get_site_profile(&site.profile)
         .ok_or_else(|| anyhow!("不支持的 PT 站点 Profile: {}", site.profile))?;

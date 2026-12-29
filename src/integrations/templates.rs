@@ -323,7 +323,7 @@ pub fn builtin_mcp_services(all_specs: &[ToolSpec], bots: &[BotProfile]) -> Vec<
         (
             "builtin-pt-sites",
             "PT 站点资源检索 MCP",
-            "支持 NexusPHP / PTHome / NovaHD / 52PT 多站点并行搜种、账号与分享率查询、只读文件清单预览，以及零 passkey 泄露直推 Transmission 下载。",
+            "支持 NexusPHP（PTHome/NovaHD/52PT）、UNIT3D（DarkPeers 等 API Token 站）与 TBDev（RetroToon 等）多站点并行搜种、账号查询、文件清单预览及零 passkey 泄露直推 Transmission。",
             "下载与 PT",
             "🌐",
             crate::tools::pt_sites::PT_SITES_TOOL_NAMES,
