@@ -1,11 +1,13 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../api/client';
 import {
+  activeBot,
   activeThreadId,
   bots,
   loadBootstrap,
   mobileLeftOpen,
   openSettings,
+  pendingRequests,
   rooms,
   selectThread,
   showCreateBot,
@@ -20,16 +22,39 @@ import { BotAvatar } from './BotAvatar';
 export function Sidebar() {
   const [search, setSearch] = useState('');
   const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [creatingRoom, setCreatingRoom] = useState(false);
   const [roomName, setRoomName] = useState('');
+  const [roomDesc, setRoomDesc] = useState('');
   const [roomLead, setRoomLead] = useState('xiaozhi');
   const [roomMode, setRoomMode] = useState<RoutingMode>('lead');
   const [roomMembers, setRoomMembers] = useState<string[]>(['xiaozhi', 'xiaowei', 'xiaozhi_fs']);
+
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!plusMenuOpen) return;
+    function onDocMouseDown(e: MouseEvent) {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setPlusMenuOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setPlusMenuOpen(false);
+    }
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [plusMenuOpen]);
 
   const allVisibleBots = bots.value.filter((b) => !b.hidden);
   const q = search.trim().toLowerCase();
 
   const chiefBot = allVisibleBots.find((b) => b.id === 'xiaozhi') || allVisibleBots[0] || null;
+  const currentTargetBot = activeBot.value || chiefBot;
   const hubRoom = rooms.value.find((r) => r.id === 'family-hub') || null;
   const customRooms = rooms.value.filter((r) => r.id !== 'family-hub');
 
@@ -55,6 +80,7 @@ export function Sidebar() {
 
   const currentThread = threads.value.find((t) => t.id === activeThreadId.value) || null;
   const activeUndoCount = undoEntries.value.filter((u) => !u.reverted).length;
+  const pendingCount = pendingRequests.value.length;
 
   async function onSelectBot(botId: string) {
     const main = threads.value.find((t) => t.kind === 'direct' && t.bot_id === botId && t.is_main);
@@ -68,6 +94,19 @@ export function Sidebar() {
     mobileLeftOpen.value = false;
   }
 
+  async function onNewThreadForCurrentBot() {
+    if (!currentTargetBot) return;
+    setPlusMenuOpen(false);
+    try {
+      const th = await api.createThread(currentTargetBot.id);
+      await loadBootstrap();
+      await selectThread(th.id);
+      mobileLeftOpen.value = false;
+    } catch (err: any) {
+      showToast(err?.message || '新建对话失败', 'error');
+    }
+  }
+
   async function onCreateRoom(e: Event) {
     e.preventDefault();
     if (!roomName.trim()) return;
@@ -79,11 +118,13 @@ export function Sidebar() {
     try {
       const res = await api.createRoom({
         name: roomName.trim(),
+        description: roomDesc.trim() || undefined,
         lead_bot_id: lead,
         routing_mode: roomMode,
         member_bot_ids: members,
       });
       setRoomName('');
+      setRoomDesc('');
       setCreatingRoom(false);
       await loadBootstrap();
       await selectThread(res.thread.id);
@@ -107,8 +148,8 @@ export function Sidebar() {
       class="w-[254px] shrink-0 h-full flex flex-col select-none"
       style={{ background: 'var(--bg-sidebar)' }}
     >
-      {/* Top Search Pill + 3 Circular Action Buttons (Pin / New Room / New Bot) */}
-      <div class="px-2.5 pt-1 pb-2 flex items-center gap-1.5">
+      {/* Top Search Pill + 3 Circular Action Buttons (Pin / Inbox / + Menu) */}
+      <div class="px-2.5 pt-1 pb-2 flex items-center gap-1.5 relative" ref={menuRef}>
         <div
           class="flex-1 min-w-0 flex items-center gap-1.5 px-2.5 h-8 rounded-full border"
           style={{
@@ -149,6 +190,7 @@ export function Sidebar() {
           )}
         </div>
 
+        {/* Pin filter button */}
         <button
           type="button"
           onClick={() => setPinnedOnly(!pinnedOnly)}
@@ -161,31 +203,101 @@ export function Sidebar() {
           </svg>
         </button>
 
+        {/* Inbox / Undo tray button */}
         <button
           type="button"
-          onClick={() => setCreatingRoom(!creatingRoom)}
-          data-active={creatingRoom ? 'true' : 'false'}
-          class="om-icon-btn w-8 h-8 shrink-0"
-          title="新建群聊协作室"
+          onClick={() => (showUndoDrawer.value = true)}
+          class="om-icon-btn w-8 h-8 shrink-0 relative"
+          title="撤销账本与待办"
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+            <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
           </svg>
+          {(pendingCount > 0 || activeUndoCount > 0) && (
+            <span
+              class="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
+              style={{ background: pendingCount > 0 ? 'var(--warn)' : 'var(--accent)' }}
+            />
+          )}
         </button>
 
+        {/* "+" Dropdown Menu Trigger */}
         <button
           type="button"
-          onClick={() => (showCreateBot.value = true)}
+          onClick={() => setPlusMenuOpen(!plusMenuOpen)}
+          data-active={plusMenuOpen ? 'true' : 'false'}
           class="om-icon-btn w-8 h-8 shrink-0"
-          title="新建自定义 Bot 角色"
+          title="新建"
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
             <path d="M12 5v14M5 12h14" />
           </svg>
         </button>
+
+        {/* "+" Dropdown Menu (existing features only) */}
+        {plusMenuOpen && (
+          <div
+            class="absolute left-2.5 right-2.5 top-full mt-1 rounded-2xl border p-1.5 shadow-2xl z-40 text-[13px]"
+            style={{
+              background: 'var(--bg-modal)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            {currentTargetBot && (
+              <>
+                <button
+                  type="button"
+                  onClick={onNewThreadForCurrentBot}
+                  class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" class="shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                    <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                    <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                  </svg>
+                  <span class="truncate">与 {currentTargetBot.name} 的新对话</span>
+                </button>
+                <div class="my-1.5 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setPlusMenuOpen(false);
+                showCreateBot.value = true;
+              }}
+              class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" class="shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                <rect x="4" y="8" width="16" height="11" rx="3" />
+                <path d="M12 4v4M9 13h.01M15 13h.01M2 13h2M20 13h2" />
+              </svg>
+              <span>新建机器人</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPlusMenuOpen(false);
+                setCreatingRoom(true);
+              }}
+              class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" class="shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                <circle cx="9" cy="7" r="3.5" />
+                <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                <path d="M16 3.13a3.5 3.5 0 0 1 0 6.75" />
+              </svg>
+              <span>添加群组聊天</span>
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Inline Create Room Popover Card */}
+      {/* Inline Create Room Card */}
       {creatingRoom && (
         <form
           onSubmit={onCreateRoom}
@@ -193,7 +305,7 @@ export function Sidebar() {
           style={{ background: 'var(--bg-card)', borderColor: 'var(--border-strong)' }}
         >
           <div class="flex items-center justify-between">
-            <span class="font-medium">新建群聊协作室</span>
+            <span class="font-medium">添加群组聊天</span>
             <button
               type="button"
               onClick={() => setCreatingRoom(false)}
@@ -212,6 +324,18 @@ export function Sidebar() {
             style={{
               background: 'var(--bg-input)',
               borderColor: 'var(--border-strong)',
+              color: 'var(--text-primary)',
+            }}
+          />
+          <input
+            type="text"
+            value={roomDesc}
+            onInput={(e) => setRoomDesc((e.target as HTMLInputElement).value)}
+            placeholder="简短说明（可选）"
+            class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px]"
+            style={{
+              background: 'var(--bg-input)',
+              borderColor: 'var(--border-subtle)',
               color: 'var(--text-primary)',
             }}
           />
@@ -265,14 +389,14 @@ export function Sidebar() {
             class="w-full py-1.5 rounded-lg font-medium cursor-pointer"
             style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
           >
-            创建群聊室
+            创建群组聊天
           </button>
         </form>
       )}
 
       {/* Scrollable Contact Rail */}
       <div class="flex-1 overflow-y-auto px-2 pb-3 space-y-1">
-        {/* Centered Chief Bot Hero (OpenMausBot Signature) */}
+        {/* Centered Chief Bot Hero */}
         {!q && chiefBot && (
           <div class="pt-2 pb-3 flex flex-col items-center">
             <button
@@ -301,7 +425,7 @@ export function Sidebar() {
           </div>
         )}
 
-        {/* Default Hub Room ("Everyone" style row) */}
+        {/* Default Hub Room */}
         {filteredHub && (
           <button
             type="button"
@@ -396,7 +520,7 @@ export function Sidebar() {
         )}
       </div>
 
-      {/* Bottom Minimal Profile & Quick Dock (OpenMausBot Footer) */}
+      {/* Bottom Minimal Profile & Quick Dock */}
       <div class="px-2.5 py-2 flex items-center justify-between gap-2 shrink-0">
         <div class="flex items-center gap-2">
           <button
@@ -450,7 +574,7 @@ export function Sidebar() {
           onClick={() => (showCreateBot.value = true)}
           class="w-7 h-7 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100 opacity-80"
           style={{ color: 'var(--text-secondary)' }}
-          title="创建新 Bot"
+          title="新建机器人"
         >
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
             <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
