@@ -65,6 +65,7 @@ impl ToolRegistry {
             Arc::new(builtin::SessionSearchTool),
             Arc::new(builtin::AskUserTool),
             Arc::new(builtin::ListBotsTool),
+            Arc::new(builtin::CreateBotTool),
             Arc::new(nas_sys::NasHealthTool),
             Arc::new(nas_sys::QpkgInspectTool),
             Arc::new(fs_steward::FsListSearchTool),
@@ -97,5 +98,13 @@ impl ToolRegistry {
         let mut list: Vec<ToolSpec> = self.tools.values().map(|t| t.spec()).collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
         list
+    }
+
+    pub fn known_tool_names() -> Vec<String> {
+        Self::with_stage1_tools()
+            .all_specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
     }
 }

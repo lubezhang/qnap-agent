@@ -1,3 +1,4 @@
+pub mod bot_ops;
 pub mod broker;
 pub mod bus;
 pub mod cjk;

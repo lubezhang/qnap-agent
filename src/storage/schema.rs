@@ -190,6 +190,31 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
     }
 
     seed_defaults(conn)?;
+
+    if current < 2 {
+        // Grant `create_bot` to builtin Chief of Staff (`xiaozhi`) on existing installations
+        if let Ok(raw_tools) = conn.query_row(
+            "SELECT allowed_tools_json FROM bots WHERE id = 'xiaozhi'",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            let mut tools: Vec<String> = serde_json::from_str(&raw_tools).unwrap_or_default();
+            if !tools.iter().any(|t| t == "create_bot") {
+                tools.push("create_bot".into());
+                let now = Utc::now().to_rfc3339();
+                conn.execute(
+                    "UPDATE bots SET allowed_tools_json = ?1, updated_at = ?2 WHERE id = 'xiaozhi'",
+                    params![serde_json::to_string(&tools)?, now],
+                )?;
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+            params![now],
+        )?;
+    }
+
     Ok(())
 }
 
@@ -213,8 +238,8 @@ fn seed_defaults(conn: &Connection) -> Result<()> {
             "小智",
             "🧭",
             "#38BDF8",
-            "日常私人助理与家庭群总协调（Chief of Staff），擅长通用问答、任务规划与偏好记录。",
-            r#"["list_bots","memory_update","session_search","ask_user"]"#,
+            "日常私人助理与家庭群总协调（Chief of Staff），擅长通用问答、任务规划、新建自定义专职角色与偏好记录。",
+            r#"["list_bots","create_bot","memory_update","session_search","ask_user"]"#,
             r#"[]"#,
             r#"[{"peer_bot_id":"xiaowei","categories":["hardware","storage","system"]},{"peer_bot_id":"xiaozhi_fs","categories":["files","storage"]}]"#,
         ),

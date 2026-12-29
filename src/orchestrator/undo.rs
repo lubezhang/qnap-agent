@@ -152,6 +152,24 @@ impl UndoManager {
                 let bot: BotProfile = serde_json::from_value(before_json.clone())
                     .context("deserialize BotProfile snapshot")?;
                 self.storage.with_core_write(|c| core_repo::upsert_bot(c, &bot))?;
+                self.bus.emit(
+                    "bot.updated",
+                    entry.thread_id.clone(),
+                    Some(bot.id.clone()),
+                    serde_json::to_value(&bot).unwrap_or_else(|_| json!({})),
+                );
+            }
+            UndoAction::BotCreate { bot_id, bot_name } => {
+                self.storage.with_core_write(|c| core_repo::delete_bot(c, bot_id))?;
+                self.bus.emit(
+                    "bot.deleted",
+                    entry.thread_id.clone(),
+                    Some(bot_id.clone()),
+                    json!({
+                        "bot_id": bot_id,
+                        "bot_name": bot_name,
+                    }),
+                );
             }
         }
 

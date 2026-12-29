@@ -358,6 +358,10 @@ pub enum UndoAction {
         bot_id: String,
         before_json: Value,
     },
+    BotCreate {
+        bot_id: String,
+        bot_name: String,
+    },
     FsMove {
         src: String,
         dst: String,

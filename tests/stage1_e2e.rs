@@ -65,6 +65,27 @@ impl LlmGateway for MockLlmGateway {
             return Ok(());
         }
 
+        // 2b. Trigger create_bot when prompted with CREATE_BOT_TEST
+        if last_user.contains("CREATE_BOT_TEST:") && !has_tool_result {
+            let name = last_user.split("CREATE_BOT_TEST:").nth(1).unwrap().trim();
+            let _ = tx
+                .send(LlmStreamDelta::ToolCall(LlmToolCall {
+                    id: "call_create_bot_1".into(),
+                    name: "create_bot".into(),
+                    arguments: json!({
+                        "name": name,
+                        "emoji": "📚",
+                        "color": "#EC4899",
+                        "role_summary": "家庭英语与双语阅读陪练助手",
+                        "soul_md": "# 📚 英语陪练\n\n耐心温柔的双语学习伙伴。",
+                        "join_rooms": ["family-hub"],
+                    }),
+                }))
+                .await;
+            let _ = tx.send(LlmStreamDelta::Done { finish_reason: "tool_calls".into() }).await;
+            return Ok(());
+        }
+
         // 3. Slow reply for mid-turn `steer` test
         if last_user.contains("SLOW_STEER") {
             let _ = tx.send(LlmStreamDelta::Reasoning("正在思考...".into())).await;
@@ -461,4 +482,348 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(conflict["currentHash"].as_str().unwrap(), orig_hash);
     assert!(conflict["currentText"].is_string());
+}
+
+#[tokio::test]
+async fn agent_and_rest_create_bot_with_undo_approval_and_guardrails() {
+    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let tmp = tempfile::tempdir_in(&base).unwrap();
+    let data_dir = tmp.path().join("agent-data");
+    let share_dir = tmp.path().join("share-media");
+    std::fs::create_dir_all(&share_dir).unwrap();
+
+    let cfg = AppConfig::new(data_dir.clone(), "127.0.0.1".into(), 8630).unwrap();
+    let handles = compose_app(cfg.clone(), Some(Arc::new(MockLlmGateway))).unwrap();
+    let state = handles.state.clone();
+    let pairing_code = handles.pairing_code.expect("initial pairing code must exist");
+    let app = build_router(state.clone());
+
+    let (st, pair_res) = req_json(
+        &app,
+        Method::POST,
+        "/api/auth/pair",
+        None,
+        Some(json!({ "pairing_code": pairing_code, "password": "MyAdminPassword123" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = pair_res["token"].as_str().unwrap().to_string();
+
+    // Register a mock provider
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        "/api/settings/providers",
+        Some(&token),
+        Some(json!({
+            "id": "prov-mock",
+            "name": "MockProvider",
+            "kind": "openai_compat",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "default_model": "mock-model",
+            "api_key": "sk-mock-secret",
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Register global allowed root
+    let share_str = share_dir.to_string_lossy().to_string();
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        "/api/settings/roots",
+        Some(&token),
+        Some(json!({ "roots": [share_str] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Agent (`xiaozhi`) creates a bot under default `Full Access + Undo` mode
+    let mut sse_rx = state.bus.subscribe();
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/threads/thread-main-xiaozhi/turns",
+        Some(&token),
+        Some(json!({ "content": "CREATE_BOT_TEST:小译" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Wait for `bot.created` SSE event
+    let mut saw_created_event = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_millis(200), sse_rx.recv()).await {
+            if ev.event_type == "bot.created" && ev.payload["bot"]["name"] == "小译" {
+                saw_created_event = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_created_event, "must emit bot.created SSE event");
+
+    // Verify bot, SOUL.md, main thread, room membership, and Undo entry
+    let (st, bots_val) = req_json(&app, Method::GET, "/api/bots", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let created = bots_val
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["name"] == "小译")
+        .expect("小译 bot must exist")
+        .clone();
+    let created_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["emoji"], "📚");
+    assert_eq!(created["color"], "#EC4899");
+
+    let (st, soul_view) = req_json(
+        &app,
+        Method::GET,
+        &format!("/api/bots/{created_id}/memory/file?path=SOUL.md"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(soul_view["content"].as_str().unwrap().contains("英语陪练"));
+
+    let (st, rooms_val) = req_json(&app, Method::GET, "/api/rooms", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let hub = rooms_val
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "family-hub")
+        .unwrap();
+    assert!(
+        hub["member_bot_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str() == Some(created_id.as_str())),
+        "new bot must join family-hub when requested"
+    );
+
+    // Revert the creation via UndoLedger -> bot, main thread & room membership cleanly removed
+    let (st, undo_list) = req_json(&app, Method::GET, "/api/undo", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let undo_entry = undo_list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["action"]["type"] == "bot_create" && u["action"]["bot_id"] == created_id)
+        .expect("bot_create undo entry must be recorded");
+    let undo_id = undo_entry["id"].as_str().unwrap().to_string();
+
+    let (st, reverted) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/undo/{undo_id}/revert"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reverted["reverted"], true);
+
+    let bot_after_undo = state
+        .storage
+        .with_core_read(|c| core_repo::get_bot(c, &created_id))
+        .unwrap();
+    assert!(bot_after_undo.is_none(), "bot must be deleted after Undo revert");
+    let thread_after_undo = state
+        .storage
+        .with_core_read(|c| core_repo::get_thread(c, &format!("thread-main-{created_id}")))
+        .unwrap();
+    assert!(thread_after_undo.is_none(), "main thread must be cleaned up on Undo revert");
+
+    // 2. Security guardrails: InfoOnly blocks create_bot; recursive create_bot grant blocked; non-whitelisted root blocked
+    let xiaozhi = state
+        .storage
+        .with_core_read(|c| core_repo::get_bot(c, "xiaozhi"))
+        .unwrap()
+        .unwrap();
+    assert!(xiaozhi.allowed_tools.iter().any(|t| t == "create_bot"));
+
+    let info_ctx = ToolContext {
+        cfg: cfg.clone(),
+        storage: Arc::clone(&state.storage),
+        vault: Arc::clone(&state.vault),
+        memory: Arc::clone(&state.memory),
+        broker: Arc::clone(&state.broker),
+        undo: Arc::clone(&state.undo),
+        bus: Arc::clone(&state.bus),
+        bot: xiaozhi.clone(),
+        thread_id: "thread-main-xiaozhi".into(),
+        assignment_id: "a-guard-1".into(),
+        authority: Authority::InfoOnly,
+    };
+    let res_info = state
+        .runtime
+        .execute_tool_guarded(
+            &info_ctx,
+            ApprovalMode::Full,
+            &LlmToolCall {
+                id: "c-info".into(),
+                name: "create_bot".into(),
+                arguments: json!({ "name": "恶意助手" }),
+            },
+            &mut TurnEvidence::default(),
+        )
+        .await;
+    assert!(res_info.is_err(), "InfoOnly authority MUST block create_bot");
+
+    let owner_ctx = ToolContext {
+        cfg: cfg.clone(),
+        storage: Arc::clone(&state.storage),
+        vault: Arc::clone(&state.vault),
+        memory: Arc::clone(&state.memory),
+        broker: Arc::clone(&state.broker),
+        undo: Arc::clone(&state.undo),
+        bus: Arc::clone(&state.bus),
+        bot: xiaozhi.clone(),
+        thread_id: "thread-main-xiaozhi".into(),
+        assignment_id: "a-guard-2".into(),
+        authority: Authority::Owner,
+    };
+    let res_recursive = state
+        .runtime
+        .execute_tool_guarded(
+            &owner_ctx,
+            ApprovalMode::Full,
+            &LlmToolCall {
+                id: "c-rec".into(),
+                name: "create_bot".into(),
+                arguments: json!({
+                    "name": "子协调官",
+                    "allowed_tools": ["create_bot", "list_bots"]
+                }),
+            },
+            &mut TurnEvidence::default(),
+        )
+        .await;
+    assert!(res_recursive.is_err(), "Agent MUST NOT recursively grant create_bot");
+
+    let res_bad_root = state
+        .runtime
+        .execute_tool_guarded(
+            &owner_ctx,
+            ApprovalMode::Full,
+            &LlmToolCall {
+                id: "c-root".into(),
+                name: "create_bot".into(),
+                arguments: json!({
+                    "name": "越权助手",
+                    "allowed_roots": ["/etc"]
+                }),
+            },
+            &mut TurnEvidence::default(),
+        )
+        .await;
+    assert!(res_bad_root.is_err(), "Agent MUST NOT assign non-whitelisted root");
+
+    // 3. Under `Ask` mode, Agent `create_bot` opens an Approval card instead of auto-executing
+    let (st, _) = req_json(
+        &app,
+        Method::PATCH,
+        "/api/bots/xiaozhi",
+        Some(&token),
+        Some(json!({ "approval_mode": "ask" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/threads/thread-main-xiaozhi/turns",
+        Some(&token),
+        Some(json!({ "content": "CREATE_BOT_TEST:审批测试官" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut pending_id = None;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let pending = state.broker.list_pending();
+        if let Some(p) = pending.into_iter().find(|r| r.tool_name.as_deref() == Some("create_bot")) {
+            pending_id = Some(p.req_id);
+            break;
+        }
+    }
+    let req_id = pending_id.expect("Ask mode MUST open approval card for create_bot");
+
+    // Deny approval -> bot MUST NOT be created
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/requests/{req_id}/respond"),
+        Some(&token),
+        Some(json!({ "decision": "deny" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let (st, bots_val) = req_json(&app, Method::GET, "/api/bots", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !bots_val.as_array().unwrap().iter().any(|b| b["name"] == "审批测试官"),
+        "denied create_bot must not create bot"
+    );
+
+    // 4. REST POST /api/bots validation & duplicate name rejection + DELETE cascade
+    let (st, rest_created) = req_json(
+        &app,
+        Method::POST,
+        "/api/bots",
+        Some(&token),
+        Some(json!({
+            "name": "家庭账房",
+            "emoji": "💰",
+            "color": "#10B981",
+            "role_summary": "家庭开销与预算统计",
+            "allowed_roots": [share_str],
+            "join_room_ids": ["family-hub"],
+            "pinned": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rest_bot_id = rest_created["bot"]["id"].as_str().unwrap().to_string();
+
+    // Duplicate name rejected with 400
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/bots",
+        Some(&token),
+        Some(json!({ "name": "家庭账房" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Deleting custom bot removes its main thread & room membership cleanly
+    let (st, del_res) = req_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/bots/{rest_bot_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_res["deleted"], true);
+    assert!(
+        state
+            .storage
+            .with_core_read(|c| core_repo::get_thread(c, &format!("thread-main-{rest_bot_id}")))
+            .unwrap()
+            .is_none()
+    );
 }

@@ -1,0 +1,353 @@
+//! Shared Bot provisioning service used by both REST (`POST /api/bots`) and
+//! the Agent built-in `create_bot` tool so validation, Safety Floor checks,
+//! SOUL.md threat scanning, UndoLedger recording, and SSE broadcasting stay
+//! strictly consistent.
+
+use crate::contracts::{ApprovalMode, BotProfile, MemoryGrant, Thread, ThreadKind, UndoAction};
+use crate::orchestrator::bus::EventBus;
+use crate::orchestrator::memory_layers::MemoryLayers;
+use crate::orchestrator::undo::UndoManager;
+use crate::storage::{Storage, core_repo};
+use chrono::Utc;
+use serde_json::json;
+use std::collections::HashSet;
+use std::sync::Arc;
+use thiserror::Error;
+use uuid::Uuid;
+
+pub const DEFAULT_BOT_TOOLS: &[&str] = &[
+    "memory_update",
+    "session_search",
+    "ask_user",
+    "list_bots",
+];
+
+#[derive(Debug, Error)]
+pub enum BotCreateError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum CreateBotActor {
+    Owner,
+    Agent { bot_id: String, thread_id: String },
+}
+
+impl CreateBotActor {
+    fn is_agent(&self) -> bool {
+        matches!(self, Self::Agent { .. })
+    }
+
+    fn audit_actor(&self) -> &str {
+        match self {
+            Self::Owner => "owner",
+            Self::Agent { bot_id, .. } => bot_id.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateBotParams {
+    pub name: String,
+    pub emoji: Option<String>,
+    pub color: Option<String>,
+    pub role_summary: Option<String>,
+    pub soul_md: Option<String>,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub approval_mode: Option<ApprovalMode>,
+    pub allowed_tools: Vec<String>,
+    pub allowed_roots: Vec<String>,
+    pub memory_grants: Vec<MemoryGrant>,
+    pub pinned: bool,
+    pub join_room_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedBotOutcome {
+    pub bot: BotProfile,
+    pub main_thread: Thread,
+    pub joined_rooms: Vec<String>,
+    pub undo_id: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_bot_flow(
+    storage: &Arc<Storage>,
+    memory: &Arc<MemoryLayers>,
+    undo: &Arc<UndoManager>,
+    bus: &Arc<EventBus>,
+    valid_tools: &[String],
+    actor: CreateBotActor,
+    params: CreateBotParams,
+) -> Result<CreatedBotOutcome, BotCreateError> {
+    let name = params.name.trim().to_string();
+    if name.is_empty() {
+        return Err(BotCreateError::BadRequest("角色名称不能为空".into()));
+    }
+    if name.chars().count() > 32 {
+        return Err(BotCreateError::BadRequest("角色名称不能超过 32 个字符".into()));
+    }
+
+    // Check duplicate active name (prevents ambiguous @mention routing)
+    let existing_bots = storage
+        .with_core_read(core_repo::list_bots)
+        .map_err(|e| BotCreateError::Internal(e.to_string()))?;
+    if existing_bots
+        .iter()
+        .any(|b| !b.hidden && b.name.trim().eq_ignore_ascii_case(&name))
+    {
+        return Err(BotCreateError::BadRequest(format!(
+            "角色名称「{name}」已存在，请换一个名称"
+        )));
+    }
+
+    // Normalize optional presentation fields
+    let emoji = params
+        .emoji
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("🤖")
+        .chars()
+        .take(4)
+        .collect::<String>();
+
+    let color = match params
+        .color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) if is_valid_hex_color(raw) => raw.to_string(),
+        Some(raw) => {
+            return Err(BotCreateError::BadRequest(format!(
+                "主题色 `{raw}` 格式无效，请使用 #RRGGBB 十六进制色值"
+            )));
+        }
+        None => "#818CF8".to_string(),
+    };
+
+    let role_summary = params
+        .role_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("自定义家庭助理角色")
+        .to_string();
+
+    // Validate provider_id if explicitly specified
+    let provider_id = params
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let Some(ref pid) = provider_id {
+        let providers = storage
+            .with_core_read(core_repo::list_providers)
+            .map_err(|e| BotCreateError::Internal(e.to_string()))?;
+        if !providers.iter().any(|p| &p.id == pid) {
+            return Err(BotCreateError::BadRequest(format!(
+                "未找到指定的模型服务商 `{pid}`"
+            )));
+        }
+    }
+
+    let model = params
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    // Validate allowed_roots must be a subset of global allowed_roots
+    let global_roots = storage
+        .with_core_read(core_repo::get_allowed_roots)
+        .unwrap_or_default();
+    let allowed_roots = dedup_preserve(params.allowed_roots);
+    for r in &allowed_roots {
+        if !global_roots.contains(r) {
+            return Err(BotCreateError::Forbidden(format!(
+                "目录 `{r}` 不在全局白名单共享目录中"
+            )));
+        }
+    }
+
+    // Validate allowed_tools against registry & prevent recursive bot spawning from agents
+    let requested_tools = dedup_preserve(params.allowed_tools);
+    let allowed_tools = if requested_tools.is_empty() {
+        DEFAULT_BOT_TOOLS.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        for t in &requested_tools {
+            if !valid_tools.iter().any(|v| v == t) {
+                return Err(BotCreateError::BadRequest(format!(
+                    "未知工具 `{t}`，可用工具：{}",
+                    valid_tools.join(", ")
+                )));
+            }
+            if actor.is_agent() && t == "create_bot" {
+                return Err(BotCreateError::Forbidden(
+                    "安全策略禁止由 Agent 递归授予新角色 `create_bot` 权限".into(),
+                ));
+            }
+        }
+        requested_tools
+    };
+
+    // Validate target rooms to join
+    let join_room_ids = dedup_preserve(params.join_room_ids);
+    if !join_room_ids.is_empty() {
+        let rooms = storage
+            .with_core_read(core_repo::list_rooms)
+            .map_err(|e| BotCreateError::Internal(e.to_string()))?;
+        for rid in &join_room_ids {
+            if !rooms.iter().any(|r| &r.id == rid) {
+                return Err(BotCreateError::BadRequest(format!(
+                    "未找到指定群聊室 `{rid}`"
+                )));
+            }
+        }
+    }
+
+    let id = format!("bot-{}", &Uuid::now_v7().to_string()[..8]);
+    let now = Utc::now();
+    let bot = BotProfile {
+        id: id.clone(),
+        name: name.clone(),
+        emoji: emoji.clone(),
+        color,
+        role_summary: role_summary.clone(),
+        provider_id,
+        model,
+        approval_mode: params.approval_mode.unwrap_or(ApprovalMode::Full),
+        allowed_tools,
+        allowed_roots,
+        memory_grants: params.memory_grants,
+        pinned: params.pinned,
+        hidden: false,
+        builtin: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let main_thread = Thread {
+        id: format!("thread-main-{id}"),
+        kind: ThreadKind::Direct,
+        bot_id: Some(id.clone()),
+        room_id: None,
+        title: format!("与{}的主会话", bot.name),
+        is_main: true,
+        pinned: true,
+        archived: false,
+        provider_override: None,
+        model_override: None,
+        approval_override: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let soul_content = match params
+        .soul_md
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => format!("{custom}\n"),
+        None => format!(
+            "# {emoji} {name}\n\n你是 QnapAgent 家庭中枢的专职角色「{name}」。\n- 职责：{role_summary}\n- 风格：使用简体中文，清晰克制、先给结论再展开细节。\n- 原则：严格遵守安全底线与透明记忆规则，不确定时先使用 `ask_user` 向主人确认。\n"
+        ),
+    };
+
+    // Provision workspace and run SOUL.md through threat scanner + vault redaction
+    memory
+        .ensure_bot_workspace(&id, None)
+        .map_err(|e| BotCreateError::Internal(e.to_string()))?;
+    if let Err(e) = memory.write_bot_file(&id, "SOUL.md", &soul_content, None, "bot_create") {
+        let _ = std::fs::remove_dir_all(memory.bot_workspace_path(&id));
+        return Err(BotCreateError::BadRequest(format!(
+            "人设 SOUL.md 未通过安全检查：{e}"
+        )));
+    }
+
+    let audit_actor = actor.audit_actor().to_string();
+    let audit_detail = format!(
+        "{} {} (tools={}, roots={}, rooms={})",
+        bot.emoji,
+        bot.name,
+        bot.allowed_tools.len(),
+        bot.allowed_roots.len(),
+        join_room_ids.len()
+    );
+    storage
+        .with_core_write(|c| {
+            core_repo::upsert_bot(c, &bot)?;
+            core_repo::upsert_thread(c, &main_thread)?;
+            for rid in &join_room_ids {
+                core_repo::add_room_member(c, rid, &bot.id)?;
+            }
+            core_repo::append_audit(c, &audit_actor, "bot.create", &bot.id, "ok", &audit_detail)?;
+            Ok(())
+        })
+        .map_err(|e| BotCreateError::Internal(e.to_string()))?;
+
+    let (undo_thread_id, undo_bot_id) = match &actor {
+        CreateBotActor::Owner => (None, bot.id.clone()),
+        CreateBotActor::Agent { bot_id, thread_id } => (Some(thread_id.clone()), bot_id.clone()),
+    };
+
+    let undo_entry = undo
+        .record(
+            undo_thread_id.clone(),
+            &undo_bot_id,
+            &format!("创建角色：{} {}", bot.emoji, bot.name),
+            UndoAction::BotCreate {
+                bot_id: bot.id.clone(),
+                bot_name: bot.name.clone(),
+            },
+        )
+        .map_err(|e| BotCreateError::Internal(e.to_string()))?;
+
+    bus.emit(
+        "bot.created",
+        undo_thread_id,
+        Some(bot.id.clone()),
+        json!({
+            "bot": bot,
+            "main_thread": main_thread,
+            "joined_rooms": join_room_ids,
+            "created_by": audit_actor,
+        }),
+    );
+
+    Ok(CreatedBotOutcome {
+        bot,
+        main_thread,
+        joined_rooms: join_room_ids,
+        undo_id: undo_entry.id,
+    })
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 7
+        && bytes[0] == b'#'
+        && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+fn dedup_preserve(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let trimmed = item.trim().to_string();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            out.push(trimmed);
+        }
+    }
+    out
+}

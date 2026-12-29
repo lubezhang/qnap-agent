@@ -1,7 +1,8 @@
 use crate::contracts::{
-    ApprovalMode, BotProfile, MemoryGrant, ProviderRecord, RequestResponseInput, Room, RoutingMode,
-    Thread, ThreadKind, UndoAction, UpsertProviderInput,
+    ApprovalMode, MemoryGrant, ProviderRecord, RequestResponseInput, Room, RoutingMode, Thread,
+    ThreadKind, UndoAction, UpsertProviderInput,
 };
+use crate::orchestrator::bot_ops::{self, BotCreateError, CreateBotActor, CreateBotParams};
 use crate::orchestrator::bus::ReplayOutcome;
 use crate::orchestrator::memory_layers::MemoryError;
 use crate::orchestrator::runtime::SubmitError;
@@ -505,93 +506,58 @@ pub struct CreateBotInput {
     pub memory_grants: Vec<MemoryGrant>,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub join_room_ids: Vec<String>,
 }
 
 pub async fn create_bot(
     State(state): State<AppState>,
     Json(input): Json<CreateBotInput>,
 ) -> Response {
-    if input.name.trim().is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "角色名称不能为空");
-    }
+    let valid_tools: Vec<String> = state
+        .tools
+        .all_specs()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
 
-    // Validate bot allowed_roots must be subset of global allowed_roots
-    let global_roots = state
-        .storage
-        .with_core_read(core_repo::get_allowed_roots)
-        .unwrap_or_default();
-    for r in &input.allowed_roots {
-        if !global_roots.contains(r) {
-            return json_err(
-                StatusCode::FORBIDDEN,
-                format!("目录 `{r}` 不在全局白名单共享目录中"),
-            );
-        }
-    }
-
-    let id = format!("bot-{}", &Uuid::now_v7().to_string()[..8]);
-    let now = Utc::now();
-    let bot = BotProfile {
-        id: id.clone(),
-        name: input.name.trim().to_string(),
-        emoji: input.emoji.unwrap_or_else(|| "🤖".into()),
-        color: input.color.unwrap_or_else(|| "#818CF8".into()),
-        role_summary: input.role_summary.unwrap_or_else(|| "自定义家庭助理角色".into()),
-        provider_id: input.provider_id,
-        model: input.model,
-        approval_mode: input.approval_mode.unwrap_or(ApprovalMode::Full),
-        allowed_tools: if input.allowed_tools.is_empty() {
-            vec![
-                "memory_update".into(),
-                "session_search".into(),
-                "ask_user".into(),
-                "list_bots".into(),
-            ]
-        } else {
-            input.allowed_tools
+    match bot_ops::create_bot_flow(
+        &state.storage,
+        &state.memory,
+        &state.undo,
+        &state.bus,
+        &valid_tools,
+        CreateBotActor::Owner,
+        CreateBotParams {
+            name: input.name,
+            emoji: input.emoji,
+            color: input.color,
+            role_summary: input.role_summary,
+            soul_md: input.soul_md,
+            provider_id: input.provider_id,
+            model: input.model,
+            approval_mode: input.approval_mode,
+            allowed_tools: input.allowed_tools,
+            allowed_roots: input.allowed_roots,
+            memory_grants: input.memory_grants,
+            pinned: input.pinned,
+            join_room_ids: input.join_room_ids,
         },
-        allowed_roots: input.allowed_roots,
-        memory_grants: input.memory_grants,
-        pinned: input.pinned,
-        hidden: false,
-        builtin: false,
-        created_at: now,
-        updated_at: now,
-    };
-
-    let main_thread = Thread {
-        id: format!("thread-main-{id}"),
-        kind: ThreadKind::Direct,
-        bot_id: Some(id.clone()),
-        room_id: None,
-        title: format!("与{}的主会话", bot.name),
-        is_main: true,
-        pinned: true,
-        archived: false,
-        provider_override: None,
-        model_override: None,
-        approval_override: None,
-        created_at: now,
-        updated_at: now,
-    };
-
-    if let Err(e) = state
-        .memory
-        .ensure_bot_workspace(&id, input.soul_md.as_deref())
-    {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    ) {
+        Ok(outcome) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "bot": outcome.bot,
+                "main_thread": outcome.main_thread,
+                "joined_rooms": outcome.joined_rooms,
+                "undo_id": outcome.undo_id,
+            })),
+        )
+            .into_response(),
+        Err(BotCreateError::BadRequest(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
+        Err(BotCreateError::Forbidden(msg)) => json_err(StatusCode::FORBIDDEN, msg),
+        Err(BotCreateError::Internal(msg)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, msg),
     }
-
-    if let Err(e) = state.storage.with_core_write(|c| {
-        core_repo::upsert_bot(c, &bot)?;
-        core_repo::upsert_thread(c, &main_thread)?;
-        core_repo::append_audit(c, "owner", "bot.create", &bot.id, "ok", &bot.name)?;
-        Ok(())
-    }) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-
-    (StatusCode::CREATED, Json(json!({ "bot": bot, "main_thread": main_thread }))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -692,6 +658,13 @@ pub async fn patch_bot(
         },
     );
 
+    state.bus.emit(
+        "bot.updated",
+        None,
+        Some(bot.id.clone()),
+        serde_json::to_value(&bot).unwrap_or(Value::Null),
+    );
+
     Json(bot).into_response()
 }
 
@@ -699,8 +672,24 @@ pub async fn delete_bot(
     State(state): State<AppState>,
     AxumPath(bot_id): AxumPath<String>,
 ) -> Response {
-    match state.storage.with_core_write(|c| core_repo::delete_bot(c, &bot_id)) {
-        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+    match state.storage.with_core_write(|c| {
+        let deleted = core_repo::delete_bot(c, &bot_id)?;
+        if deleted {
+            core_repo::append_audit(c, "owner", "bot.delete", &bot_id, "ok", &bot_id)?;
+        }
+        Ok(deleted)
+    }) {
+        Ok(deleted) => {
+            if deleted {
+                state.bus.emit(
+                    "bot.deleted",
+                    None,
+                    Some(bot_id.clone()),
+                    json!({ "bot_id": bot_id }),
+                );
+            }
+            Json(json!({ "deleted": deleted })).into_response()
+        }
         Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

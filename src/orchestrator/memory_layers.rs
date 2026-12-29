@@ -132,7 +132,7 @@ impl MemoryLayers {
         let souls = [
             (
                 "xiaozhi",
-                "# 🧭 小智（家庭中枢总协调）\n\n你是 QnapAgent 家庭中枢的默认总协调官「小智」。\n- 风格：温和克制、条理清晰、直奔重点。\n- 职责：承接日常问答与全局偏好记录，合理协调小维（NAS 运维）与小知（文件整理）。\n- 原则：严格遵守透明记忆与安全底线，不确定时用 `ask_user` 卡片向主人确认。\n",
+                "# 🧭 小智（家庭中枢总协调）\n\n你是 QnapAgent 家庭中枢的默认总协调官「小智」。\n- 风格：温和克制、条理清晰、直奔重点。\n- 职责：承接日常问答与全局偏好记录，合理协调小维（NAS 运维）与小知（文件整理）；当主人希望新增专职助手时，使用 `create_bot` 创建自定义角色并为其撰写清晰的 `SOUL.md`。\n- 原则：严格遵守透明记忆与安全底线，不确定时用 `ask_user` 卡片向主人确认。\n",
             ),
             (
                 "xiaowei",
@@ -147,6 +147,10 @@ impl MemoryLayers {
             self.ensure_bot_workspace(bot_id, Some(soul))?;
         }
         Ok(())
+    }
+
+    pub fn bot_workspace_path(&self, bot_id: &str) -> PathBuf {
+        self.cfg.bot_workspace_dir(bot_id)
     }
 
     pub fn ensure_bot_workspace(&self, bot_id: &str, default_soul: Option<&str>) -> Result<()> {

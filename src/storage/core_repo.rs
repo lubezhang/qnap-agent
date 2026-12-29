@@ -233,8 +233,37 @@ pub fn delete_bot(conn: &Connection, id: &str) -> Result<bool> {
     if bot.builtin {
         bail!("内置角色不可删除，可选择隐藏");
     }
+    let lead_room: Option<String> = conn
+        .query_row(
+            "SELECT name FROM rooms WHERE lead_bot_id = ?1 LIMIT 1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(room_name) = lead_room {
+        bail!("角色「{}」当前是群聊室「{}」的主管，请先更换主管后再删除", bot.name, room_name);
+    }
+    conn.execute("DELETE FROM room_members WHERE bot_id = ?1", params![id])?;
+    conn.execute(
+        "DELETE FROM threads WHERE kind = 'direct' AND bot_id = ?1",
+        params![id],
+    )?;
     let n = conn.execute("DELETE FROM bots WHERE id = ?1", params![id])?;
     Ok(n > 0)
+}
+
+pub fn add_room_member(conn: &Connection, room_id: &str, bot_id: &str) -> Result<bool> {
+    let exists: Option<String> = conn
+        .query_row("SELECT id FROM rooms WHERE id = ?1", params![room_id], |r| r.get(0))
+        .optional()?;
+    if exists.is_none() {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO room_members (room_id, bot_id) VALUES (?1, ?2)",
+        params![room_id, bot_id],
+    )?;
+    Ok(true)
 }
 
 // --- Rooms ---

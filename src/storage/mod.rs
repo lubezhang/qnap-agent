@@ -240,6 +240,35 @@ mod tests {
     }
 
     #[test]
+    fn schema_v2_migration_grants_create_bot_to_existing_xiaozhi() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AppConfig::new(dir.path().to_path_buf(), "127.0.0.1".into(), 8630).unwrap();
+
+        let st = Storage::open(&cfg).unwrap();
+        // Simulate an older v1 database where xiaozhi did not have `create_bot`
+        st.with_core_write(|c| {
+            c.execute("DELETE FROM schema_migrations WHERE version >= 2", [])?;
+            c.execute(
+                "UPDATE bots SET allowed_tools_json = '[\"list_bots\",\"memory_update\",\"session_search\",\"ask_user\"]' WHERE id = 'xiaozhi'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(st);
+
+        let st2 = Storage::open(&cfg).unwrap();
+        let xiaozhi = st2
+            .with_core_read(|c| core_repo::get_bot(c, "xiaozhi"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            xiaozhi.allowed_tools.iter().any(|t| t == "create_bot"),
+            "schema v2 migration must append create_bot to xiaozhi"
+        );
+    }
+
+    #[test]
     fn audit_hash_chain_detects_tampering() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = AppConfig::new(dir.path().to_path_buf(), "127.0.0.1".into(), 8630).unwrap();
