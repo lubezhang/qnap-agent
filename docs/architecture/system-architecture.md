@@ -535,7 +535,7 @@ sequenceDiagram
 ### 11.2 GitHub Actions 全自动构建流水线（沿用 `qnap-media-hub`）
 
 - **Runner**：原生 **`ubuntu-24.04-arm`**（免 QEMU 模拟耗时）。
-- **版本联动策略**：版本号严格采用标准三段式 `x.y.z`（`<= 10` 字符适配 QDK 尾标限制），由流水线统一解析（`workflow_dispatch` 手动入参 > `vx.y.z` Git Tag > `Cargo.toml` 主次版本拼接 `MAJOR.MINOR.<run_number>`），同时通过 `QNAP_AGENT_BUILD_VERSION`（`build.rs`）编译进 Rust 二进制并动态覆写打包暂存区 `qpkg.cfg` 的 `QPKG_VER`；推 `vx.y.z` Tag 时自动发布 GitHub Release 并附带 `.qpkg` 与 `SHA256SUMS.txt`。
+- **版本联动策略**：版本号严格采用标准三段式 `x.y.z`（`<= 10` 字符适配 QDK 尾标限制），由 `.github/scripts/resolve-version.sh` 统一解析（`workflow_dispatch` 手动入参 > `vx.y.z` Git Tag > 基于最新 `vx.y.z` Tag 按 Conventional Commits 语义递增：`feat` 升第二段 `x.(y+1).0`、`fix`/维护提交升第三段 `x.y.(z+1)`、`BREAKING CHANGE` 升第一段 `(x+1).0.0`），同时通过 `QNAP_AGENT_BUILD_VERSION`（`build.rs`）编译进 Rust 二进制并动态覆写打包暂存区 `qpkg.cfg` 的 `QPKG_VER`；推送 `main` 或 `vx.y.z` Tag 时自动发布 GitHub Release 并附带 `.qpkg` 与 `SHA256SUMS.txt`。
 - **4 阶段流水线**：
   1. `verify`：前端 TS 检查与构建 + `sh -n QnapAgent.sh package_routines` + `cargo test --lib`；
   2. `build-web`：`node:22-alpine` + `pnpm build` 输出 `web/dist/`；

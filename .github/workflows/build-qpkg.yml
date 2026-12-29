@@ -8,9 +8,19 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Optional version override in strict 3-part x.y.z format (e.g. 0.1.1 or v0.2.0)"
+        description: "Optional exact version override in strict 3-part x.y.z format (e.g. 0.2.0)"
         required: false
         type: string
+      bump:
+        description: "Semantic bump segment when version is omitted (auto: feat->minor, fix->patch)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - minor
+          - patch
+          - major
 
 permissions:
   contents: write
@@ -34,6 +44,7 @@ jobs:
           sh -n .github/qpkg/shared/QnapAgent.sh
           sh -n .github/qpkg/package_routines
           sh -n .github/qpkg/pack-qpkg.sh
+          sh -n .github/scripts/resolve-version.sh
 
       - name: Setup Node 22 & pnpm
         uses: actions/setup-node@v4
@@ -79,32 +90,18 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Resolve unified plugin version (strict 3-part x.y.z)
         id: ver
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_BUMP: ${{ github.event.inputs.bump || 'auto' }}
         run: |
           set -euo pipefail
-          if [ -n "${INPUT_VERSION}" ]; then
-            VER="${INPUT_VERSION#v}"
-          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            VER="${GITHUB_REF_NAME#v}"
-          else
-            BASE="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-            MAJOR_MINOR="$(echo "$BASE" | awk -F. '{print $1 "." $2}')"
-            VER="${MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
-          fi
-
-          if ! echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "ERROR: Version must follow strict 3-part semver x.y.z, got: $VER"
-            exit 1
-          fi
-          if [ "${#VER}" -gt 10 ]; then
-            echo "ERROR: QPKG_VER exceeds QDK 10-char footer limit: $VER (${#VER} chars)"
-            exit 1
-          fi
-
+          VER="$(sh .github/scripts/resolve-version.sh)"
           echo "Resolved unified version: $VER"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 

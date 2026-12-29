@@ -47,10 +47,10 @@
 - **本地研发与打包速查**：
   - 本地启动：`pnpm --dir web build && cargo run -- --data-dir ./data --port 8630`
   - **版本号与 GitHub Actions 联动规则**（严格三段式 `x.y.z`，杜绝多处手动同步漂移）：
-    - 流水线 `.github/workflows/build-qpkg.yml` 自动解析唯一三段式版本号（强校验 `^[0-9]+\.[0-9]+\.[0-9]+$` 且 `<= 10` 字符）并同时注入 Rust 编译期（`QNAP_AGENT_BUILD_VERSION` → `build.rs` → `APP_VERSION`，覆盖 `/health`、`/api/bootstrap`、Web 侧边栏、`--version` 与 `User-Agent`）以及暂存 `qpkg.cfg` 的 `QPKG_VER`：
+    - 流水线 `.github/workflows/build-qpkg.yml` 通过 `.github/scripts/resolve-version.sh` 自动解析唯一三段式版本号（强校验 `^[0-9]+\.[0-9]+\.[0-9]+$` 且 `<= 10` 字符）并同时注入 Rust 编译期（`QNAP_AGENT_BUILD_VERSION` → `build.rs` → `APP_VERSION`，覆盖 `/health`、`/api/bootstrap`、Web 侧边栏、`--version` 与 `User-Agent`）以及暂存 `qpkg.cfg` 的 `QPKG_VER`：
       1. **正式发版**：推送三段式 `vx.y.z` Git Tag（如 `git tag v0.2.0 && git push origin v0.2.0`）→ 版本号自动取 `0.2.0`，并自动发布 GitHub Release 上传 `.qpkg` 与 `SHA256SUMS.txt`；
-      2. **手动指定构建**：在 GitHub Actions 触发 `workflow_dispatch` 并填写三段式 `version` 输入项（如 `0.1.5`），自动发布对应 `v0.1.5` Release；
-      3. **`main` 持续发版 / PR 校验**：推送 `main` 取 `Cargo.toml` 主次版本 `MAJOR.MINOR` 与构建序号自动生成 `MAJOR.MINOR.<run_number>`（如 `0.1.8`，标准三段式且单调递增）并自动发布对应 GitHub Release（附 `.qpkg` 与 `SHA256SUMS.txt`）；PR 仅构建验证不发 Release；
+      2. **手动指定构建**：在 GitHub Actions 触发 `workflow_dispatch`，可填写精确三段式 `version`（如 `0.2.0`）或选择 `bump` 递增段（`auto` / `minor` / `patch` / `major`），自动发布对应 Release；
+      3. **`main` 语义化持续发版 / PR 校验**：推送 `main` 基于最新 `vx.y.z` Tag 扫描 `latest_tag..HEAD` 的 Conventional Commits 自动递增——**含 `feat` 升级第二段（`x.(y+1).0`）、含 `fix` 或其他维护提交升级第三段（`x.y.(z+1)`）、含 `BREAKING CHANGE` / `!:` 升级第一段（`(x+1).0.0`）**，重跑已打 Tag 提交保持版本不变，并自动发布对应 GitHub Release；PR 仅构建验证不发 Release；
       4. **本地编译**：未设置 `QNAP_AGENT_BUILD_VERSION` 时自动回退为 `Cargo.toml` 的 `version`。
   - CI 自动打包：使用 GitHub Actions 原生 **`ubuntu-24.04-arm`** Runner：`node:22-alpine` 构建前端 → `rust:1.96-alpine` 静态编译 `aarch64-unknown-linux-musl` 并用 `file` 断言静态链接 → `alpine:3.20` + 官方 QNAP **QDK2 (`qbuild`)** 打包校验并生成 `SHA256SUMS.txt`（细节见[系统架构第 11 节](../architecture/system-architecture.md#11-qpkg-部署规格cicd-流水线与资源预算)）。
 - **排错原则**：修改前先核实真实数据源、调用链与归属层，在根因层修复问题，严禁通过硬编码或兜底展示掩盖上游缺陷。

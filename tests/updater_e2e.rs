@@ -744,3 +744,132 @@ async fn updater_aborts_stalled_download_and_supports_background_cancel() {
 
     mock_srv.abort();
 }
+
+#[cfg(unix)]
+#[test]
+fn resolve_version_script_bumps_minor_on_feat_and_patch_on_fix() {
+    use std::process::Command;
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/scripts/resolve-version.sh");
+    assert!(script.exists(), "resolve-version.sh must exist");
+
+    // Syntax check under POSIX sh
+    let syn = Command::new("sh").arg("-n").arg(&script).output().unwrap();
+    assert!(
+        syn.status.success(),
+        "sh -n resolve-version.sh failed: {}",
+        String::from_utf8_lossy(&syn.stderr)
+    );
+
+    let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base_tmp).unwrap();
+    let repo_dir = tempfile::tempdir_in(&base_tmp).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(repo_dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let resolve = |envs: &[(&str, &str)]| -> (bool, String) {
+        let mut cmd = Command::new("sh");
+        cmd.arg(&script)
+            .current_dir(repo_dir.path())
+            .env_remove("INPUT_VERSION")
+            .env_remove("INPUT_BUMP")
+            .env_remove("GITHUB_REF_TYPE")
+            .env_remove("GITHUB_REF_NAME");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run resolve-version.sh");
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        (out.status.success(), if out.status.success() { stdout } else { stderr })
+    };
+
+    run_git(&["init"]);
+    std::fs::write(
+        repo_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    run_git(&["add", "Cargo.toml"]);
+    run_git(&["commit", "-m", "chore: initial commit"]);
+
+    // 1. No tags yet -> falls back to Cargo.toml version
+    assert_eq!(resolve(&[]), (true, "0.1.0".into()));
+
+    // Seed multi-digit tags (verify numeric sorting: v0.1.14 > v0.1.9)
+    run_git(&["tag", "v0.1.9"]);
+    std::fs::write(repo_dir.path().join("a.txt"), "1").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-m", "fix: earlier fix"]);
+    run_git(&["tag", "v0.1.14"]);
+
+    // 2. Re-running on exact tagged HEAD stays on 0.1.14
+    assert_eq!(resolve(&[]), (true, "0.1.14".into()));
+
+    // 3. Bug fix (`fix:`) bumps 3rd segment (patch): 0.1.14 -> 0.1.15
+    std::fs::write(repo_dir.path().join("a.txt"), "2").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-m", "fix(updater): avoid download stall"]);
+    assert_eq!(resolve(&[]), (true, "0.1.15".into()));
+    run_git(&["tag", "v0.1.15"]);
+
+    // 4. New feature (`feat:`) bumps 2nd segment (minor) & resets patch to 0: 0.1.15 -> 0.2.0
+    std::fs::write(repo_dir.path().join("a.txt"), "3").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-m", "feat(bots): add custom groups"]);
+    assert_eq!(resolve(&[]), (true, "0.2.0".into()));
+    run_git(&["tag", "v0.2.0"]);
+
+    // 5. Mixed commits (fix + feat since last tag) picks highest level (minor): 0.2.0 -> 0.3.0
+    std::fs::write(repo_dir.path().join("a.txt"), "4").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-m", "fix(ui): align sidebar badge"]);
+    std::fs::write(repo_dir.path().join("a.txt"), "5").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-m", "feat(chat): support @everyone dispatch"]);
+    assert_eq!(resolve(&[]), (true, "0.3.0".into()));
+    run_git(&["tag", "v0.3.0"]);
+
+    // 6. Follow-up bug fix after minor release bumps patch: 0.3.0 -> 0.3.1
+    std::fs::write(repo_dir.path().join("a.txt"), "6").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-m", "fix: correct avatar gradient attr"]);
+    assert_eq!(resolve(&[]), (true, "0.3.1".into()));
+    run_git(&["tag", "v0.3.1"]);
+
+    // 7. Breaking change (`feat!:`) bumps major: 0.3.1 -> 1.0.0
+    std::fs::write(repo_dir.path().join("a.txt"), "7").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-m", "feat(api)!: drop legacy v1 schema"]);
+    assert_eq!(resolve(&[]), (true, "1.0.0".into()));
+    run_git(&["tag", "v1.0.0"]);
+
+    // 8. Manual bump & explicit override precedence
+    assert_eq!(resolve(&[("INPUT_BUMP", "minor")]), (true, "1.1.0".into()));
+    assert_eq!(resolve(&[("INPUT_BUMP", "patch")]), (true, "1.0.1".into()));
+    assert_eq!(resolve(&[("INPUT_VERSION", "v2.4.0")]), (true, "2.4.0".into()));
+    assert_eq!(
+        resolve(&[("GITHUB_REF_TYPE", "tag"), ("GITHUB_REF_NAME", "v3.1.2")]),
+        (true, "3.1.2".into())
+    );
+
+    // 9. Reject malformed or >10-char version strings
+    assert!(!resolve(&[("INPUT_VERSION", "1.2")]).0);
+    assert!(!resolve(&[("INPUT_VERSION", "1234.5678.90")]).0);
+}
