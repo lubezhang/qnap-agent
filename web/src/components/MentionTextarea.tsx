@@ -119,6 +119,7 @@ interface MentionTextareaProps {
   onValueChange: (val: string, caret: number) => void;
   onCaretChange?: (caret: number) => void;
   onKeyDown?: (e: KeyboardEvent) => void;
+  onPaste?: (e: ClipboardEvent) => void;
   onMultilineChange?: (multiline: boolean) => void;
 }
 
@@ -133,6 +134,7 @@ export function MentionTextarea({
   onValueChange,
   onCaretChange,
   onKeyDown,
+  onPaste,
   onMultilineChange,
 }: MentionTextareaProps) {
   const mirrorRef = useRef<HTMLDivElement>(null);
@@ -240,6 +242,7 @@ export function MentionTextarea({
           }
         }}
         onKeyDown={handleKeyDown}
+        onPaste={onPaste}
         class="om-mention-input relative block w-full min-h-[32px] resize-none bg-transparent py-[6px] px-1 text-[14px] leading-[20px] outline-none max-h-[152px] overflow-y-auto whitespace-pre-wrap break-words"
       />
     </div>

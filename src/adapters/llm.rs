@@ -31,9 +31,17 @@ pub enum LlmRole {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmImage {
+    pub mime_type: String,
+    pub base64_data: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmMessage {
     pub role: LlmRole,
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<LlmImage>,
     #[serde(default)]
     pub tool_calls: Vec<LlmToolCall>,
     pub tool_call_id: Option<String>,
@@ -115,7 +123,23 @@ impl HttpLlmGateway {
                     messages.push(json!({ "role": "system", "content": m.content }));
                 }
                 LlmRole::User => {
-                    messages.push(json!({ "role": "user", "content": m.content }));
+                    if m.images.is_empty() {
+                        messages.push(json!({ "role": "user", "content": m.content }));
+                    } else {
+                        let mut parts: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
+                        if !m.content.trim().is_empty() {
+                            parts.push(json!({ "type": "text", "text": m.content }));
+                        }
+                        for img in &m.images {
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{};base64,{}", img.mime_type, img.base64_data)
+                                }
+                            }));
+                        }
+                        messages.push(json!({ "role": "user", "content": parts }));
+                    }
                 }
                 LlmRole::Assistant => {
                     if m.tool_calls.is_empty() {
@@ -351,7 +375,25 @@ impl HttpLlmGateway {
         for m in &req.messages {
             match m.role {
                 LlmRole::User => {
-                    messages.push(json!({ "role": "user", "content": m.content }));
+                    if m.images.is_empty() {
+                        messages.push(json!({ "role": "user", "content": m.content }));
+                    } else {
+                        let mut blocks: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
+                        for img in &m.images {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": img.mime_type,
+                                    "data": img.base64_data,
+                                }
+                            }));
+                        }
+                        if !m.content.trim().is_empty() {
+                            blocks.push(json!({ "type": "text", "text": m.content }));
+                        }
+                        messages.push(json!({ "role": "user", "content": blocks }));
+                    }
                 }
                 LlmRole::Assistant => {
                     let mut blocks: Vec<Value> = Vec::new();

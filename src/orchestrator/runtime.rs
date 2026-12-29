@@ -5,13 +5,13 @@
 //! - Loop circuit-breakers (`NO_PROGRESS_STRIKES = 2`, `SAME_ERROR_STRIKES = 3`, `MAX_STEPS = 15`)
 //! - Startup reconciliation (`reconcile_on_startup`) recovering pending cards & flagging interrupted turns
 
-use crate::adapters::llm::{LlmGateway, LlmMessage, LlmRequest, LlmRole, LlmStreamDelta, LlmToolCall};
+use crate::adapters::llm::{LlmGateway, LlmImage, LlmMessage, LlmRequest, LlmRole, LlmStreamDelta, LlmToolCall};
 use crate::adapters::security::SandboxVault;
 use crate::config::AppConfig;
 use crate::contracts::{
-    ApprovalMode, Assignment, AssignmentStatus, Authority, BotProfile, MessageRecord, MessageRole,
-    PendingRequest, ProviderRecord, QuestionOption, RequestKind, Thread, ThreadKind, ToolRisk,
-    ToolSpec, TurnEvidence,
+    ApprovalMode, Assignment, AssignmentStatus, Authority, BotProfile, ImageAttachment,
+    MessageRecord, MessageRole, PendingRequest, ProviderRecord, QuestionOption, RequestKind,
+    Thread, ThreadKind, ToolRisk, ToolSpec, TurnEvidence,
 };
 use crate::integrations::{composio, mcp_client};
 use crate::orchestrator::broker::ApprovalBroker;
@@ -162,11 +162,17 @@ impl RuntimeEngine {
         thread_id: &str,
         content: &str,
         send_id: Option<&str>,
+        attachments: Vec<ImageAttachment>,
     ) -> std::result::Result<Value, SubmitError> {
         let trimmed = content.trim();
-        if trimmed.is_empty() {
-            return Err(SubmitError::BadRequest("消息内容不能为空".into()));
+        if trimmed.is_empty() && attachments.is_empty() {
+            return Err(SubmitError::BadRequest("消息内容或图片附件不能为空".into()));
         }
+        let effective_prompt = if trimmed.is_empty() {
+            format!("请查看并分析我发送的 {} 张图片。", attachments.len())
+        } else {
+            trimmed.to_string()
+        };
 
         // 1. Idempotency check via `command_receipts`
         if let Some(sid) = send_id.filter(|s| !s.is_empty()) {
@@ -186,12 +192,12 @@ impl RuntimeEngine {
 
         // 2. If thread is currently running, treat as `steer` (aside injection)
         if let Some(handle) = self.active_threads.get(thread_id) {
-            let user_msg = self.persist_user_message(thread_id, trimmed, true)?;
+            let user_msg = self.persist_user_message(thread_id, trimmed, true, &attachments)?;
             handle
                 .asides
                 .lock()
                 .expect("asides lock poisoned")
-                .push(trimmed.to_string());
+                .push(effective_prompt);
             let resp = json!({
                 "mode": "steered",
                 "thread_id": thread_id,
@@ -210,7 +216,7 @@ impl RuntimeEngine {
             )));
         }
 
-        let user_msg = self.persist_user_message(thread_id, trimmed, false)?;
+        let user_msg = self.persist_user_message(thread_id, trimmed, false, &attachments)?;
         let _ = self
             .storage
             .with_core_write(|c| core_repo::touch_thread(c, thread_id));
@@ -231,7 +237,7 @@ impl RuntimeEngine {
                     .bot_id
                     .clone()
                     .ok_or_else(|| SubmitError::Internal("单聊线程缺少 bot_id".into()))?;
-                route_direct_message(&bid, &all_bots, &all_rooms, trimmed)
+                route_direct_message(&bid, &all_bots, &all_rooms, &effective_prompt)
             }
             ThreadKind::Room => {
                 let room_id = thread
@@ -314,7 +320,7 @@ impl RuntimeEngine {
 
         let rt = Arc::clone(self);
         let tid = thread_id.to_string();
-        let prompt = trimmed.to_string();
+        let prompt = effective_prompt;
         let bots_copy = target_bots.clone();
         tokio::spawn(async move {
             let mut handles = Vec::new();
@@ -934,18 +940,35 @@ impl RuntimeEngine {
             .unwrap_or_default();
 
         let mut llm_messages: Vec<LlmMessage> = Vec::new();
-        for m in history {
+        // Load base64 image payloads only for the most recent 6 image-bearing user messages to stay memory-safe on NAS
+        let total_hist = history.len();
+        let img_cutoff = total_hist.saturating_sub(6);
+        for (idx, m) in history.into_iter().enumerate() {
             match m.role {
-                MessageRole::User => llm_messages.push(LlmMessage {
-                    role: LlmRole::User,
-                    content: m.content,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                    name: None,
-                }),
+                MessageRole::User => {
+                    let images = if idx >= img_cutoff {
+                        self.load_message_images(&m.metadata)
+                    } else {
+                        Vec::new()
+                    };
+                    let text_content = if m.content.trim().is_empty() && !images.is_empty() {
+                        format!("请查看并分析我发送的 {} 张图片。", images.len())
+                    } else {
+                        m.content
+                    };
+                    llm_messages.push(LlmMessage {
+                        role: LlmRole::User,
+                        content: text_content,
+                        images,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        name: None,
+                    });
+                }
                 MessageRole::Assistant => llm_messages.push(LlmMessage {
                     role: LlmRole::Assistant,
                     content: m.content,
+                    images: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     name: m.bot_id,
@@ -957,6 +980,7 @@ impl RuntimeEngine {
             llm_messages.push(LlmMessage {
                 role: LlmRole::User,
                 content: prompt.clone(),
+                images: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 name: None,
@@ -996,6 +1020,7 @@ impl RuntimeEngine {
                 llm_messages.push(LlmMessage {
                     role: LlmRole::User,
                     content: format!("[主人插话补充] {aside}"),
+                    images: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     name: None,
@@ -1084,6 +1109,7 @@ impl RuntimeEngine {
             llm_messages.push(LlmMessage {
                 role: LlmRole::Assistant,
                 content: step_text,
+                images: Vec::new(),
                 tool_calls: step_calls.clone(),
                 tool_call_id: None,
                 name: Some(bot.id.clone()),
@@ -1119,6 +1145,7 @@ impl RuntimeEngine {
                         llm_messages.push(LlmMessage {
                             role: LlmRole::Tool,
                             content: tool_out,
+                            images: Vec::new(),
                             tool_calls: Vec::new(),
                             tool_call_id: Some(tc.id.clone()),
                             name: Some(tc.name.clone()),
@@ -1135,6 +1162,7 @@ impl RuntimeEngine {
                         llm_messages.push(LlmMessage {
                             role: LlmRole::Tool,
                             content: format!("[工具执行失败] {err_text}"),
+                            images: Vec::new(),
                             tool_calls: Vec::new(),
                             tool_call_id: Some(tc.id.clone()),
                             name: Some(tc.name.clone()),
@@ -1296,12 +1324,48 @@ impl RuntimeEngine {
         );
     }
 
+    fn load_message_images(&self, metadata: &Value) -> Vec<LlmImage> {
+        use base64::Engine;
+        let Some(arr) = metadata.get("attachments").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let uploads_dir = self.cfg.uploads_dir();
+        let mut out = Vec::new();
+        for item in arr.iter().take(6) {
+            let Ok(att) = serde_json::from_value::<ImageAttachment>(item.clone()) else {
+                continue;
+            };
+            if att.id.is_empty()
+                || !att
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                continue;
+            }
+            let path = uploads_dir.join(&att.id);
+            if let Ok(bytes) = std::fs::read(&path) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                out.push(LlmImage {
+                    mime_type: att.mime_type,
+                    base64_data: b64,
+                });
+            }
+        }
+        out
+    }
+
     fn persist_user_message(
         &self,
         thread_id: &str,
         content: &str,
         steered: bool,
+        attachments: &[ImageAttachment],
     ) -> std::result::Result<MessageRecord, SubmitError> {
+        let mut meta = json!({ "steered": steered });
+        if !attachments.is_empty() {
+            meta["attachments"] = serde_json::to_value(attachments).unwrap_or(Value::Array(vec![]));
+        }
         let msg = MessageRecord {
             id: Uuid::now_v7().to_string(),
             thread_id: thread_id.to_string(),
@@ -1309,7 +1373,7 @@ impl RuntimeEngine {
             bot_id: None,
             content: content.to_string(),
             reasoning: None,
-            metadata: json!({ "steered": steered }),
+            metadata: meta,
             pending_req_id: None,
             created_at: Utc::now(),
         };

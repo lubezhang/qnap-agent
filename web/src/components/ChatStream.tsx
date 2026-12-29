@@ -30,7 +30,7 @@ import {
   streamingDrafts,
   threads,
 } from '../state/store';
-import type { ApprovalMode, ThinkingLevel } from '../types';
+import type { ApprovalMode, ImageAttachment, ThinkingLevel } from '../types';
 import { BotAvatar } from './BotAvatar';
 import { ApprovalOrQuestionCard } from './InlineCards';
 import {
@@ -186,6 +186,22 @@ function detectMentionAt(text: string, caret: number): { atPos: number; query: s
   return { atPos, query };
 }
 
+interface PendingImageUpload {
+  localId: string;
+  previewUrl: string;
+  filename: string;
+  size: number;
+  status: 'uploading' | 'ready' | 'error';
+  attachment?: ImageAttachment;
+  error?: string;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function ChatStream() {
   const thread = activeThread.value;
   const room = activeRoom.value;
@@ -207,10 +223,13 @@ export function ChatStream() {
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [composerMultiline, setComposerMultiline] = useState(false);
   const [sending, setSending] = useState(false);
+  const [pendingImages, setPendingImages] = useState<PendingImageUpload[]>([]);
+  const [dragOverComposer, setDragOverComposer] = useState(false);
   const [applyingStarter, setApplyingStarter] = useState<string | null>(null);
   const [appliedStarterLabel, setAppliedStarterLabel] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -744,17 +763,137 @@ export function ChatStream() {
     }
   }
 
+  async function handleImageFiles(files: FileList | File[]) {
+    const list = Array.from(files).filter((f) => f.type.startsWith('image/'));
+    if (list.length === 0) return;
+
+    const maxAllowed = 6;
+    const availableSlots = Math.max(0, maxAllowed - pendingImages.length);
+    if (availableSlots <= 0) {
+      showToast(`单条消息最多附加 ${maxAllowed} 张图片`, 'warn');
+      return;
+    }
+
+    const accepted = list.slice(0, availableSlots);
+    for (const file of accepted) {
+      if (file.size > 15 * 1024 * 1024) {
+        showToast(`图片「${file.name || '剪贴板图片'}」超过 15 MB 上限`, 'warn');
+        continue;
+      }
+      const localId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const previewUrl = URL.createObjectURL(file);
+      const filename = file.name || `pasted-${Date.now()}.png`;
+      setPendingImages((prev) => [
+        ...prev,
+        {
+          localId,
+          previewUrl,
+          filename,
+          size: file.size,
+          status: 'uploading',
+        },
+      ]);
+
+      try {
+        const uploaded = await api.uploadImage(file);
+        setPendingImages((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: 'ready',
+                  size: uploaded.size,
+                  filename: uploaded.filename,
+                  attachment: uploaded,
+                }
+              : item,
+          ),
+        );
+      } catch (err: any) {
+        const msg = err?.message || '上传失败';
+        setPendingImages((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? {
+                  ...item,
+                  status: 'error',
+                  error: msg,
+                }
+              : item,
+          ),
+        );
+        showToast(msg, 'error');
+      }
+    }
+  }
+
+  function removePendingImage(localId: string) {
+    setPendingImages((prev) => {
+      const hit = prev.find((x) => x.localId === localId);
+      if (hit) URL.revokeObjectURL(hit.previewUrl);
+      return prev.filter((x) => x.localId !== localId);
+    });
+  }
+
+  function handleComposerPaste(e: ClipboardEvent) {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const pastedImages: File[] = [];
+    if (dt.items) {
+      for (let i = 0; i < dt.items.length; i += 1) {
+        const item = dt.items[i];
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) pastedImages.push(f);
+        }
+      }
+    }
+    if (pastedImages.length === 0 && dt.files) {
+      for (let i = 0; i < dt.files.length; i += 1) {
+        if (dt.files[i].type.startsWith('image/')) {
+          pastedImages.push(dt.files[i]);
+        }
+      }
+    }
+    if (pastedImages.length > 0) {
+      e.preventDefault();
+      void handleImageFiles(pastedImages);
+    }
+  }
+
+  const uploadingImagesCount = pendingImages.filter((x) => x.status === 'uploading').length;
+  const readyAttachments: ImageAttachment[] = pendingImages
+    .filter((x) => x.status === 'ready' && x.attachment)
+    .map((x) => x.attachment!);
+  const canSend =
+    Boolean(tid) &&
+    !sending &&
+    uploadingImagesCount === 0 &&
+    (input.trim().length > 0 || readyAttachments.length > 0);
+
   async function onSend(e?: Event) {
     e?.preventDefault();
-    if (!tid || !input.trim() || sending) return;
+    if (!tid || sending) return;
+    if (uploadingImagesCount > 0) {
+      showToast('图片仍在上传中，请稍候', 'warn');
+      return;
+    }
     const text = input.trim();
+    const atts = [...readyAttachments];
+    if (!text && atts.length === 0) return;
+
+    const prevPending = pendingImages;
     setInput('');
     setCaretPos(0);
     setDismissedMentionAt(null);
     setPlusMenuOpen(false);
+    setPendingImages([]);
     setSending(true);
     try {
-      const res = await api.submitTurn(tid, text);
+      const res = await api.submitTurn(tid, text, undefined, atts);
+      for (const p of prevPending) {
+        URL.revokeObjectURL(p.previewUrl);
+      }
       if (res?.message) {
         appendLocalMessage(tid, res.message);
       }
@@ -763,6 +902,7 @@ export function ChatStream() {
       }
     } catch (err: any) {
       setInput(text);
+      setPendingImages(prevPending);
       showToast(err?.message || '发送失败', 'error');
     } finally {
       setSending(false);
@@ -1313,7 +1453,30 @@ export function ChatStream() {
                         </details>
                       )}
 
-                      {isUser && !m.content.includes('```') ? (
+                      {Array.isArray(m.metadata?.attachments) && m.metadata.attachments.length > 0 && (
+                        <div class={`flex flex-wrap gap-2 ${m.content ? 'mb-2' : ''}`}>
+                          {(m.metadata.attachments as ImageAttachment[]).map((att) => (
+                            <a
+                              key={att.id}
+                              href={att.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              class="block rounded-xl overflow-hidden border transition hover:opacity-90"
+                              style={{ borderColor: 'rgba(255,255,255,0.14)' }}
+                              title={`${att.filename} (${formatBytes(att.size)}) — 点击查看原图`}
+                            >
+                              <img
+                                src={att.url}
+                                alt={att.filename}
+                                class="max-w-[240px] max-h-[200px] object-cover block"
+                                loading="lazy"
+                              />
+                            </a>
+                          ))}
+                        </div>
+                      )}
+
+                      {m.content && (isUser && !m.content.includes('```') ? (
                         <div class="text-[14px] leading-[1.62] whitespace-pre-wrap break-words">
                           <MentionHighlightedText
                             text={m.content}
@@ -1326,7 +1489,7 @@ export function ChatStream() {
                           class="md-body text-[14px]"
                           dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
                         />
-                      )}
+                      ))}
 
                       {m.metadata?.steered && (
                         <div class="text-[10px] mt-1 opacity-75">已作为运行中插话注入</div>
@@ -1628,11 +1791,146 @@ export function ChatStream() {
             </div>
           )}
 
+          {/* Hidden image file picker */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            class="hidden"
+            onChange={(e) => {
+              const inputEl = e.currentTarget as HTMLInputElement;
+              if (inputEl.files && inputEl.files.length > 0) {
+                void handleImageFiles(inputEl.files);
+                inputEl.value = '';
+              }
+            }}
+          />
+
+          {/* Image Attachment Preview Tray above composer */}
+          {pendingImages.length > 0 && (
+            <div class="flex flex-wrap items-start gap-2.5 mb-2.5 px-1">
+              {pendingImages.map((img) => (
+                <div
+                  key={img.localId}
+                  class="group relative w-[144px] rounded-2xl border p-2 transition"
+                  style={{
+                    background: 'var(--bg-card)',
+                    borderColor:
+                      img.status === 'error' ? 'var(--danger)' : 'var(--border-subtle)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => removePendingImage(img.localId)}
+                    class="absolute -top-2 -right-2 w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer shadow-md opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition z-10"
+                    style={{
+                      background: 'var(--bg-modal)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                    title="移除图片"
+                    aria-label="移除图片"
+                  >
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
+                      <path d="M18 6 6 18M6 6l12 12" />
+                    </svg>
+                  </button>
+
+                  <div
+                    class="relative w-full h-[76px] rounded-xl overflow-hidden flex items-center justify-center"
+                    style={{ background: 'var(--bg-app)' }}
+                  >
+                    <img
+                      src={img.previewUrl}
+                      alt={img.filename}
+                      class={`w-full h-full object-cover block ${
+                        img.status === 'uploading' ? 'opacity-65' : ''
+                      }`}
+                    />
+                    {img.status === 'uploading' && (
+                      <div class="absolute bottom-1.5 right-1.5 w-6 h-6 rounded-full bg-black/75 flex items-center justify-center">
+                        <svg
+                          class="animate-spin text-white"
+                          width="13"
+                          height="13"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                        >
+                          <circle
+                            cx="12"
+                            cy="12"
+                            r="9"
+                            stroke="currentColor"
+                            strokeWidth="2.6"
+                            strokeOpacity="0.28"
+                          />
+                          <path
+                            d="M21 12a9 9 0 0 0-9-9"
+                            stroke="currentColor"
+                            strokeWidth="2.6"
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                      </div>
+                    )}
+                  </div>
+
+                  <div
+                    class="mt-2 text-[11px] truncate"
+                    style={{
+                      color: img.status === 'error' ? 'var(--danger)' : 'var(--text-secondary)',
+                    }}
+                    title={img.error || img.filename}
+                  >
+                    {img.status === 'uploading'
+                      ? '正在上传...'
+                      : img.status === 'error'
+                        ? '上传失败'
+                        : formatBytes(img.size)}
+                  </div>
+
+                  <div class="mt-1 flex items-center gap-1.5 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" class="shrink-0">
+                      <rect x="3" y="4" width="18" height="16" rx="2" />
+                      <circle cx="8.5" cy="9.5" r="1.5" />
+                      <path d="m21 15-4.5-4.5L7 20" />
+                    </svg>
+                    <span
+                      class="px-1.5 py-0.5 rounded-md border leading-none"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      图片
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           <div
             ref={plusMenuRef}
+            onDragOver={(e) => {
+              if (e.dataTransfer?.types?.includes('Files')) {
+                e.preventDefault();
+                setDragOverComposer(true);
+              }
+            }}
+            onDragLeave={() => setDragOverComposer(false)}
+            onDrop={(e) => {
+              setDragOverComposer(false);
+              if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+                e.preventDefault();
+                void handleImageFiles(e.dataTransfer.files);
+              }
+            }}
             class={`om-composer-shell relative flex items-end gap-2 px-2 py-2 ${
               composerMultiline ? 'rounded-[18px]' : 'rounded-[26px]'
             }`}
+            style={dragOverComposer ? { borderColor: 'var(--accent)' } : undefined}
           >
             {plusMenuOpen && (
               <div
@@ -1640,6 +1938,23 @@ export function ChatStream() {
                 aria-label="输入框快捷操作"
                 class="om-composer-menu absolute bottom-full left-0 mb-2.5 w-52 rounded-2xl p-1.5 z-20 space-y-0.5"
               >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setPlusMenuOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                  class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] text-left cursor-pointer"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" class="shrink-0 opacity-75">
+                    <rect x="3" y="4" width="18" height="16" rx="2" />
+                    <circle cx="8.5" cy="9.5" r="1.5" />
+                    <path d="m21 15-4.5-4.5L7 20" />
+                  </svg>
+                  <span class="truncate">上传图片</span>
+                </button>
                 <button
                   type="button"
                   role="menuitem"
@@ -1756,6 +2071,7 @@ export function ChatStream() {
               onMultilineChange={setComposerMultiline}
               onValueChange={(val, caret) => syncComposerValue(val, caret)}
               onCaretChange={(caret) => setCaretPos(caret)}
+              onPaste={handleComposerPaste}
               onKeyDown={(e) => {
                 if (mentionOpen) {
                   if (e.key === 'ArrowDown') {
@@ -1788,17 +2104,19 @@ export function ChatStream() {
                 }
               }}
               placeholder={
-                isRunning
-                  ? '运行中… 输入补充内容作为插话'
-                  : room
-                    ? messages.length === 0
-                      ? `在 ${room.name} 中开始一个对话`
-                      : `给 ${room.name} 发消息`
-                    : `给 ${bot?.name || '主助手'} 发消息`
+                uploadingImagesCount > 0
+                  ? '正在附加文件...'
+                  : isRunning
+                    ? '运行中… 输入补充内容作为插话'
+                    : room
+                      ? messages.length === 0
+                        ? `在 ${room.name} 中开始一个对话`
+                        : `给 ${room.name} 发消息`
+                      : `给 ${bot?.name || '主助手'} 发消息`
               }
             />
 
-            {(isRunning || input.trim().length > 0) && (
+            {(isRunning || input.trim().length > 0 || readyAttachments.length > 0) && (
               <div class="flex items-center gap-1.5 shrink-0">
                 {isRunning && (
                   <button
@@ -1815,10 +2133,10 @@ export function ChatStream() {
                   </button>
                 )}
 
-                {input.trim().length > 0 && (
+                {(input.trim().length > 0 || readyAttachments.length > 0) && (
                   <button
                     type="submit"
-                    disabled={sending}
+                    disabled={!canSend}
                     class="om-composer-send-btn disabled:opacity-45"
                     style={{
                       background: 'var(--composer-send-default)',

@@ -79,6 +79,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/threads/{thread_id}/messages", get(handlers::list_messages))
         .route("/api/threads/{thread_id}/turns", post(handlers::submit_turn))
         .route("/api/threads/{thread_id}/interrupt", post(handlers::interrupt_turn))
+        // Image Attachments (stored strictly under ${DATA_DIR}/uploads/)
+        .route(
+            "/api/uploads/image",
+            post(handlers::upload_image).layer(DefaultBodyLimit::max(15 * 1024 * 1024)),
+        )
+        .route("/api/uploads/{id}", get(handlers::get_uploaded_image))
         // Memory & Journal
         .route(
             "/api/bots/{bot_id}/memory/file",

@@ -1207,9 +1207,12 @@ pub async fn list_messages(
 
 #[derive(Deserialize)]
 pub struct SubmitTurnInput {
+    #[serde(default)]
     pub content: String,
     #[serde(alias = "sendId")]
     pub send_id: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<crate::contracts::ImageAttachment>,
 }
 
 pub async fn submit_turn(
@@ -1219,7 +1222,12 @@ pub async fn submit_turn(
 ) -> Response {
     match state
         .runtime
-        .submit_turn(&thread_id, &body.content, body.send_id.as_deref())
+        .submit_turn(
+            &thread_id,
+            &body.content,
+            body.send_id.as_deref(),
+            body.attachments,
+        )
         .await
     {
         Ok(val) => Json(val).into_response(),
@@ -1228,6 +1236,132 @@ pub async fn submit_turn(
         Err(SubmitError::BadRequest(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
         Err(SubmitError::Internal(msg)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, msg),
     }
+}
+
+#[derive(Default, Deserialize)]
+pub struct UploadImageQuery {
+    pub filename: Option<String>,
+}
+
+fn detect_image_mime_and_ext(bytes: &[u8], content_type_hint: Option<&str>) -> Option<(&'static str, &'static str)> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some(("image/png", "png"));
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(("image/jpeg", "jpg"));
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some(("image/gif", "gif"));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("image/webp", "webp"));
+    }
+    if let Some(ct) = content_type_hint {
+        let lower = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "image/png" => return Some(("image/png", "png")),
+            "image/jpeg" | "image/jpg" => return Some(("image/jpeg", "jpg")),
+            "image/webp" => return Some(("image/webp", "webp")),
+            "image/gif" => return Some(("image/gif", "gif")),
+            _ => {}
+        }
+    }
+    None
+}
+
+pub async fn upload_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UploadImageQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+    if body.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "上传的图片为空");
+    }
+    if body.len() > MAX_IMAGE_BYTES {
+        return json_err(StatusCode::PAYLOAD_TOO_LARGE, "单张图片不能超过 15 MB");
+    }
+
+    let ct_hint = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let Some((mime_type, ext)) = detect_image_mime_and_ext(&body, ct_hint) else {
+        return json_err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "仅支持 PNG、JPEG、WebP 或 GIF 图片格式",
+        );
+    };
+
+    let filename = q
+        .filename
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("x-file-name")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| format!("image.{ext}"));
+
+    let id = format!("{}.{ext}", Uuid::now_v7().simple());
+    let uploads_dir = state.cfg.uploads_dir();
+    if let Err(e) = std::fs::create_dir_all(&uploads_dir) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let dst = uploads_dir.join(&id);
+    if let Err(e) = std::fs::write(&dst, &body) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let att = crate::contracts::ImageAttachment {
+        id: id.clone(),
+        filename,
+        mime_type: mime_type.to_string(),
+        size: body.len() as u64,
+        url: format!("/api/uploads/{id}"),
+    };
+    (StatusCode::CREATED, Json(att)).into_response()
+}
+
+pub async fn get_uploaded_image(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if id.is_empty()
+        || id.contains("..")
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return json_err(StatusCode::BAD_REQUEST, "无效的附件 ID");
+    }
+    let path = state.cfg.uploads_dir().join(&id);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return json_err(StatusCode::NOT_FOUND, "未找到该图片附件");
+    };
+    let mime = match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "application/octet-stream",
+    };
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 pub async fn interrupt_turn(

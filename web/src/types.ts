@@ -79,6 +79,14 @@ export interface Thread {
   updated_at: string;
 }
 
+export interface ImageAttachment {
+  id: string;
+  filename: string;
+  mime_type: string;
+  size: number;
+  url: string;
+}
+
 export interface MessageRecord {
   id: string;
   thread_id: string;

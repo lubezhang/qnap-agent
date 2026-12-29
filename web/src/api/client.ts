@@ -3,6 +3,7 @@ import type {
   BootstrapData,
   BotProfile,
   ComposioAppRecord,
+  ImageAttachment,
   JournalEntry,
   McpServerRecord,
   MemoryFileView,
@@ -215,10 +216,41 @@ export const api = {
     }),
   listMessages: (threadId: string) =>
     request<{ messages: MessageRecord[] }>(`/api/threads/${encodeURIComponent(threadId)}/messages`),
-  submitTurn: (threadId: string, content: string, sendId = newSendId()) =>
+  uploadImage: async (file: File): Promise<ImageAttachment> => {
+    const qs = new URLSearchParams();
+    if (file.name) qs.set('filename', file.name);
+    const resp = await fetch(`/api/uploads/image?${qs.toString()}`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    });
+    const text = await resp.text();
+    let data: any = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!resp.ok) {
+      if (resp.status === 401 && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
+      throw new ApiError(resp.status, data?.error || `图片上传失败 (HTTP ${resp.status})`, data);
+    }
+    return data as ImageAttachment;
+  },
+  submitTurn: (
+    threadId: string,
+    content: string,
+    sendId = newSendId(),
+    attachments: ImageAttachment[] = [],
+  ) =>
     request<any>(`/api/threads/${encodeURIComponent(threadId)}/turns`, {
       method: 'POST',
-      body: JSON.stringify({ content, sendId }),
+      body: JSON.stringify({ content, sendId, attachments }),
     }),
   interruptTurn: (threadId: string) =>
     request<{ interrupted: boolean }>(`/api/threads/${encodeURIComponent(threadId)}/interrupt`, {
