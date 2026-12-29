@@ -286,7 +286,7 @@ pub fn get_site_profile(id: &str) -> Option<SiteProfile> {
                 id: "unit3d",
                 name: "UNIT3D",
                 timezone: "UTC",
-                search_modes: &["keyword", "imdb"],
+                search_modes: &["keyword", "imdb", "tmdb"],
                 supports_search_paging: true,
                 supports_file_list: true,
                 supports_export: true,
@@ -306,7 +306,7 @@ pub fn get_site_profile(id: &str) -> Option<SiteProfile> {
             timezone: "UTC",
             search_modes: &["keyword"],
             supports_search_paging: true,
-            supports_file_list: false,
+            supports_file_list: true,
             supports_export: true,
             routes: SiteRoutes {
                 search: "/browse.php",
@@ -1249,8 +1249,9 @@ pub fn parse_account_html(
     let seeding_count =
         extract_cell(None, &seed_re).and_then(|c| parse_integer(&cell_raw(c)));
 
-    // Fallback for NexusPHP combined transfer cell
-    let combined_sel = Selector::parse("td.rowfollow, #info_block").unwrap();
+    // Fallback for NexusPHP combined transfer cell and TBDev header/status bar
+    let combined_sel =
+        Selector::parse("td.rowfollow, #info_block, nav, header, .statusbar, table, body").unwrap();
     let up_inline =
         Regex::new(r"(?i)(?:上传量|上傳量|Uploaded)\s*[:：]?\s*([\d,.]+\s*[KMGTPE]?i?B)\b").unwrap();
     let down_inline =
@@ -1413,20 +1414,37 @@ pub fn parse_search_html(
         .map(|r| direct_cells(*r))
         .unwrap_or_default();
 
+    let attr_hint_sel = sel("img[alt], img[title], [title]")?;
     let find_col = |pattern: &str, sort_val: &str, icon_cls: &str| -> Option<usize> {
         let re = Regex::new(pattern).ok()?;
         let a_sel = Selector::parse(&format!("a[href*=\"sort={sort_val}\"], img.{icon_cls}")).ok()?;
         headers.iter().position(|cell| {
             let txt = element_text(*cell).trim().to_string();
-            re.is_match(&txt) || cell.select(&a_sel).next().is_some()
+            if re.is_match(&txt) || cell.select(&a_sel).next().is_some() {
+                return true;
+            }
+            if let Some(t) = cell.value().attr("title")
+                && re.is_match(t.trim())
+            {
+                return true;
+            }
+            cell.select(&attr_hint_sel).any(|el| {
+                el.value()
+                    .attr("alt")
+                    .is_some_and(|v| re.is_match(v.trim()))
+                    || el
+                        .value()
+                        .attr("title")
+                        .is_some_and(|v| re.is_match(v.trim()))
+            })
         })
     };
 
     let size_col = find_col(r"(?i)^(?:size|大小)$", "5", "size");
-    let seed_col = find_col(r"(?i)^(?:seeders?|种子|種子|做种|做種)$", "7", "seeders");
-    let leech_col = find_col(r"(?i)^(?:leechers?|下载|下載)$", "8", "leechers");
+    let seed_col = find_col(r"(?i)^(?:seeders?|seeds?|s|ul|种子|種子|做种|做種)$", "7", "seeders");
+    let leech_col = find_col(r"(?i)^(?:leechers?|leech|l|dl|下载|下載)$", "8", "leechers");
     let date_col = find_col(
-        r"(?i)^(?:date|time|added|发布|發佈|发布于|添加|时间|時間)$",
+        r"(?i)^(?:date|time|added|uploaded|发布|發佈|发布于|添加|时间|時間)$",
         "4",
         "time",
     );
@@ -1572,9 +1590,14 @@ pub fn parse_search_html(
         }
 
         let whole_text = element_text(*row);
+        let has_free_img = row.select(&attr_hint_sel).any(|el| {
+            let alt = el.value().attr("alt").unwrap_or("").to_ascii_lowercase();
+            let title = el.value().attr("title").unwrap_or("").to_ascii_lowercase();
+            alt.contains("free") || title.contains("free")
+        });
         let promo_src = if row.select(&twoup_free_sel).next().is_some() {
             "free 2x".to_string()
-        } else if row.select(&free_sel).next().is_some() {
+        } else if row.select(&free_sel).next().is_some() || has_free_img {
             "free".to_string()
         } else if row.select(&half_sel).next().is_some() {
             "50%".to_string()
@@ -2061,8 +2084,14 @@ async fn fetch_unit3d_json(
 }
 
 fn unit3d_parse_freeleech(val: &serde_json::Value) -> Option<f64> {
+    if let Some(b) = val.as_bool() {
+        return Some(if b { 0.0 } else { 1.0 });
+    }
     if let Some(s) = val.as_str() {
         let trimmed = s.trim().trim_end_matches('%');
+        if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("free") {
+            return Some(0.0);
+        }
         if let Ok(pct) = trimmed.parse::<f64>() {
             let dl = ((100.0 - pct).max(0.0) / 100.0 * 100.0).round() / 100.0;
             return Some(dl);
@@ -2229,17 +2258,22 @@ async fn search_unit3d_site(
         if query_kind == "imdb" {
             let digits = query_value.trim().trim_start_matches("tt").trim_start_matches("TT");
             serializer.append_pair("imdbId", digits);
+        } else if query_kind == "tmdb" {
+            serializer.append_pair("tmdbId", query_value.trim());
         } else {
             serializer.append_pair("name", query_value);
         }
         serializer.append_pair("page", &page.max(1).to_string());
         serializer.append_pair("perPage", "25");
         for (k, v) in filters {
-            if k == "free" {
-                serializer.append_pair("free[]", v);
-            } else {
-                serializer.append_pair(k, v);
-            }
+            let array_key = match k.as_str() {
+                "free" => "free[]",
+                "categories" | "cat" => "categories[]",
+                "types" | "medium" => "types[]",
+                "resolutions" | "standard" => "resolutions[]",
+                other => other,
+            };
+            serializer.append_pair(array_key, v);
         }
         format!("/api/torrents/filter?{}", serializer.finish())
     };
@@ -2406,7 +2440,11 @@ pub async fn fetch_torrent_files(
     if !profile.supports_file_list {
         bail!("站点 {} 不支持只读文件列表", site.id);
     }
-    let path = format!("{}?id={}", profile.routes.files, torrent_id);
+    let path = if site.profile == "tbdev" {
+        format!("{}?id={}&filelist=1", profile.routes.detail, torrent_id)
+    } else {
+        format!("{}?id={}", profile.routes.files, torrent_id)
+    };
     let html = fetch_site_html(site, cookie, &path).await?;
     parse_files_html(&html, cookie)
 }

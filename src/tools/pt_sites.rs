@@ -246,11 +246,11 @@ impl Tool for PtSitesSearchTool {
                         "items": { "type": "string" },
                         "description": "目标站点 ID 列表（最多 5 个）；省略时默认搜索全部已启用站点"
                     },
-                    "query": { "type": "string", "description": "搜索关键词或 IMDb ID（如 tt15398776）" },
+                    "query": { "type": "string", "description": "搜索关键词、IMDb ID（如 tt15398776）或 TMDB ID（UNIT3D 支持）" },
                     "query_kind": {
                         "type": "string",
-                        "enum": ["keyword", "imdb"],
-                        "description": "查询模式：keyword（默认）或 imdb"
+                        "enum": ["keyword", "imdb", "tmdb"],
+                        "description": "查询模式：keyword（默认）、imdb 或 tmdb（仅 UNIT3D）"
                     },
                     "filters": {
                         "type": "object",
@@ -292,8 +292,8 @@ impl Tool for PtSitesSearchTool {
             .unwrap_or("keyword")
             .trim()
             .to_ascii_lowercase();
-        if query_kind != "keyword" && query_kind != "imdb" {
-            bail!("query_kind 仅支持 keyword 或 imdb");
+        if !matches!(query_kind.as_str(), "keyword" | "imdb" | "tmdb") {
+            bail!("query_kind 仅支持 keyword、imdb 或 tmdb");
         }
 
         let page = args["page"].as_u64().unwrap_or(1).clamp(1, 50) as usize;
@@ -445,17 +445,29 @@ impl Tool for PtSitesDetailTool {
 
         let mut out = serde_json::to_value(&summary)?;
         if include_file_summary {
-            let files = pt_sites::fetch_torrent_files(&site, &cookie, &torrent_id).await?;
-            let total_bytes: u64 = files.iter().filter_map(|f| f.size_bytes).sum();
-            if let Some(obj) = out.as_object_mut() {
-                obj.insert(
-                    "file_summary".into(),
-                    json!({
-                        "file_count": files.len(),
-                        "total_size_bytes": total_bytes,
-                        "total_size_human": format_bytes(total_bytes),
-                    }),
-                );
+            match pt_sites::fetch_torrent_files(&site, &cookie, &torrent_id).await {
+                Ok(files) => {
+                    let total_bytes: u64 = files.iter().filter_map(|f| f.size_bytes).sum();
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert(
+                            "file_summary".into(),
+                            json!({
+                                "file_count": files.len(),
+                                "total_size_bytes": total_bytes,
+                                "total_size_human": format_bytes(total_bytes),
+                            }),
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("file_summary".into(), Value::Null);
+                        obj.insert(
+                            "file_summary_error".into(),
+                            Value::String(e.to_string()),
+                        );
+                    }
+                }
             }
         }
         Ok(ToolOutput::plain(compact_json(&out)?))

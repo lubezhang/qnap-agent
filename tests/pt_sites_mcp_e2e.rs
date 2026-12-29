@@ -747,9 +747,9 @@ async fn spawn_mock_tbdev_site() -> String {
                         <a href="/logout.php" data-post="/logout.php">Logout</a>
                     </nav>
                     <table class="browse">
-                        <tr><th>Name</th><th>Size</th><th>Seeders</th><th>Leechers</th></tr>
+                        <tr><th>Name</th><th>Size</th><th><img alt="Seeders" src="/s.png"></th><th><img title="Leechers" src="/l.png"></th></tr>
                         <tr>
-                            <td><a href="/details.php?id=555"><b>Tom and Jerry Complete 1080p</b></a></td>
+                            <td><a href="/details.php?id=555"><b>Tom and Jerry Complete 1080p</b></a> <img alt="Freeleech" src="/fl.png"></td>
                             <td>42.00 GiB</td>
                             <td>31</td>
                             <td>2</td>
@@ -758,6 +758,27 @@ async fn spawn_mock_tbdev_site() -> String {
                     </body></html>"#,
                 )
                 .into_response()
+            }),
+        )
+        .route(
+            "/details.php",
+            get(|headers: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+                if !check_cookie(&headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                if q.get("filelist").map(String::as_str) == Some("1") {
+                    return Html(
+                        r#"<!doctype html><html><body>
+                        <table>
+                            <tr><th>Path</th><th>Size</th></tr>
+                            <tr><td>Tom.and.Jerry.E01.mkv</td><td>1.20 GiB</td></tr>
+                        </table>
+                        </body></html>"#,
+                    )
+                    .into_response();
+                }
+                Html("<html><body><h1>Tom and Jerry Complete 1080p</h1><div>Size: 42.00 GiB Seeders: 31 Leechers: 2</div></body></html>")
+                    .into_response()
             }),
         );
 
@@ -902,6 +923,37 @@ async fn pt_sites_unit3d_and_tbdev_profiles_e2e() {
     assert_eq!(v["results"][0]["items"][0]["torrent_id"], "9001");
     assert_eq!(v["results"][0]["items"][0]["promotion"], "2X FREE");
     assert_eq!(v["results"][1]["items"][0]["torrent_id"], "555");
+    assert_eq!(v["results"][1]["items"][0]["seeders"], 31);
+    assert_eq!(v["results"][1]["items"][0]["promotion"], "FREE");
+
+    // TBDev file list via /details.php?id=555&filelist=1
+    let out = state
+        .tools
+        .get("pt_sites_files")
+        .unwrap()
+        .execute(&ctx, json!({ "site_id": "retrotoon", "torrent_id": "555" }))
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(v["files"][0]["path"], "Tom.and.Jerry.E01.mkv");
+
+    // UNIT3D TMDB search mode
+    let out = state
+        .tools
+        .get("pt_sites_search")
+        .unwrap()
+        .execute(
+            &ctx,
+            json!({
+                "site_ids": ["darkpeers"],
+                "query": "693134",
+                "query_kind": "tmdb"
+            }),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(v["succeeded"], 1);
 
     // UNIT3D files & push to Transmission
     let out = state
