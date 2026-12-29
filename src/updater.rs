@@ -145,8 +145,8 @@ pub struct UpdaterConfig {
     pub auto_install: bool,
     #[serde(default = "default_repo")]
     pub repo: String,
-    #[serde(default = "default_interval_hours")]
-    pub check_interval_hours: u32,
+    #[serde(default = "default_interval_minutes")]
+    pub check_interval_minutes: u32,
     #[serde(default)]
     pub include_prerelease: bool,
     #[serde(default)]
@@ -165,8 +165,8 @@ fn default_repo() -> String {
     crate::APP_GITHUB_REPO.to_string()
 }
 
-fn default_interval_hours() -> u32 {
-    6
+fn default_interval_minutes() -> u32 {
+    360
 }
 
 fn default_api_base() -> String {
@@ -179,7 +179,7 @@ impl Default for UpdaterConfig {
             enabled: true,
             auto_install: false,
             repo: default_repo(),
-            check_interval_hours: default_interval_hours(),
+            check_interval_minutes: default_interval_minutes(),
             include_prerelease: false,
             mirror_prefix: None,
             http_proxy: None,
@@ -193,6 +193,7 @@ pub struct UpdaterConfigView {
     pub enabled: bool,
     pub auto_install: bool,
     pub repo: String,
+    pub check_interval_minutes: u32,
     pub check_interval_hours: u32,
     pub include_prerelease: bool,
     pub mirror_prefix: Option<String>,
@@ -206,6 +207,7 @@ pub struct UpdateConfigInput {
     pub enabled: Option<bool>,
     pub auto_install: Option<bool>,
     pub repo: Option<String>,
+    pub check_interval_minutes: Option<u32>,
     pub check_interval_hours: Option<u32>,
     pub include_prerelease: Option<bool>,
     /// Empty string clears mirror_prefix; omitted preserves existing value.
@@ -530,8 +532,10 @@ impl UpdaterService {
             validate_repo_slug(&trimmed)?;
             current.repo = trimmed;
         }
-        if let Some(hours) = input.check_interval_hours {
-            current.check_interval_hours = hours.clamp(1, 168);
+        if let Some(minutes) = input.check_interval_minutes {
+            current.check_interval_minutes = minutes.clamp(1, 10080);
+        } else if let Some(hours) = input.check_interval_hours {
+            current.check_interval_minutes = hours.saturating_mul(60).clamp(1, 10080);
         }
         if let Some(pre) = input.include_prerelease {
             current.include_prerelease = pre;
@@ -587,10 +591,10 @@ impl UpdaterService {
                 &current.repo,
                 "ok",
                 &format!(
-                    "enabled={} auto_install={} interval={}h prerelease={}",
+                    "enabled={} auto_install={} interval={}m prerelease={}",
                     current.enabled,
                     current.auto_install,
-                    current.check_interval_hours,
+                    current.check_interval_minutes,
                     current.include_prerelease
                 ),
             )?;
@@ -602,7 +606,7 @@ impl UpdaterService {
             let mut st = self.state.write().expect("updater state lock poisoned");
             st.config = view;
             st.next_check_at = if current.enabled {
-                Some(Utc::now() + ChronoDuration::hours(current.check_interval_hours as i64))
+                Some(Utc::now() + ChronoDuration::minutes(current.check_interval_minutes as i64))
             } else {
                 None
             };
@@ -647,7 +651,7 @@ impl UpdaterService {
 
         let now = Utc::now();
         let next_check = if cfg.enabled {
-            Some(now + ChronoDuration::hours(cfg.check_interval_hours as i64))
+            Some(now + ChronoDuration::minutes(cfg.check_interval_minutes as i64))
         } else {
             None
         };
@@ -1477,10 +1481,10 @@ impl UpdaterService {
                     }
                 }
 
-                let wait_hours = load_updater_config(&svc.storage)
-                    .check_interval_hours
-                    .clamp(1, 168);
-                let sleep_dur = Duration::from_secs(wait_hours as u64 * 3600);
+                let wait_minutes = load_updater_config(&svc.storage)
+                    .check_interval_minutes
+                    .clamp(1, 10080);
+                let sleep_dur = Duration::from_secs(wait_minutes as u64 * 60);
                 tokio::select! {
                     _ = tokio::time::sleep(sleep_dur) => {}
                     _ = svc.wakeup.notified() => {}
@@ -1995,16 +1999,31 @@ fn load_updater_config(storage: &Storage) -> UpdaterConfig {
         .with_core_read(|c| core_repo::get_setting(c, UPDATER_SETTINGS_KEY))
         .ok()
         .flatten()
-        .and_then(|v| serde_json::from_value::<UpdaterConfig>(v).ok())
+        .and_then(|v| {
+            let legacy_hours = v
+                .get("check_interval_hours")
+                .and_then(|h| h.as_u64())
+                .map(|h| (h as u32).saturating_mul(60));
+            let has_minutes = v.get("check_interval_minutes").is_some();
+            serde_json::from_value::<UpdaterConfig>(v).ok().map(|mut cfg| {
+                if !has_minutes && let Some(mins) = legacy_hours {
+                    cfg.check_interval_minutes = mins.clamp(1, 10080);
+                }
+                cfg.check_interval_minutes = cfg.check_interval_minutes.clamp(1, 10080);
+                cfg
+            })
+        })
         .unwrap_or_default()
 }
 
 fn to_config_view(cfg: &UpdaterConfig, vault: &dyn SandboxVault) -> UpdaterConfigView {
+    let mins = cfg.check_interval_minutes.clamp(1, 10080);
     UpdaterConfigView {
         enabled: cfg.enabled,
         auto_install: cfg.auto_install,
         repo: cfg.repo.clone(),
-        check_interval_hours: cfg.check_interval_hours,
+        check_interval_minutes: mins,
+        check_interval_hours: mins.div_ceil(60).max(1),
         include_prerelease: cfg.include_prerelease,
         mirror_prefix: cfg.mirror_prefix.clone(),
         http_proxy: cfg.http_proxy.clone(),

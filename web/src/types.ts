@@ -261,7 +261,8 @@ export interface UpdaterConfigView {
   enabled: boolean;
   auto_install: boolean;
   repo: string;
-  check_interval_hours: number;
+  check_interval_minutes: number;
+  check_interval_hours?: number;
   include_prerelease: boolean;
   mirror_prefix: string | null;
   http_proxy: string | null;
@@ -273,6 +274,7 @@ export interface UpdateConfigInput {
   enabled?: boolean;
   auto_install?: boolean;
   repo?: string;
+  check_interval_minutes?: number;
   check_interval_hours?: number;
   include_prerelease?: boolean;
   mirror_prefix?: string;

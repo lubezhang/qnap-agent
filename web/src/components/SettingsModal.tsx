@@ -82,7 +82,7 @@ export function SettingsModal() {
   const [updAutoInstall, setUpdAutoInstall] = useState(false);
   const [updPrerelease, setUpdPrerelease] = useState(false);
   const [updRepo, setUpdRepo] = useState('lubezhang/qnap-agent');
-  const [updInterval, setUpdInterval] = useState(6);
+  const [updInterval, setUpdInterval] = useState(360);
   const [updMirror, setUpdMirror] = useState('');
   const [updProxy, setUpdProxy] = useState('');
   const [updToken, setUpdToken] = useState('');
@@ -129,7 +129,7 @@ export function SettingsModal() {
           setUpdAutoInstall(st.config.auto_install);
           setUpdPrerelease(st.config.include_prerelease);
           setUpdRepo(st.config.repo);
-          setUpdInterval(st.config.check_interval_hours);
+          setUpdInterval(st.config.check_interval_minutes ?? (st.config.check_interval_hours || 6) * 60);
           setUpdMirror(st.config.mirror_prefix || '');
           setUpdProxy(st.config.http_proxy || '');
           setUpdToken('');
@@ -485,7 +485,7 @@ export function SettingsModal() {
         auto_install: updAutoInstall,
         include_prerelease: updPrerelease,
         repo: updRepo.trim(),
-        check_interval_hours: Number(updInterval) || 6,
+        check_interval_minutes: Number(updInterval) || 360,
         mirror_prefix: updMirror.trim(),
         http_proxy: updProxy.trim(),
         github_token: updToken.trim() || undefined,
@@ -1411,13 +1411,13 @@ export function SettingsModal() {
                     />
                   </div>
                   <div>
-                    <div class="mb-1" style={{ color: 'var(--text-secondary)' }}>检查周期（1–168 小时）</div>
+                    <div class="mb-1" style={{ color: 'var(--text-secondary)' }}>检查周期（1–10080 分钟）</div>
                     <input
                       type="number"
                       min={1}
-                      max={168}
+                      max={10080}
                       value={updInterval}
-                      onInput={(e) => setUpdInterval(Number((e.target as HTMLInputElement).value) || 6)}
+                      onInput={(e) => setUpdInterval(Number((e.target as HTMLInputElement).value) || 360)}
                       class="w-full px-2.5 py-1.5 rounded-lg border font-mono outline-none"
                       style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
                     />

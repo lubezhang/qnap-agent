@@ -174,7 +174,7 @@ async fn github_updater_end_to_end_check_download_verify_and_audit() {
             "enabled": true,
             "auto_install": false,
             "repo": "lubezhang/qnap-agent",
-            "check_interval_hours": 12,
+            "check_interval_minutes": 30,
             "api_base_url": mock_base,
             "github_token": gh_secret,
         })),
