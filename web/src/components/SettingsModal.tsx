@@ -1071,10 +1071,14 @@ export function SettingsModal() {
                         </span>
                       ) : null}
                     </div>
-                    <div class="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                    <div
+                      class="text-[11px] mt-0.5"
+                      style={{ color: 'var(--text-secondary)' }}
+                      title={upd?.qpkg_root || undefined}
+                    >
                       {upd?.can_self_install
-                        ? `QTS 原地升级就绪（${upd.qpkg_root}），升级前自动备份二进制，健康检查失败自动回滚`
-                        : '当前为非 QTS 宿主机：支持检查、下载与 SHA-256 校验，安装需在 QNAP App Center 执行'}
+                        ? '支持在线升级与失败自动回滚'
+                        : '支持在线检查与校验，请在 QNAP App Center 安装'}
                     </div>
                   </div>
                   <div class="flex items-center gap-2">
@@ -1175,10 +1179,10 @@ export function SettingsModal() {
                   );
                 })()}
 
-                {/* Last upgrade / rollback outcome */}
+                {/* Last upgrade / rollback outcome (compact single-line when succeeded) */}
                 {upd?.last_install && (
                   <div
-                    class="p-2.5 rounded-lg border text-[11px]"
+                    class="px-3 py-2 rounded-lg border text-[11px] flex flex-wrap items-center justify-between gap-2"
                     style={{
                       background:
                         upd.last_install.status === 'succeeded'
@@ -1190,34 +1194,38 @@ export function SettingsModal() {
                           : 'var(--warn)',
                     }}
                   >
-                    <div class="font-medium">
-                      上次升级记录（v{upd.last_install.from_version} → v{upd.last_install.to_version}）：
+                    <span class="font-medium">
+                      上次升级：v{upd.last_install.from_version} → v{upd.last_install.to_version} ·{' '}
                       {upd.last_install.status === 'succeeded'
-                        ? '升级成功'
+                        ? '成功'
                         : upd.last_install.status === 'rolled_back'
-                          ? '已自动回滚至旧版'
+                          ? '已回滚'
                           : upd.last_install.status}
-                    </div>
-                    <div class="opacity-85 mt-0.5">
-                      {upd.last_install.message}（{formatDateTime(upd.last_install.finished_at)}）
-                    </div>
+                    </span>
+                    <span class="opacity-80 font-mono text-[10.5px]">
+                      {formatDateTime(upd.last_install.finished_at)}
+                    </span>
+                    {upd.last_install.status !== 'succeeded' && upd.last_install.message && (
+                      <div class="w-full opacity-85">{upd.last_install.message}</div>
+                    )}
                   </div>
                 )}
 
-                {/* Release details */}
+                {/* Release details (shown only when an update is available or release notes exist) */}
                 {upd?.latest && (() => {
                   const cleanBody = (upd.latest.body || '')
                     .split('\n')
                     .filter((line) => !/github\.com|full changelog/i.test(line))
                     .join('\n')
                     .trim();
+                  if (!upd.update_available && !cleanBody) return null;
                   return (
                     <div
                       class="p-3 rounded-lg border space-y-1.5"
                       style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-subtle)' }}
                     >
                       <div class="flex flex-wrap items-center justify-between gap-2">
-                        <div class="font-medium">
+                        <div class="font-medium text-xs">
                           {upd.latest.name}
                           {upd.latest.prerelease && (
                             <span
@@ -1228,10 +1236,9 @@ export function SettingsModal() {
                             </span>
                           )}
                         </div>
-                      </div>
-                      <div class="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                        安装包：{upd.latest.asset_name}（{formatBytes(upd.latest.asset_size)}）
-                        {upd.latest.checksum_url ? ' · 含 SHA256 校验' : ''}
+                        <span class="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          {formatBytes(upd.latest.asset_size)}
+                        </span>
                       </div>
                       {cleanBody && (
                         <pre
