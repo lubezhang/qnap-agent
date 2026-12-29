@@ -654,27 +654,44 @@ pub fn list_unfinished_assignments(conn: &Connection) -> Result<Vec<Assignment>>
         "SELECT id, thread_id, bot_id, status, prompt, question_json, evidence_json, error, created_at, updated_at
          FROM assignments WHERE status NOT IN ('completed', 'failed', 'cancelled') ORDER BY created_at ASC",
     )?;
-    let rows = stmt.query_map([], |r| {
-        let q_opt: Option<String> = r.get(5)?;
-        let ev_str: String = r.get(6)?;
-        Ok(Assignment {
-            id: r.get(0)?,
-            thread_id: r.get(1)?,
-            bot_id: r.get(2)?,
-            status: AssignmentStatus::from_str_lossy(&r.get::<_, String>(3)?),
-            prompt: r.get(4)?,
-            question_json: q_opt.and_then(|s| serde_json::from_str(&s).ok()),
-            evidence: serde_json::from_str::<TurnEvidence>(&ev_str).unwrap_or_default(),
-            error: r.get(7)?,
-            created_at: parse_dt(&r.get::<_, String>(8)?),
-            updated_at: parse_dt(&r.get::<_, String>(9)?),
-        })
-    })?;
+    let rows = stmt.query_map([], map_assignment_row)?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);
     }
     Ok(out)
+}
+
+pub fn list_recent_assignments(conn: &Connection, limit: usize) -> Result<Vec<Assignment>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, bot_id, status, prompt, question_json, evidence_json, error, created_at, updated_at
+         FROM assignments
+         ORDER BY updated_at DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], map_assignment_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn map_assignment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Assignment> {
+    let q_opt: Option<String> = r.get(5)?;
+    let ev_str: String = r.get(6)?;
+    Ok(Assignment {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        bot_id: r.get(2)?,
+        status: AssignmentStatus::from_str_lossy(&r.get::<_, String>(3)?),
+        prompt: r.get(4)?,
+        question_json: q_opt.and_then(|s| serde_json::from_str(&s).ok()),
+        evidence: serde_json::from_str::<TurnEvidence>(&ev_str).unwrap_or_default(),
+        error: r.get(7)?,
+        created_at: parse_dt(&r.get::<_, String>(8)?),
+        updated_at: parse_dt(&r.get::<_, String>(9)?),
+    })
 }
 
 // --- Hash-Chained Audit Log ---

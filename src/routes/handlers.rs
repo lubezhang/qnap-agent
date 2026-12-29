@@ -160,6 +160,7 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
         let rooms = core_repo::list_rooms(c)?;
         let groups = core_repo::list_bot_groups(c)?;
         let threads = core_repo::list_threads(c)?;
+        let assignments = core_repo::list_recent_assignments(c, 80)?;
         let allowed_roots = core_repo::get_allowed_roots(c)?;
         let theme = core_repo::get_setting(c, "theme")?
             .and_then(|v| v.as_str().map(String::from))
@@ -170,6 +171,7 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
             "rooms": rooms,
             "groups": groups,
             "threads": threads,
+            "assignments": assignments,
             "allowed_roots": allowed_roots,
             "theme": theme,
         }))
@@ -310,6 +312,17 @@ pub async fn list_audit(State(state): State<AppState>, Query(q): Query<LimitQuer
         Ok(json!({ "entries": entries, "chain_valid": chain_valid }))
     }) {
         Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn list_assignments(State(state): State<AppState>, Query(q): Query<LimitQuery>) -> Response {
+    let limit = q.limit.unwrap_or(80).clamp(1, 200);
+    match state
+        .storage
+        .with_core_read(|c| core_repo::list_recent_assignments(c, limit))
+    {
+        Ok(entries) => Json(json!({ "assignments": entries })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

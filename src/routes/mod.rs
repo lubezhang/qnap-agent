@@ -91,7 +91,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/shared-memory/{name}",
             get(handlers::get_shared_memory).put(handlers::put_shared_memory),
         )
-        // Approval / Question Requests & Undo
+        // Approval / Question Requests, Assignments Inbox & Undo
+        .route("/api/assignments", get(handlers::list_assignments))
         .route("/api/requests/{req_id}/respond", post(handlers::respond_request))
         .route("/api/undo", get(handlers::list_undo))
         .route("/api/undo/{undo_id}/revert", post(handlers::revert_undo))

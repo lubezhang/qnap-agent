@@ -627,6 +627,20 @@ impl RuntimeEngine {
         }
     }
 
+    fn save_and_emit_assignment(&self, assignment: &Assignment) {
+        let _ = self
+            .storage
+            .with_core_write(|c| core_repo::upsert_assignment(c, assignment));
+        if let Ok(val) = serde_json::to_value(assignment) {
+            self.bus.emit(
+                "assignment.updated",
+                Some(assignment.thread_id.clone()),
+                Some(assignment.bot_id.clone()),
+                val,
+            );
+        }
+    }
+
     async fn execute_bot_turn(
         self: &Arc<Self>,
         thread: Thread,
@@ -635,30 +649,47 @@ impl RuntimeEngine {
         authority: Authority,
         active: Arc<ActiveThreadHandle>,
     ) {
-        let Ok(_permit) = self.slots.acquire().await else {
-            return;
-        };
-
         let Ok(Some(bot)) = self.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) else {
             return;
         };
         let approval_mode = thread.approval_override.unwrap_or(bot.approval_mode);
         let assignment_id = Uuid::now_v7().to_string();
+        let now = Utc::now();
         let mut assignment = Assignment {
             id: assignment_id.clone(),
             thread_id: thread.id.clone(),
             bot_id: bot.id.clone(),
-            status: AssignmentStatus::Running,
+            status: AssignmentStatus::Queued,
             prompt: prompt.clone(),
             question_json: None,
             evidence: TurnEvidence::default(),
             error: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: now,
+            updated_at: now,
         };
-        let _ = self
-            .storage
-            .with_core_write(|c| core_repo::upsert_assignment(c, &assignment));
+
+        let _permit = match self.slots.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => {
+                // Concurrency slots are full: publish explicit `queued` status while waiting
+                self.save_and_emit_assignment(&assignment);
+                match self.slots.acquire().await {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                }
+            }
+        };
+
+        if active.cancelled.load(Ordering::Acquire) {
+            assignment.status = AssignmentStatus::Cancelled;
+            assignment.updated_at = Utc::now();
+            self.save_and_emit_assignment(&assignment);
+            return;
+        }
+
+        assignment.status = AssignmentStatus::Running;
+        assignment.updated_at = Utc::now();
+        self.save_and_emit_assignment(&assignment);
 
         self.bus.emit(
             "turn.started",
@@ -732,9 +763,7 @@ impl RuntimeEngine {
             if active.cancelled.load(Ordering::Acquire) {
                 assignment.status = AssignmentStatus::Cancelled;
                 assignment.updated_at = Utc::now();
-                let _ = self
-                    .storage
-                    .with_core_write(|c| core_repo::upsert_assignment(c, &assignment));
+                self.save_and_emit_assignment(&assignment);
                 self.bus.flush_deltas();
                 self.bus.emit(
                     "turn.completed",
@@ -812,7 +841,8 @@ impl RuntimeEngine {
                 Err(_) => {
                     if active.cancelled.load(Ordering::Acquire) {
                         assignment.status = AssignmentStatus::Cancelled;
-                        let _ = self.storage.with_core_write(|c| core_repo::upsert_assignment(c, &assignment));
+                        assignment.updated_at = Utc::now();
+                        self.save_and_emit_assignment(&assignment);
                         return;
                     }
                     self.finish_with_error(&thread, &bot, &mut assignment, "模型流式任务异常中止");
@@ -951,9 +981,7 @@ impl RuntimeEngine {
 
         assignment.status = AssignmentStatus::Completed;
         assignment.updated_at = Utc::now();
-        let _ = self
-            .storage
-            .with_core_write(|c| core_repo::upsert_assignment(c, &assignment));
+        self.save_and_emit_assignment(&assignment);
 
         if !redacted_content.is_empty() {
             self.memory
@@ -1021,9 +1049,7 @@ impl RuntimeEngine {
         assignment.status = AssignmentStatus::Failed;
         assignment.error = Some(redacted.clone());
         assignment.updated_at = Utc::now();
-        let _ = self
-            .storage
-            .with_core_write(|c| core_repo::upsert_assignment(c, assignment));
+        self.save_and_emit_assignment(assignment);
 
         let msg = MessageRecord {
             id: Uuid::now_v7().to_string(),

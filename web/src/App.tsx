@@ -5,6 +5,7 @@ import { BotPanel } from './components/BotPanel';
 import { BrandIcon } from './components/BrandIcon';
 import { ChatStream } from './components/ChatStream';
 import { CreateBotModal } from './components/CreateBotModal';
+import { InboxPanel } from './components/InboxPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { UndoDrawer } from './components/UndoDrawer';
@@ -19,6 +20,7 @@ import {
   openSettings,
   pressure,
   quickCreateBot,
+  rightPanelMode,
   showUndoDrawer,
   theme,
   toastMessage,
@@ -201,10 +203,10 @@ export function App() {
         {/* Center Floating Rounded Chat Stage */}
         <ChatStream />
 
-        {/* Desktop Right Inspector Panel (collapsible) */}
+        {/* Desktop Right Inspector / Inbox Panel (collapsible) */}
         {desktopRightOpen.value && (
           <div class="hidden lg:flex h-full">
-            <BotPanel />
+            {rightPanelMode.value === 'inbox' ? <InboxPanel /> : <BotPanel />}
           </div>
         )}
 
@@ -215,7 +217,7 @@ export function App() {
             onClick={() => (mobileRightOpen.value = false)}
           >
             <div class="h-full shadow-2xl" onClick={(e) => e.stopPropagation()}>
-              <BotPanel />
+              {rightPanelMode.value === 'inbox' ? <InboxPanel /> : <BotPanel />}
             </div>
           </div>
         )}

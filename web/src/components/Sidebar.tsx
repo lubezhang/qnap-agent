@@ -3,20 +3,25 @@ import { api } from '../api/client';
 import {
   activeBot,
   activeThreadId,
+  assignments,
   bots,
+  desktopRightOpen,
   getBotLiveStatus,
   groups,
   loadBootstrap,
   mobileLeftOpen,
+  mobileRightOpen,
   openBotInspector,
   openSettings,
   pendingRequests,
   quickCreateBot,
+  rightPanelMode,
   rooms,
   selectThread,
   showToast,
   showUndoDrawer,
   threads,
+  toggleInbox,
   undoEntries,
 } from '../state/store';
 import type { BotGroup, BotProfile, Room, RoutingMode } from '../types';
@@ -284,6 +289,16 @@ export function Sidebar() {
   const currentThread = threads.value.find((t) => t.id === activeThreadId.value) || null;
   const activeUndoCount = undoEntries.value.filter((u) => !u.reverted).length;
   const pendingCount = pendingRequests.value.length;
+  const activeTaskCount = assignments.value.filter(
+    (a) =>
+      a.status === 'running' ||
+      a.status === 'queued' ||
+      a.status === 'waiting' ||
+      a.status === 'needs_input',
+  ).length;
+  const inboxActive =
+    rightPanelMode.value === 'inbox' &&
+    (desktopRightOpen.value || mobileRightOpen.value);
 
   function toggleGroupCollapsed(name: string) {
     setCollapsedGroups((prev) => {
@@ -820,20 +835,21 @@ export function Sidebar() {
           </svg>
         </button>
 
-        {/* Inbox / Undo tray button */}
+        {/* Inbox button (task execution status panel) */}
         <button
           type="button"
-          onClick={() => (showUndoDrawer.value = true)}
+          onClick={() => toggleInbox()}
+          data-active={inboxActive ? 'true' : 'false'}
           class="om-icon-btn w-8 h-8 shrink-0 relative"
-          title="撤销账本与待办"
+          title="收件箱（查看任务执行中、排队中与完成状态）"
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
             <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
             <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
           </svg>
-          {(pendingCount > 0 || activeUndoCount > 0) && (
+          {(pendingCount > 0 || activeTaskCount > 0) && (
             <span
-              class="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
+              class="absolute top-1 right-1 w-1.5 h-1.5 rounded-full animate-pulse"
               style={{ background: pendingCount > 0 ? 'var(--warn)' : 'var(--accent)' }}
             />
           )}

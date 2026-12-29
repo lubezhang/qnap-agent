@@ -251,6 +251,9 @@ export const api = {
       body: JSON.stringify({ content, expectedHash }),
     }),
 
+  listAssignments: (limit = 80) =>
+    request<{ assignments: import('../types').Assignment[] }>(`/api/assignments?limit=${limit}`),
+
   respondRequest: (
     reqId: string,
     payload: { decision: string; selected?: string[]; free_text?: string },

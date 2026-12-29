@@ -20,6 +20,7 @@ import {
   mobileRightOpen,
   openSettings,
   providers,
+  rightPanelMode,
   rooms,
   runningThreads,
   selectThread,
@@ -1130,8 +1131,14 @@ export function ChatStream() {
             type="button"
             onClick={() => {
               if (window.innerWidth >= 1024) {
-                desktopRightOpen.value = !desktopRightOpen.value;
+                if (desktopRightOpen.value && rightPanelMode.value === 'inbox') {
+                  rightPanelMode.value = 'inspector';
+                } else {
+                  rightPanelMode.value = 'inspector';
+                  desktopRightOpen.value = !desktopRightOpen.value;
+                }
               } else {
+                rightPanelMode.value = 'inspector';
                 mobileRightOpen.value = true;
               }
             }}

@@ -1,6 +1,7 @@
 import { computed, signal } from '@preact/signals';
 import { api, onUnauthorized } from '../api/client';
 import type {
+  Assignment,
   BotGroup,
   BotProfile,
   MessageRecord,
@@ -32,6 +33,7 @@ export const theme = signal<'midnight' | 'daylight'>('midnight');
 export const pressure = signal<SystemPressure | null>(null);
 export const allTools = signal<ToolSpec[]>([]);
 export const pendingRequests = signal<PendingRequest[]>([]);
+export const assignments = signal<Assignment[]>([]);
 export const undoEntries = signal<UndoEntry[]>([]);
 
 export const activeThreadId = signal<string | null>(null);
@@ -56,6 +58,7 @@ export const showUndoDrawer = signal<boolean>(false);
 export const desktopRightOpen = signal<boolean>(true);
 export const mobileLeftOpen = signal<boolean>(false);
 export const mobileRightOpen = signal<boolean>(false);
+export const rightPanelMode = signal<'inspector' | 'inbox'>('inspector');
 export const botPanelCommand = signal<{ view: 'overview' | 'settings'; nonce: number } | null>(null);
 export const dismissedStarterThreads = signal<Record<string, boolean>>({});
 export const quickCreatingBot = signal<boolean>(false);
@@ -195,12 +198,40 @@ export function showToast(
 }
 
 export function openBotInspector(view: 'overview' | 'settings' = 'settings') {
+  rightPanelMode.value = 'inspector';
   if (window.innerWidth >= 1024) {
     desktopRightOpen.value = true;
   } else {
     mobileRightOpen.value = true;
   }
   botPanelCommand.value = { view, nonce: Date.now() };
+}
+
+export function toggleInbox() {
+  const isDesktop = window.innerWidth >= 1024;
+  const isOpen = isDesktop ? desktopRightOpen.value : mobileRightOpen.value;
+  if (isOpen && rightPanelMode.value === 'inbox') {
+    if (isDesktop) {
+      desktopRightOpen.value = false;
+    } else {
+      mobileRightOpen.value = false;
+    }
+    return;
+  }
+  rightPanelMode.value = 'inbox';
+  if (isDesktop) {
+    desktopRightOpen.value = true;
+  } else {
+    mobileRightOpen.value = true;
+  }
+}
+
+export function closeRightPanel() {
+  if (window.innerWidth >= 1024) {
+    desktopRightOpen.value = false;
+  } else {
+    mobileRightOpen.value = false;
+  }
 }
 
 export function getBotLiveStatus(botId: string): 'waiting' | 'working' | 'idle' {
@@ -276,6 +307,7 @@ export async function loadBootstrap() {
   allowedRoots.value = data.allowed_roots;
   pressure.value = data.pressure;
   allTools.value = data.tools;
+  assignments.value = data.assignments || [];
   pendingRequests.value = data.pending_requests;
   lastEventSeq = Math.max(lastEventSeq, data.latest_seq || 0);
   applyTheme(data.theme || 'midnight');
@@ -343,6 +375,7 @@ export function connectSse() {
     'item.completed',
     'request.opened',
     'request.resolved',
+    'assignment.updated',
     'undo.recorded',
     'memory.updated',
     'bot.created',
@@ -460,6 +493,16 @@ function reduceRuntimeEvent(type: string, ev: any) {
       }
       if (threadId) {
         void loadThreadMessages(threadId);
+      }
+      break;
+    }
+    case 'assignment.updated': {
+      const next = payload as Assignment;
+      if (next?.id) {
+        const rest = assignments.value.filter((a) => a.id !== next.id);
+        assignments.value = [next, ...rest]
+          .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+          .slice(0, 120);
       }
       break;
     }

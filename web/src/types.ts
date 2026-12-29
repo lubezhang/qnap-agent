@@ -110,6 +110,34 @@ export interface PendingRequest {
   expires_at: string;
 }
 
+export type AssignmentStatus =
+  | 'queued'
+  | 'running'
+  | 'needs_input'
+  | 'waiting'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface TurnEvidence {
+  outward: string[];
+  tool_calls: number;
+  steps: number;
+}
+
+export interface Assignment {
+  id: string;
+  thread_id: string;
+  bot_id: string;
+  status: AssignmentStatus;
+  prompt: string;
+  question_json?: any;
+  evidence: TurnEvidence;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface UndoEntry {
   id: string;
   thread_id: string | null;
@@ -270,6 +298,7 @@ export interface BootstrapData {
   rooms: Room[];
   groups?: BotGroup[];
   threads: Thread[];
+  assignments?: Assignment[];
   pending_requests: PendingRequest[];
   allowed_roots: string[];
   theme: 'midnight' | 'daylight';
