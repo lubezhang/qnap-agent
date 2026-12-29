@@ -134,6 +134,22 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+const CODE_CHEVRON_ICON =
+  `<svg class="om-code-icon om-icon-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+  `<path d="m6 9 6 6 6-6"></path>` +
+  `</svg>`;
+
+const CODE_COPY_ICON =
+  `<svg class="om-code-icon om-icon-copy" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+  `<rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>` +
+  `<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>` +
+  `</svg>`;
+
+const CODE_CHECK_ICON =
+  `<svg class="om-code-icon om-icon-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+  `<path d="M20 6 9 17l-5-5"></path>` +
+  `</svg>`;
+
 const codeRenderer = new marked.Renderer();
 codeRenderer.code = ({ text, lang }: { text: string; lang?: string }) => {
   const cleanLang = (lang || '').trim().split(/\s+/)[0] || 'code';
@@ -149,8 +165,8 @@ codeRenderer.code = ({ text, lang }: { text: string; lang?: string }) => {
     `<span class="om-code-lines">${lineCount} 行</span>` +
     `</span>` +
     `<span class="om-code-actions">` +
-    `<button type="button" class="om-code-btn" data-code-action="toggle">折叠</button>` +
-    `<button type="button" class="om-code-btn" data-code-action="copy">复制</button>` +
+    `<button type="button" class="om-code-btn" data-code-action="toggle" title="折叠" aria-label="折叠代码">${CODE_CHEVRON_ICON}</button>` +
+    `<button type="button" class="om-code-btn" data-code-action="copy" data-copied="false" title="复制" aria-label="复制代码">${CODE_COPY_ICON}${CODE_CHECK_ICON}</button>` +
     `</span>` +
     `</div>` +
     `<pre><code class="language-${escapedLang}">${escapedCode}</code></pre>` +
@@ -163,8 +179,29 @@ marked.setOptions({ breaks: true, gfm: true, renderer: codeRenderer });
 function renderMarkdown(md: string): string {
   const html = marked.parse(md || '', { async: false }) as string;
   return DOMPurify.sanitize(html, {
-    ADD_TAGS: ['button'],
-    ADD_ATTR: ['data-code-action', 'data-collapsed', 'type'],
+    ADD_TAGS: ['button', 'svg', 'path', 'rect'],
+    ADD_ATTR: [
+      'data-code-action',
+      'data-collapsed',
+      'data-copied',
+      'type',
+      'title',
+      'aria-label',
+      'aria-hidden',
+      'viewBox',
+      'width',
+      'height',
+      'fill',
+      'stroke',
+      'stroke-width',
+      'stroke-linecap',
+      'stroke-linejoin',
+      'd',
+      'x',
+      'y',
+      'rx',
+      'ry',
+    ],
   });
 }
 
@@ -980,8 +1017,11 @@ export function ChatStream() {
 
     if (action === 'toggle') {
       const collapsed = block.getAttribute('data-collapsed') === 'true';
-      block.setAttribute('data-collapsed', collapsed ? 'false' : 'true');
-      btn.textContent = collapsed ? '折叠' : '展开';
+      const nextCollapsed = !collapsed;
+      block.setAttribute('data-collapsed', nextCollapsed ? 'true' : 'false');
+      const label = nextCollapsed ? '展开' : '折叠';
+      btn.setAttribute('title', label);
+      btn.setAttribute('aria-label', `${label}代码`);
       return;
     }
 
@@ -990,12 +1030,15 @@ export function ChatStream() {
       const raw = codeEl?.textContent || '';
       if (!raw) return;
       void navigator.clipboard?.writeText(raw);
-      const prevLabel = btn.textContent || '复制';
-      btn.textContent = '已复制';
+      btn.setAttribute('data-copied', 'true');
+      btn.setAttribute('title', '已复制');
+      btn.setAttribute('aria-label', '已复制代码');
       showToast('已复制代码块');
       window.setTimeout(() => {
-        if (btn.textContent === '已复制') {
-          btn.textContent = prevLabel;
+        if (btn.getAttribute('data-copied') === 'true') {
+          btn.setAttribute('data-copied', 'false');
+          btn.setAttribute('title', '复制');
+          btn.setAttribute('aria-label', '复制代码');
         }
       }, 1500);
     }

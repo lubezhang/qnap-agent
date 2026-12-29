@@ -233,14 +233,14 @@ html[data-theme="daylight"] .md-body .om-code-header {
 .md-body .om-code-btn {
   display: inline-flex;
   align-items: center;
-  gap: 0.25rem;
-  padding: 0.16rem 0.5rem;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border-radius: 0.45rem;
   border: 1px solid var(--border-subtle);
   background: var(--bg-card);
   color: var(--text-secondary);
-  font-size: 11px;
-  line-height: 1.35;
   cursor: pointer;
   transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
 }
@@ -248,6 +248,27 @@ html[data-theme="daylight"] .md-body .om-code-header {
   color: var(--text-primary);
   border-color: var(--border-strong);
   background: var(--bg-elevated);
+}
+.md-body .om-code-icon {
+  display: block;
+  flex-shrink: 0;
+  transition: transform 150ms ease;
+}
+.md-body .om-code-block[data-collapsed="true"] .om-icon-chevron {
+  transform: rotate(-90deg);
+}
+.md-body .om-code-btn[data-code-action="copy"] .om-icon-check {
+  display: none;
+}
+.md-body .om-code-btn[data-code-action="copy"][data-copied="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.md-body .om-code-btn[data-code-action="copy"][data-copied="true"] .om-icon-copy {
+  display: none;
+}
+.md-body .om-code-btn[data-code-action="copy"][data-copied="true"] .om-icon-check {
+  display: block;
 }
 .md-body .om-code-block pre {
   margin: 0;
