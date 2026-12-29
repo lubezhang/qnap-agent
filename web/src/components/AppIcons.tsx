@@ -359,6 +359,19 @@ export function McpServiceBadgeIcon({
     );
   }
 
+  if (serviceId === 'builtin-transmission') {
+    return (
+      <IconFrame accent="#0EA5E9" size={size}>
+        <svg {...svgProps}>
+          <path d="M12 4.5v10.5" />
+          <path d="m8.2 11.2 3.8 3.8 3.8-3.8" />
+          <path d="M5 18.5h14" />
+          <path d="M8.5 4.5h7" opacity="0.55" />
+        </svg>
+      </IconFrame>
+    );
+  }
+
   // Custom MCP server badge
   return (
     <IconFrame accent="#2DD4BF" size={size}>

@@ -2,7 +2,7 @@ use crate::contracts::{
     ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotGroup, BotProfile,
     ComposioAppRecord, ComposioConfigRecord, McpServerRecord, McpToolInfo, MediaHubConfigRecord,
     MemoryGrant, ProviderKind, ProviderRecord, Room, RoutingMode, Thread, ThreadKind,
-    TurnEvidence, UndoAction, UndoEntry,
+    TransmissionConfigRecord, TurnEvidence, UndoAction, UndoEntry,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -1053,6 +1053,19 @@ pub fn get_media_hub_config(conn: &Connection) -> Result<MediaHubConfigRecord> {
 
 pub fn set_media_hub_config(conn: &Connection, cfg: &MediaHubConfigRecord) -> Result<()> {
     set_setting(conn, "media_hub_config", &serde_json::to_value(cfg)?)
+}
+
+// --- App Center: Transmission PT Download MCP Config ---
+
+pub fn get_transmission_config(conn: &Connection) -> Result<TransmissionConfigRecord> {
+    match get_setting(conn, "transmission_config")? {
+        Some(v) => Ok(serde_json::from_value(v).unwrap_or_default()),
+        None => Ok(TransmissionConfigRecord::default()),
+    }
+}
+
+pub fn set_transmission_config(conn: &Connection, cfg: &TransmissionConfigRecord) -> Result<()> {
+    set_setting(conn, "transmission_config", &serde_json::to_value(cfg)?)
 }
 
 fn map_composio_app_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ComposioAppRecord> {

@@ -463,6 +463,32 @@ export const api = {
     request<AppCenterOverview>('/api/app-center/media-hub/config', {
       method: 'DELETE',
     }),
+  putTransmissionConfig: (input: {
+    base_url?: string;
+    rpc_path?: string;
+    username?: string;
+    password?: string;
+    clear_password?: boolean;
+    auto_grant_primary?: boolean;
+  }) =>
+    request<{ overview: AppCenterOverview; probe_error?: string | null }>(
+      '/api/app-center/transmission/config',
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    ),
+  testTransmission: () =>
+    request<{ overview: AppCenterOverview; probe_error?: string | null }>(
+      '/api/app-center/transmission/test',
+      {
+        method: 'POST',
+      },
+    ),
+  deleteTransmissionConfig: () =>
+    request<AppCenterOverview>('/api/app-center/transmission/config', {
+      method: 'DELETE',
+    }),
   putComposioConfig: (input: {
     api_key?: string;
     base_url?: string;

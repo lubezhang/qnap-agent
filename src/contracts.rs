@@ -612,12 +612,72 @@ pub struct MediaHubConfigView {
     pub last_checked_at: Option<DateTime<Utc>>,
 }
 
+fn default_transmission_rpc_path() -> String {
+    "/transmission/rpc".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransmissionConfigRecord {
+    #[serde(default)]
+    pub configured: bool,
+    pub base_url: String,
+    #[serde(default = "default_transmission_rpc_path")]
+    pub rpc_path: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub server_version: Option<String>,
+    #[serde(default)]
+    pub rpc_version: Option<i64>,
+    #[serde(default)]
+    pub download_dir: Option<String>,
+    #[serde(default = "default_unconfigured")]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_checked_at: Option<DateTime<Utc>>,
+}
+
+impl Default for TransmissionConfigRecord {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            base_url: "http://127.0.0.1:9091".into(),
+            rpc_path: default_transmission_rpc_path(),
+            username: None,
+            server_version: None,
+            rpc_version: None,
+            download_dir: None,
+            status: "unconfigured".into(),
+            last_error: None,
+            last_checked_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransmissionConfigView {
+    pub configured: bool,
+    pub base_url: String,
+    pub rpc_path: String,
+    pub username: Option<String>,
+    pub has_password: bool,
+    pub server_version: Option<String>,
+    pub rpc_version: Option<i64>,
+    pub download_dir: Option<String>,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppCenterOverview {
     pub templates: Vec<BotTemplate>,
     pub builtin_mcp_services: Vec<BuiltinMcpService>,
     pub mcp_servers: Vec<McpServerRecord>,
     pub media_hub_config: MediaHubConfigView,
+    pub transmission_config: TransmissionConfigView,
     pub composio_config: ComposioConfigView,
     pub composio_apps: Vec<ComposioAppRecord>,
 }

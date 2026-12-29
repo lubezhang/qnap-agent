@@ -405,11 +405,26 @@ export interface MediaHubConfigView {
   last_checked_at: string | null;
 }
 
+export interface TransmissionConfigView {
+  configured: boolean;
+  base_url: string;
+  rpc_path: string;
+  username: string | null;
+  has_password: boolean;
+  server_version: string | null;
+  rpc_version: number | null;
+  download_dir: string | null;
+  status: 'unconfigured' | 'connected' | 'error' | string;
+  last_error: string | null;
+  last_checked_at: string | null;
+}
+
 export interface AppCenterOverview {
   templates: BotTemplate[];
   builtin_mcp_services: BuiltinMcpService[];
   mcp_servers: McpServerRecord[];
   media_hub_config: MediaHubConfigView;
+  transmission_config: TransmissionConfigView;
   composio_config: ComposioConfigView;
   composio_apps: ComposioAppRecord[];
 }

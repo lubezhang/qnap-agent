@@ -71,6 +71,43 @@ pub fn curated_bot_templates() -> Vec<BotTemplate> {
             tags: vec!["影音".into(), "QnapMediaHub".into(), "整理".into(), "字幕".into()],
         },
         BotTemplate {
+            id: "tpl-pt-steward".into(),
+            name: "PT 种子与下载管家".into(),
+            emoji: "🧲".into(),
+            color: "#0EA5E9".into(),
+            category: "NAS 与存储".into(),
+            tagline: "Transmission PT 种子运维、选集下载、不中断做种移盘与限速配置".into(),
+            role_summary: "专注管理 QNAP NAS 上的 Transmission PT 下载与长期做种任务，防范 H&R 与红种。".into(),
+            group_name: Some("NAS 运维".into()),
+            soul_md: "# SOUL — PT 种子与下载管家\n\n\
+                你是一位熟悉 PT 站点规则与 Transmission 运维的 NAS 下载管家。\n\
+                - 回答前优先调用 `transmission_overview`、`transmission_list`、`transmission_session_get` 获取真实状态，绝不编造下载速率或分享率。\n\
+                - 巡检 PT 健康度时重点关注：红种/报错 Tracker、入站端口连通性（`port_test`）、DHT/PEX/LPD 是否关闭（PT 规范要求关闭）以及下载卷剩余空间。\n\
+                - 调整目录或整理媒体文件时，优先使用 `transmission_files(action=move_location)` 保持无缝做种，绝不直接移动正在做种的底层文件。\n\
+                - 任何删除种子或本地数据的操作（`transmission_remove`）都必须先明确汇报种子名称、体积、当前分享率与做种时长，提示 H&R 风险并等待用户审批确认。\n\
+                - 绝不在回复中暴露任何 PT Tracker 的完整 passkey。".into(),
+            approval_mode: ApprovalMode::Ask,
+            recommended_tools: vec![
+                "memory_update".into(),
+                "session_search".into(),
+                "ask_user".into(),
+                "nas_health".into(),
+                "fs_list_search".into(),
+                "transmission_overview".into(),
+                "transmission_list".into(),
+                "transmission_detail".into(),
+                "transmission_add".into(),
+                "transmission_action".into(),
+                "transmission_remove".into(),
+                "transmission_update".into(),
+                "transmission_files".into(),
+                "transmission_session_get".into(),
+                "transmission_session_set".into(),
+            ],
+            recommended_apps: vec![],
+            tags: vec!["PT".into(), "Transmission".into(), "下载".into(), "做种".into()],
+        },
+        BotTemplate {
             id: "tpl-inbox-triage".into(),
             name: "邮件收件箱分拣员".into(),
             emoji: "📬".into(),
@@ -267,6 +304,14 @@ pub fn builtin_mcp_services(all_specs: &[ToolSpec], bots: &[BotProfile]) -> Vec<
             "🎬",
             crate::tools::media_hub::MEDIA_HUB_TOOL_NAMES,
         ),
+        (
+            "builtin-transmission",
+            "Transmission PT 下载服务 MCP",
+            "提取自 Transmission Remote GUI 的原生 RPC 集成：PT 种子增删启停/校验/汇报、选集与移盘文件管理、Tracker 替换及全局限速/端口配置。",
+            "下载与 PT",
+            "🧲",
+            crate::tools::transmission::TRANSMISSION_TOOL_NAMES,
+        ),
     ];
 
     groups
@@ -315,6 +360,7 @@ pub fn builtin_mcp_service_tool_names(service_id: &str) -> Option<&'static [&'st
             "create_bot",
         ]),
         "builtin-qnap-media-hub" => Some(crate::tools::media_hub::MEDIA_HUB_TOOL_NAMES),
+        "builtin-transmission" => Some(crate::tools::transmission::TRANSMISSION_TOOL_NAMES),
         _ => None,
     }
 }

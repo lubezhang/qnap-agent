@@ -1746,6 +1746,9 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
     let bots = state.storage.with_core_read(core_repo::list_bots)?;
     let mcp_servers = state.storage.with_core_read(core_repo::list_mcp_servers)?;
     let media_hub_cfg = state.storage.with_core_read(core_repo::get_media_hub_config)?;
+    let transmission_cfg = state
+        .storage
+        .with_core_read(core_repo::get_transmission_config)?;
     let comp_cfg = state.storage.with_core_read(core_repo::get_composio_config)?;
     let stored_apps = state.storage.with_core_read(core_repo::list_composio_apps)?;
 
@@ -1760,6 +1763,10 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
     let media_hub_configured = state
         .vault
         .has_secret(crate::integrations::media_hub::MEDIA_HUB_TOKEN_ALIAS);
+    let transmission_has_password = state
+        .vault
+        .has_secret(crate::integrations::transmission::TRANSMISSION_PASSWORD_ALIAS);
+    let transmission_configured = transmission_cfg.configured;
 
     Ok(crate::contracts::AppCenterOverview {
         templates,
@@ -1782,6 +1789,27 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
                 None
             },
             last_checked_at: media_hub_cfg.last_checked_at,
+        },
+        transmission_config: crate::contracts::TransmissionConfigView {
+            configured: transmission_configured,
+            base_url: transmission_cfg.base_url,
+            rpc_path: transmission_cfg.rpc_path,
+            username: transmission_cfg.username,
+            has_password: transmission_has_password,
+            server_version: transmission_cfg.server_version,
+            rpc_version: transmission_cfg.rpc_version,
+            download_dir: transmission_cfg.download_dir,
+            status: if transmission_configured {
+                transmission_cfg.status
+            } else {
+                "unconfigured".into()
+            },
+            last_error: if transmission_configured {
+                transmission_cfg.last_error
+            } else {
+                None
+            },
+            last_checked_at: transmission_cfg.last_checked_at,
         },
         composio_config: crate::contracts::ComposioConfigView {
             configured,
@@ -2445,6 +2473,254 @@ pub async fn delete_media_hub_config(State(state): State<AppState>) -> Response 
             &cfg.base_url,
             "ok",
             "disconnected QnapMediaHub MCP",
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PutTransmissionConfigInput {
+    pub base_url: Option<String>,
+    pub rpc_path: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub clear_password: Option<bool>,
+    pub auto_grant_primary: Option<bool>,
+}
+
+pub async fn put_transmission_config(
+    State(state): State<AppState>,
+    Json(input): Json<PutTransmissionConfigInput>,
+) -> Response {
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_transmission_config)
+        .unwrap_or_default();
+
+    let raw_url = input.base_url.as_deref().unwrap_or(&cfg.base_url);
+    let ep = match crate::integrations::transmission::normalize_endpoint(
+        raw_url,
+        input.rpc_path.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    cfg.base_url = ep.base_url.clone();
+    cfg.rpc_path = ep.rpc_path.clone();
+
+    if let Some(u) = input.username {
+        let trimmed = u.trim().to_string();
+        cfg.username = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+    }
+
+    if input.clear_password.unwrap_or(false) {
+        let _ = state
+            .vault
+            .delete_secret(crate::integrations::transmission::TRANSMISSION_PASSWORD_ALIAS);
+    } else if let Some(pwd) = input.password.as_deref().filter(|s| !s.is_empty()) {
+        if let Err(e) = state.vault.set_secret(
+            crate::integrations::transmission::TRANSMISSION_PASSWORD_ALIAS,
+            pwd,
+        ) {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+
+    let effective_password = state
+        .vault
+        .get_secret(crate::integrations::transmission::TRANSMISSION_PASSWORD_ALIAS)
+        .ok()
+        .flatten()
+        .map(|z| z.to_string())
+        .filter(|s| !s.is_empty());
+
+    let probe_res = crate::integrations::transmission::probe_connection(
+        &cfg.base_url,
+        &cfg.rpc_path,
+        cfg.username.as_deref(),
+        effective_password.as_deref(),
+    )
+    .await;
+
+    let now = Utc::now();
+    cfg.configured = true;
+    cfg.last_checked_at = Some(now);
+    let probe_error = match probe_res {
+        Ok(info) => {
+            cfg.server_version = Some(info.version);
+            cfg.rpc_version = Some(info.rpc_version);
+            cfg.download_dir = if info.download_dir.is_empty() {
+                None
+            } else {
+                Some(info.download_dir)
+            };
+            cfg.status = "connected".into();
+            cfg.last_error = None;
+            None
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            cfg.status = "error".into();
+            cfg.last_error = Some(msg.clone());
+            Some(msg)
+        }
+    };
+
+    let auto_grant = input.auto_grant_primary.unwrap_or(true) && cfg.status == "connected";
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_transmission_config(c, &cfg)?;
+        if auto_grant {
+            let bots = core_repo::list_bots(c)?;
+            let tr_tools = crate::tools::transmission::TRANSMISSION_TOOL_NAMES;
+            let any_bot_enabled = bots.iter().any(|b| {
+                !b.hidden && b.allowed_tools.iter().any(|t| tr_tools.contains(&t.as_str()))
+            });
+            if !any_bot_enabled
+                && let Some(mut primary) = bots.into_iter().find(|b| b.id == "xiaozhi" && !b.hidden)
+            {
+                for &t in tr_tools {
+                    if !primary.allowed_tools.iter().any(|x| x == t) {
+                        primary.allowed_tools.push(t.to_string());
+                    }
+                }
+                primary.updated_at = now;
+                core_repo::upsert_bot(c, &primary)?;
+            }
+        }
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.transmission.config",
+            &cfg.base_url,
+            &cfg.status,
+            cfg.last_error.as_deref().unwrap_or("connected"),
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(json!({
+            "overview": overview,
+            "probe_error": probe_error,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn test_transmission(State(state): State<AppState>) -> Response {
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_transmission_config)
+        .unwrap_or_default();
+    if !cfg.configured {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "尚未配置 Transmission RPC 连接信息",
+        );
+    }
+    let password = state
+        .vault
+        .get_secret(crate::integrations::transmission::TRANSMISSION_PASSWORD_ALIAS)
+        .ok()
+        .flatten()
+        .map(|z| z.to_string())
+        .filter(|s| !s.is_empty());
+
+    let now = Utc::now();
+    cfg.last_checked_at = Some(now);
+    let probe_error = match crate::integrations::transmission::probe_connection(
+        &cfg.base_url,
+        &cfg.rpc_path,
+        cfg.username.as_deref(),
+        password.as_deref(),
+    )
+    .await
+    {
+        Ok(info) => {
+            cfg.server_version = Some(info.version);
+            cfg.rpc_version = Some(info.rpc_version);
+            cfg.download_dir = if info.download_dir.is_empty() {
+                None
+            } else {
+                Some(info.download_dir)
+            };
+            cfg.status = "connected".into();
+            cfg.last_error = None;
+            None
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            cfg.status = "error".into();
+            cfg.last_error = Some(msg.clone());
+            Some(msg)
+        }
+    };
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_transmission_config(c, &cfg)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.transmission.test",
+            &cfg.base_url,
+            &cfg.status,
+            cfg.last_error.as_deref().unwrap_or("ok"),
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(json!({
+            "overview": overview,
+            "probe_error": probe_error,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn delete_transmission_config(State(state): State<AppState>) -> Response {
+    let _ = state
+        .vault
+        .delete_secret(crate::integrations::transmission::TRANSMISSION_PASSWORD_ALIAS);
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_transmission_config)
+        .unwrap_or_default();
+    cfg.configured = false;
+    cfg.username = None;
+    cfg.server_version = None;
+    cfg.rpc_version = None;
+    cfg.download_dir = None;
+    cfg.status = "unconfigured".into();
+    cfg.last_error = None;
+    cfg.last_checked_at = None;
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_transmission_config(c, &cfg)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.transmission.disconnect",
+            &cfg.base_url,
+            "ok",
+            "disconnected Transmission MCP",
         )?;
         Ok(())
     }) {

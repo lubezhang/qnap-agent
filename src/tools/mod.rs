@@ -2,6 +2,7 @@ pub mod builtin;
 pub mod fs_steward;
 pub mod media_hub;
 pub mod nas_sys;
+pub mod transmission;
 
 use crate::adapters::security::SandboxVault;
 use crate::config::AppConfig;
@@ -83,6 +84,16 @@ impl ToolRegistry {
             Arc::new(media_hub::MediaHubMetadataSearchTool),
             Arc::new(media_hub::MediaHubRematchTool),
             Arc::new(media_hub::MediaHubSubtitlesTool),
+            Arc::new(transmission::TransmissionOverviewTool),
+            Arc::new(transmission::TransmissionListTool),
+            Arc::new(transmission::TransmissionDetailTool),
+            Arc::new(transmission::TransmissionAddTool),
+            Arc::new(transmission::TransmissionActionTool),
+            Arc::new(transmission::TransmissionRemoveTool),
+            Arc::new(transmission::TransmissionUpdateTool),
+            Arc::new(transmission::TransmissionFilesTool),
+            Arc::new(transmission::TransmissionSessionGetTool),
+            Arc::new(transmission::TransmissionSessionSetTool),
         ];
         for t in all {
             tools.insert(t.spec().name.clone(), t);

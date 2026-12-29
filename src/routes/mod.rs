@@ -123,6 +123,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/app-center/media-hub/test", post(handlers::test_media_hub))
         .route(
+            "/api/app-center/transmission/config",
+            put(handlers::put_transmission_config).delete(handlers::delete_transmission_config),
+        )
+        .route(
+            "/api/app-center/transmission/test",
+            post(handlers::test_transmission),
+        )
+        .route(
             "/api/app-center/composio/config",
             put(handlers::put_composio_config),
         )

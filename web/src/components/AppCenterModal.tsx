@@ -157,6 +157,13 @@ export function AppCenterModal() {
   const [mhPassword, setMhPassword] = useState('');
   const [mhToken, setMhToken] = useState('');
 
+  // Transmission PT download MCP connection form
+  const [showTransmissionForm, setShowTransmissionForm] = useState(false);
+  const [trBaseUrl, setTrBaseUrl] = useState('http://127.0.0.1:9091');
+  const [trRpcPath, setTrRpcPath] = useState('/transmission/rpc');
+  const [trUsername, setTrUsername] = useState('');
+  const [trPassword, setTrPassword] = useState('');
+
   const visibleBots = useMemo(() => bots.value.filter((b) => !b.hidden), [bots.value]);
   const botMap = useMemo(() => {
     const m = new Map<string, BotProfile>();
@@ -175,6 +182,9 @@ export function AppCenterModal() {
       if (data.media_hub_config?.username) {
         setMhUsername(data.media_hub_config.username);
       }
+      setTrBaseUrl(data.transmission_config?.base_url || 'http://127.0.0.1:9091');
+      setTrRpcPath(data.transmission_config?.rpc_path || '/transmission/rpc');
+      setTrUsername(data.transmission_config?.username || '');
     } catch (err: any) {
       showToast(err?.message || '加载应用中心失败', 'error');
     } finally {
@@ -200,6 +210,7 @@ export function AppCenterModal() {
   const builtinServices = overview?.builtin_mcp_services || [];
   const customMcpServers = overview?.mcp_servers || [];
   const mediaHubConfig = overview?.media_hub_config;
+  const transmissionConfig = overview?.transmission_config;
   const composioConfig = overview?.composio_config;
   const composioApps = overview?.composio_apps || [];
 
@@ -496,6 +507,72 @@ export function AppCenterModal() {
       setOverview(next);
       setShowMediaHubForm(false);
       showToast('已断开 QnapMediaHub 媒体服务连接');
+    } catch (err: any) {
+      showToast(err?.message || '断开连接失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onSaveTransmissionConfig(e: Event) {
+    e.preventDefault();
+    const url = trBaseUrl.trim();
+    if (!url) {
+      showToast('请填写 Transmission RPC 服务地址', 'warn');
+      return;
+    }
+    setBusyKey('transmission:save');
+    try {
+      const res = await api.putTransmissionConfig({
+        base_url: url,
+        rpc_path: trRpcPath.trim() || '/transmission/rpc',
+        username: trUsername.trim(),
+        password: trPassword || undefined,
+      });
+      setOverview(res.overview);
+      setTrPassword('');
+      setShowTransmissionForm(false);
+      await loadBootstrap();
+      if (res.probe_error) {
+        showToast(`配置已保存，但连接测试失败：${res.probe_error}`, 'warn');
+      } else {
+        const ver = res.overview.transmission_config?.server_version;
+        showToast(`已连接 Transmission${ver ? ` ${ver}` : ''}`);
+      }
+    } catch (err: any) {
+      showToast(err?.message || '连接 Transmission 失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onTestTransmission() {
+    setBusyKey('transmission:test');
+    try {
+      const res = await api.testTransmission();
+      setOverview(res.overview);
+      if (res.probe_error) {
+        showToast(`Transmission 连接失败：${res.probe_error}`, 'warn');
+      } else {
+        const cfg = res.overview.transmission_config;
+        showToast(
+          `连接正常：Transmission${cfg.server_version ? ` ${cfg.server_version}` : ''}`,
+        );
+      }
+    } catch (err: any) {
+      showToast(err?.message || '测试连接失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onDisconnectTransmission() {
+    setBusyKey('transmission:disconnect');
+    try {
+      const next = await api.deleteTransmissionConfig();
+      setOverview(next);
+      setShowTransmissionForm(false);
+      showToast('已断开 Transmission PT 下载服务连接');
     } catch (err: any) {
       showToast(err?.message || '断开连接失败', 'error');
     } finally {
@@ -1190,13 +1267,19 @@ export function AppCenterModal() {
                   const isMediaHub = srv.id === 'builtin-qnap-media-hub';
                   const mhConnected = isMediaHub && mediaHubConfig?.status === 'connected';
                   const mhError = isMediaHub && mediaHubConfig?.status === 'error';
+                  const isTransmission = srv.id === 'builtin-transmission';
+                  const trConnected = isTransmission && transmissionConfig?.status === 'connected';
+                  const trError = isTransmission && transmissionConfig?.status === 'error';
+                  const isExternalBuiltin = isMediaHub || isTransmission;
+                  const extConnected = mhConnected || trConnected;
+                  const extError = mhError || trError;
                   return (
                     <div
                       key={srv.id}
                       class="p-3.5 rounded-2xl border flex flex-col gap-2"
                       style={{
                         background: 'var(--bg-card)',
-                        borderColor: mhError ? 'var(--warn)' : 'var(--border-subtle)',
+                        borderColor: extError ? 'var(--warn)' : 'var(--border-subtle)',
                       }}
                     >
                       <div class="flex items-start justify-between gap-2">
@@ -1205,15 +1288,21 @@ export function AppCenterModal() {
                           <div class="min-w-0">
                             <div class="flex items-center gap-1.5 flex-wrap">
                               <span class="font-semibold text-xs">{srv.name}</span>
-                              {(!isMediaHub || mhConnected) && (
+                              {(!isExternalBuiltin || extConnected) && (
                                 <span
                                   style={{ color: 'var(--accent)' }}
-                                  title={isMediaHub ? '已连接 QnapMediaHub' : '内置就绪'}
+                                  title={
+                                    isMediaHub
+                                      ? '已连接 QnapMediaHub'
+                                      : isTransmission
+                                        ? '已连接 Transmission'
+                                        : '内置就绪'
+                                  }
                                 >
                                   <UiIcon name="check" size={12} />
                                 </span>
                               )}
-                              {mhError && (
+                              {extError && (
                                 <span style={{ color: 'var(--warn)' }} title="连接异常">
                                   <UiIcon name="warning" size={12} />
                                 </span>
@@ -1232,6 +1321,22 @@ export function AppCenterModal() {
                                   : ''}
                                 {mhConnected && mediaHubConfig.username
                                   ? ` · ${mediaHubConfig.username}`
+                                  : ''}
+                              </div>
+                            )}
+                            {isTransmission && transmissionConfig && (
+                              <div
+                                class="text-[10px] font-mono truncate mt-0.5"
+                                style={{ color: 'var(--text-muted)' }}
+                                title={`${transmissionConfig.base_url}${transmissionConfig.rpc_path}`}
+                              >
+                                {transmissionConfig.base_url}
+                                {transmissionConfig.rpc_path}
+                                {trConnected && transmissionConfig.server_version
+                                  ? ` · ${transmissionConfig.server_version}`
+                                  : ''}
+                                {trConnected && transmissionConfig.download_dir
+                                  ? ` · ${transmissionConfig.download_dir}`
                                   : ''}
                               </div>
                             )}
@@ -1264,6 +1369,14 @@ export function AppCenterModal() {
                           style={{ background: 'var(--warn-soft)', color: 'var(--warn)' }}
                         >
                           {mediaHubConfig.last_error}
+                        </div>
+                      )}
+                      {isTransmission && transmissionConfig?.last_error && (
+                        <div
+                          class="px-2.5 py-1.5 rounded-lg text-[10px] break-all"
+                          style={{ background: 'var(--warn-soft)', color: 'var(--warn)' }}
+                        >
+                          {transmissionConfig.last_error}
                         </div>
                       )}
 
@@ -1335,6 +1448,65 @@ export function AppCenterModal() {
                                     type="button"
                                     disabled={busyKey === 'mediahub:disconnect'}
                                     onClick={() => void onDisconnectMediaHub()}
+                                    class="underline cursor-pointer disabled:opacity-50"
+                                    style={{ color: 'var(--danger)' }}
+                                  >
+                                    断开
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </>
+                        ) : isTransmission ? (
+                          <>
+                            <span
+                              class="inline-flex items-center gap-1"
+                              style={{
+                                color: trConnected
+                                  ? 'var(--accent)'
+                                  : trError
+                                    ? 'var(--warn)'
+                                    : 'var(--text-muted)',
+                              }}
+                            >
+                              {trConnected && <UiIcon name="check" size={11} />}
+                              {trError && <UiIcon name="warning" size={11} />}
+                              <span>
+                                {trConnected
+                                  ? `RPC 已连接${transmissionConfig?.rpc_version ? ` · v${transmissionConfig.rpc_version}` : ''}`
+                                  : trError
+                                    ? '连接异常'
+                                    : '未配置连接'}
+                              </span>
+                            </span>
+                            <div class="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setShowTransmissionForm((v) => !v)}
+                                class="underline cursor-pointer"
+                                style={{ color: 'var(--accent)' }}
+                              >
+                                {showTransmissionForm
+                                  ? '收起配置'
+                                  : transmissionConfig?.configured
+                                    ? '编辑连接'
+                                    : '配置连接'}
+                              </button>
+                              {transmissionConfig?.configured && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busyKey === 'transmission:test'}
+                                    onClick={() => void onTestTransmission()}
+                                    class="underline cursor-pointer disabled:opacity-50"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {busyKey === 'transmission:test' ? '测试中...' : '测试'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyKey === 'transmission:disconnect'}
+                                    onClick={() => void onDisconnectTransmission()}
                                     class="underline cursor-pointer disabled:opacity-50"
                                     style={{ color: 'var(--danger)' }}
                                   >
@@ -1486,6 +1658,121 @@ export function AppCenterModal() {
                               style={{ background: 'var(--accent)', color: '#fff' }}
                             >
                               {busyKey === 'mediahub:save' ? '连接测试中...' : '保存并连接'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {isTransmission && showTransmissionForm && (
+                        <form
+                          onSubmit={onSaveTransmissionConfig}
+                          class="p-3 rounded-xl border space-y-2.5"
+                          style={{
+                            background: 'var(--bg-app)',
+                            borderColor: 'var(--accent)',
+                          }}
+                        >
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="font-medium text-[11px]" style={{ color: 'var(--text-primary)' }}>
+                              连接 Transmission RPC（密码加密存入 vault.bin）
+                            </span>
+                          </div>
+
+                          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <div class="sm:col-span-2 space-y-1">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                服务地址（默认 http://127.0.0.1:9091）
+                              </label>
+                              <input
+                                type="url"
+                                required
+                                value={trBaseUrl}
+                                onInput={(e) => setTrBaseUrl((e.target as HTMLInputElement).value)}
+                                placeholder="http://127.0.0.1:9091"
+                                class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              />
+                            </div>
+                            <div class="space-y-1">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                RPC 路径
+                              </label>
+                              <input
+                                type="text"
+                                value={trRpcPath}
+                                onInput={(e) => setTrRpcPath((e.target as HTMLInputElement).value)}
+                                placeholder="/transmission/rpc"
+                                class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div class="space-y-1">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                用户名（无认证可留空）
+                              </label>
+                              <input
+                                type="text"
+                                value={trUsername}
+                                onInput={(e) => setTrUsername((e.target as HTMLInputElement).value)}
+                                placeholder="transmission"
+                                class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px]"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              />
+                            </div>
+                            <div class="space-y-1">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                密码（无认证可留空）
+                              </label>
+                              <input
+                                type="password"
+                                value={trPassword}
+                                onInput={(e) => setTrPassword((e.target as HTMLInputElement).value)}
+                                placeholder={
+                                  transmissionConfig?.has_password
+                                    ? '留空保持原有密码'
+                                    : '输入 RPC 密码（可选）'
+                                }
+                                class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px]"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          <div class="flex items-center justify-end gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setShowTransmissionForm(false)}
+                              class="px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer"
+                              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={busyKey === 'transmission:save'}
+                              class="px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                              style={{ background: 'var(--accent)', color: '#fff' }}
+                            >
+                              {busyKey === 'transmission:save' ? '连接测试中...' : '保存并连接'}
                             </button>
                           </div>
                         </form>
