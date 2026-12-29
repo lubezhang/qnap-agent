@@ -26,6 +26,7 @@ import {
   undoEntries,
 } from '../state/store';
 import type { BotGroup, BotProfile, Room, RoutingMode } from '../types';
+import { UiIcon } from './AppIcons';
 import { BotAvatar } from './BotAvatar';
 
 interface BotMenuState {
@@ -1413,10 +1414,10 @@ export function Sidebar() {
             title="打开应用中心（Bot 模板 · MCP 服务 · Composio）"
           >
             <span class="font-medium">应用</span>
-            <span class="inline-flex items-center gap-0.5 text-[10px] opacity-80">
-              <span>🧩</span>
-              <span>🔌</span>
-              <span>⚡</span>
+            <span class="inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
+              <UiIcon name="grid" size={12} />
+              <UiIcon name="plug" size={12} />
+              <UiIcon name="layers" size={12} />
             </span>
           </button>
 

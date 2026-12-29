@@ -17,6 +17,13 @@ import type {
   ComposioAppRecord,
   McpServerRecord,
 } from '../types';
+import {
+  ComposioAppIcon,
+  McpServiceBadgeIcon,
+  TemplateBadgeIcon,
+  UiIcon,
+} from './AppIcons';
+import { BotAvatar } from './BotAvatar';
 
 function BotAccessEditor({
   allBots,
@@ -73,16 +80,16 @@ function BotAccessEditor({
               key={b.id}
               type="button"
               onClick={() => toggle(b.id)}
-              class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition"
+              class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition"
               style={{
                 background: active ? 'var(--accent-soft)' : 'var(--bg-card)',
                 borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
                 color: active ? 'var(--accent)' : 'var(--text-secondary)',
               }}
             >
-              <span>{b.emoji}</span>
+              <BotAvatar color={b.color} size="xs" isChief={b.id === 'xiaozhi'} />
               <span class="truncate max-w-[110px]">{b.name}</span>
-              {active && <span>✓</span>}
+              {active && <UiIcon name="check" size={11} />}
             </button>
           );
         })}
@@ -249,15 +256,18 @@ export function AppCenterModal() {
     const matched = ids.map((id) => botMap.get(id)).filter(Boolean) as BotProfile[];
     if (matched.length === 0) return null;
     return (
-      <span class="inline-flex items-center -space-x-1 ml-1">
+      <span class="inline-flex items-center -space-x-1.5 ml-1">
         {matched.slice(0, 4).map((b) => (
           <span
             key={b.id}
-            class="w-4 h-4 rounded-full inline-flex items-center justify-center text-[10px] border"
-            style={{ background: 'var(--bg-app)', borderColor: 'var(--border-subtle)' }}
+            class="inline-flex items-center justify-center rounded-full ring-1"
+            style={{
+              background: 'var(--bg-app)',
+              '--tw-ring-color': 'var(--bg-card)',
+            }}
             title={b.name}
           >
-            {b.emoji}
+            <BotAvatar color={b.color} size="xs" isChief={b.id === 'xiaozhi'} />
           </span>
         ))}
       </span>
@@ -274,7 +284,7 @@ export function AppCenterModal() {
       showAppCenter.value = false;
       mobileLeftOpen.value = false;
       await selectThread(res.main_thread.id);
-      showToast(`✨ 已引用模板创建机器人：${res.bot.emoji} ${res.bot.name}`);
+      showToast(`已引用模板创建机器人：${res.bot.name}`);
     } catch (err: any) {
       showToast(err?.message || '引用模板创建失败', 'error');
     } finally {
@@ -338,7 +348,7 @@ export function AppCenterModal() {
       setShowMcpForm(false);
       await refreshOverview(true);
       if (saved.status === 'connected') {
-        showToast(`✅ MCP 服务器「${saved.name}」已连接，发现 ${saved.tools.length} 个工具`);
+        showToast(`MCP 服务器「${saved.name}」已连接，发现 ${saved.tools.length} 个工具`);
       } else {
         showToast(
           `已保存 MCP 服务器「${saved.name}」，但探测失败：${saved.last_error || '请检查地址'}`,
@@ -358,7 +368,7 @@ export function AppCenterModal() {
       const updated = await api.syncMcpServer(srv.id);
       await refreshOverview(true);
       if (updated.status === 'connected') {
-        showToast(`✅ 「${updated.name}」同步成功，共 ${updated.tools.length} 个工具`);
+        showToast(`「${updated.name}」同步成功，共 ${updated.tools.length} 个工具`);
       } else {
         showToast(`「${updated.name}」连接失败：${updated.last_error || '未知错误'}`, 'warn');
       }
@@ -411,7 +421,7 @@ export function AppCenterModal() {
       if (res.sync_error) {
         showToast(`密钥已保存，但同步 Composio 账户失败：${res.sync_error}`, 'warn');
       } else {
-        showToast('✅ Composio 配置已保存并完成账户同步');
+        showToast('Composio 配置已保存并完成账户同步');
       }
     } catch (err: any) {
       showToast(err?.message || '保存 Composio 配置失败', 'error');
@@ -426,7 +436,7 @@ export function AppCenterModal() {
       const next = await api.syncComposio();
       setOverview(next);
       const activeCount = next.composio_apps.filter((a) => a.connected).length;
-      showToast(`✅ Composio 已同步，当前 ${activeCount} 个已连接应用`);
+      showToast(`Composio 已同步，当前 ${activeCount} 个已连接应用`);
     } catch (err: any) {
       showToast(err?.message || '同步 Composio 失败', 'error');
     } finally {
@@ -504,17 +514,17 @@ export function AppCenterModal() {
             </div>
             <div class="flex items-center gap-2 shrink-0">
               <div
-                class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px]"
+                class="hidden sm:inline-flex items-center gap-2 px-2.5 py-1 rounded-full border text-[11px]"
                 style={{
                   background: 'var(--bg-card)',
                   borderColor: 'var(--border-subtle)',
                   color: 'var(--text-secondary)',
                 }}
               >
-                <span class="inline-flex -space-x-1 text-xs">
-                  <span>🖥️</span>
-                  <span>🗂️</span>
-                  <span>🔌</span>
+                <span class="inline-flex items-center gap-1" style={{ color: 'var(--accent)' }}>
+                  <UiIcon name="server" size={12} />
+                  <UiIcon name="plug" size={12} />
+                  <UiIcon name="layers" size={12} />
                 </span>
                 <span>{totalConnectedCount} 个已就绪</span>
               </div>
@@ -522,7 +532,7 @@ export function AppCenterModal() {
                 type="button"
                 onClick={() => void refreshOverview()}
                 disabled={loading}
-                class="w-7 h-7 rounded-lg border inline-flex items-center justify-center text-xs cursor-pointer transition hover:opacity-100 opacity-80 disabled:opacity-40"
+                class="w-7 h-7 rounded-lg border inline-flex items-center justify-center cursor-pointer transition hover:opacity-100 opacity-80 disabled:opacity-40"
                 style={{
                   background: 'var(--bg-card)',
                   borderColor: 'var(--border-subtle)',
@@ -530,16 +540,16 @@ export function AppCenterModal() {
                 }}
                 title="刷新应用中心状态"
               >
-                ↻
+                <UiIcon name="refresh" size={13} />
               </button>
               <button
                 type="button"
                 onClick={() => (showAppCenter.value = false)}
-                class="w-7 h-7 rounded-lg inline-flex items-center justify-center text-xs cursor-pointer transition hover:opacity-100 opacity-75"
+                class="w-7 h-7 rounded-lg inline-flex items-center justify-center cursor-pointer transition hover:opacity-100 opacity-75"
                 style={{ color: 'var(--text-secondary)' }}
                 title="关闭"
               >
-                ✕
+                <UiIcon name="close" size={14} />
               </button>
             </div>
           </div>
@@ -547,17 +557,17 @@ export function AppCenterModal() {
           {/* Search bar */}
           <div class="relative">
             <span
-              class="absolute left-3 top-1/2 -translate-y-1/2 text-xs pointer-events-none"
+              class="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none flex items-center"
               style={{ color: 'var(--text-muted)' }}
             >
-              🔍
+              <UiIcon name="search" size={14} />
             </span>
             <input
               type="text"
               value={search}
               onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
               placeholder="搜索 Bot 模板、MCP 服务或 Composio 应用..."
-              class="w-full pl-8 pr-8 py-2 rounded-xl border text-xs outline-none transition"
+              class="w-full pl-9 pr-8 py-2 rounded-xl border text-xs outline-none transition"
               style={{
                 background: 'var(--bg-input)',
                 borderColor: 'var(--border-strong)',
@@ -568,10 +578,10 @@ export function AppCenterModal() {
               <button
                 type="button"
                 onClick={() => setSearch('')}
-                class="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] cursor-pointer"
+                class="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer flex items-center"
                 style={{ color: 'var(--text-muted)' }}
               >
-                ✕
+                <UiIcon name="close" size={12} />
               </button>
             )}
           </div>
@@ -613,14 +623,14 @@ export function AppCenterModal() {
               <button
                 type="button"
                 onClick={openNewMcpForm}
-                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition"
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition"
                 style={{
                   background: 'var(--bg-card)',
                   borderColor: 'var(--border-subtle)',
                   color: 'var(--text-primary)',
                 }}
               >
-                <span>+</span>
+                <UiIcon name="plus" size={12} />
                 <span>添加 MCP 服务器</span>
               </button>
               <button
@@ -629,7 +639,7 @@ export function AppCenterModal() {
                   appCenterTab.value = tab === 'all' ? 'all' : 'composio';
                   setShowComposioKeyForm((v) => !v);
                 }}
-                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition"
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer transition"
                 style={{
                   background: composioConfig?.configured ? 'var(--accent-soft)' : 'var(--bg-card)',
                   borderColor: composioConfig?.configured
@@ -638,7 +648,7 @@ export function AppCenterModal() {
                   color: composioConfig?.configured ? 'var(--accent)' : 'var(--text-secondary)',
                 }}
               >
-                <span>⚡</span>
+                <UiIcon name="key" size={12} />
                 <span>{composioConfig?.configured ? 'Composio 已配置' : '配置 Composio 密钥'}</span>
               </button>
             </div>
@@ -663,7 +673,7 @@ export function AppCenterModal() {
               <div class="flex items-center justify-between">
                 <div>
                   <div class="font-semibold text-xs flex items-center gap-1.5">
-                    <span>⚡</span>
+                    <UiIcon name="key" size={13} />
                     <span>对接 Composio（API Key 加密存入 vault.bin，只写不回显）</span>
                   </div>
                   <div class="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
@@ -683,10 +693,10 @@ export function AppCenterModal() {
                 <button
                   type="button"
                   onClick={() => setShowComposioKeyForm(false)}
-                  class="text-xs cursor-pointer px-1.5"
+                  class="cursor-pointer p-1"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  ✕
+                  <UiIcon name="close" size={13} />
                 </button>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -779,10 +789,10 @@ export function AppCenterModal() {
                 <button
                   type="button"
                   onClick={() => setShowMcpForm(false)}
-                  class="text-xs cursor-pointer"
+                  class="cursor-pointer p-1"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  ✕
+                  <UiIcon name="close" size={13} />
                 </button>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -873,14 +883,14 @@ export function AppCenterModal() {
                             prev.includes(b.id) ? prev.filter((x) => x !== b.id) : [...prev, b.id],
                           )
                         }
-                        class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer"
+                        class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] cursor-pointer"
                         style={{
                           background: active ? 'var(--accent-soft)' : 'var(--bg-app)',
                           borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
                           color: active ? 'var(--accent)' : 'var(--text-secondary)',
                         }}
                       >
-                        <span>{b.emoji}</span>
+                        <BotAvatar color={b.color} size="xs" isChief={b.id === 'xiaozhi'} />
                         <span>{b.name}</span>
                       </button>
                     );
@@ -963,15 +973,7 @@ export function AppCenterModal() {
                       >
                         <div class="flex items-start justify-between gap-3">
                           <div class="flex items-start gap-2.5 min-w-0">
-                            <div
-                              class="w-10 h-10 rounded-xl flex items-center justify-center text-xl shrink-0 border"
-                              style={{
-                                background: `${tpl.color}1F`,
-                                borderColor: `${tpl.color}55`,
-                              }}
-                            >
-                              {tpl.emoji}
-                            </div>
+                            <TemplateBadgeIcon templateId={tpl.id} color={tpl.color} size={40} />
                             <div class="min-w-0">
                               <div class="flex items-center gap-1.5 flex-wrap">
                                 <span class="font-semibold text-xs truncate">{tpl.name}</span>
@@ -1099,20 +1101,12 @@ export function AppCenterModal() {
                     >
                       <div class="flex items-start justify-between gap-2">
                         <div class="flex items-start gap-2.5 min-w-0">
-                          <div
-                            class="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0 border"
-                            style={{
-                              background: 'var(--bg-app)',
-                              borderColor: 'var(--border-subtle)',
-                            }}
-                          >
-                            {srv.icon}
-                          </div>
+                          <McpServiceBadgeIcon serviceId={srv.id} size={38} />
                           <div class="min-w-0">
                             <div class="flex items-center gap-1.5 flex-wrap">
                               <span class="font-semibold text-xs">{srv.name}</span>
                               <span style={{ color: 'var(--accent)' }} title="内置就绪">
-                                ✓
+                                <UiIcon name="check" size={12} />
                               </span>
                               {renderBotEmojiStack(srv.enabled_bot_ids)}
                             </div>
@@ -1127,14 +1121,15 @@ export function AppCenterModal() {
                         <button
                           type="button"
                           onClick={() => setExpandedServiceId(expanded ? null : accessKey)}
-                          class="px-2 py-1 rounded-lg border text-[10px] shrink-0 cursor-pointer"
+                          class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] shrink-0 cursor-pointer"
                           style={{
                             background: 'var(--bg-app)',
                             borderColor: 'var(--border-subtle)',
                             color: 'var(--text-secondary)',
                           }}
                         >
-                          {srv.tools.length} 个工具 {expanded ? '▴' : '▾'}
+                          <span>{srv.tools.length} 个工具</span>
+                          <UiIcon name={expanded ? 'chevronUp' : 'chevronDown'} size={11} />
                         </button>
                       </div>
 
@@ -1156,7 +1151,10 @@ export function AppCenterModal() {
                         class="flex items-center justify-between text-[10px] pt-1 border-t"
                         style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
                       >
-                        <span style={{ color: 'var(--accent)' }}>✓ 内置 · active</span>
+                        <span class="inline-flex items-center gap-1" style={{ color: 'var(--accent)' }}>
+                          <UiIcon name="check" size={11} />
+                          <span>内置 · active</span>
+                        </span>
                         <span>{srv.category}</span>
                       </div>
 
@@ -1213,21 +1211,13 @@ export function AppCenterModal() {
                     >
                       <div class="flex items-start justify-between gap-2">
                         <div class="flex items-start gap-2.5 min-w-0">
-                          <div
-                            class="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0 border"
-                            style={{
-                              background: 'var(--bg-app)',
-                              borderColor: 'var(--border-subtle)',
-                            }}
-                          >
-                            🔌
-                          </div>
+                          <McpServiceBadgeIcon serviceId="custom" size={38} />
                           <div class="min-w-0">
                             <div class="flex items-center gap-1.5 flex-wrap">
                               <span class="font-semibold text-xs truncate">{srv.name}</span>
                               {connected && (
                                 <span style={{ color: 'var(--accent)' }} title="已连接">
-                                  ✓
+                                  <UiIcon name="check" size={12} />
                                 </span>
                               )}
                               {renderBotEmojiStack(srv.allowed_bot_ids)}
@@ -1253,14 +1243,15 @@ export function AppCenterModal() {
                         <button
                           type="button"
                           onClick={() => setExpandedServiceId(expanded ? null : accessKey)}
-                          class="px-2 py-1 rounded-lg border text-[10px] shrink-0 cursor-pointer"
+                          class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] shrink-0 cursor-pointer"
                           style={{
                             background: 'var(--bg-app)',
                             borderColor: 'var(--border-subtle)',
                             color: 'var(--text-secondary)',
                           }}
                         >
-                          {srv.tools.length} 个工具 {expanded ? '▴' : '▾'}
+                          <span>{srv.tools.length} 个工具</span>
+                          <UiIcon name={expanded ? 'chevronUp' : 'chevronDown'} size={11} />
                         </button>
                       </div>
 
@@ -1291,8 +1282,12 @@ export function AppCenterModal() {
                         class="flex items-center justify-between text-[10px] pt-1 border-t"
                         style={{ borderColor: 'var(--border-subtle)' }}
                       >
-                        <span style={{ color: connected ? 'var(--accent)' : 'var(--warn)' }}>
-                          {connected ? '✓ MCP · active' : '⚠ 未连接'}
+                        <span
+                          class="inline-flex items-center gap-1"
+                          style={{ color: connected ? 'var(--accent)' : 'var(--warn)' }}
+                        >
+                          <UiIcon name={connected ? 'check' : 'warning'} size={11} />
+                          <span>{connected ? 'MCP · active' : '未连接'}</span>
                         </span>
                         <div class="flex items-center gap-2.5" style={{ color: 'var(--text-secondary)' }}>
                           <button
@@ -1393,14 +1388,15 @@ export function AppCenterModal() {
                       type="button"
                       disabled={busyKey === 'composio:sync'}
                       onClick={() => void onSyncComposio()}
-                      class="px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer disabled:opacity-40"
+                      class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer disabled:opacity-40"
                       style={{
                         background: 'var(--bg-card)',
                         borderColor: 'var(--border-subtle)',
                         color: 'var(--text-primary)',
                       }}
                     >
-                      {busyKey === 'composio:sync' ? '同步中...' : '↻ 同步账户'}
+                      <UiIcon name="refresh" size={11} />
+                      <span>{busyKey === 'composio:sync' ? '同步中...' : '同步账户'}</span>
                     </button>
                   )}
                   <button
@@ -1456,19 +1452,13 @@ export function AppCenterModal() {
                         >
                           <div class="flex items-start justify-between gap-2">
                             <div class="flex items-start gap-2.5 min-w-0">
-                              <div
-                                class="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0 border"
-                                style={{
-                                  background: 'var(--bg-app)',
-                                  borderColor: 'var(--border-subtle)',
-                                }}
-                              >
-                                {app.icon}
-                              </div>
+                              <ComposioAppIcon slug={app.toolkit_slug} size={38} />
                               <div class="min-w-0">
                                 <div class="flex items-center gap-1.5 flex-wrap">
                                   <span class="font-semibold text-xs">{app.display_name}</span>
-                                  <span style={{ color: 'var(--accent)' }}>✓</span>
+                                  <span style={{ color: 'var(--accent)' }}>
+                                    <UiIcon name="check" size={12} />
+                                  </span>
                                   {renderBotEmojiStack(app.allowed_bot_ids)}
                                 </div>
                                 <p
@@ -1512,9 +1502,15 @@ export function AppCenterModal() {
                             class="flex items-center justify-between text-[10px] pt-1 border-t"
                             style={{ borderColor: 'var(--border-subtle)' }}
                           >
-                            <span style={{ color: 'var(--accent)' }}>
-                              ✓ {app.account_label || '个人'} · active
-                              {app.tools.length > 0 ? ` · ${app.tools.length} 个工具` : ''}
+                            <span
+                              class="inline-flex items-center gap-1"
+                              style={{ color: 'var(--accent)' }}
+                            >
+                              <UiIcon name="check" size={11} />
+                              <span>
+                                {app.account_label || '个人'} · active
+                                {app.tools.length > 0 ? ` · ${app.tools.length} 个工具` : ''}
+                              </span>
                             </span>
                             <button
                               type="button"
@@ -1563,15 +1559,7 @@ export function AppCenterModal() {
                         }}
                       >
                         <div class="flex items-center gap-2.5 min-w-0">
-                          <div
-                            class="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0 border"
-                            style={{
-                              background: 'var(--bg-app)',
-                              borderColor: 'var(--border-subtle)',
-                            }}
-                          >
-                            {app.icon}
-                          </div>
+                          <ComposioAppIcon slug={app.toolkit_slug} size={38} />
                           <div class="min-w-0">
                             <div class="flex items-center gap-1.5">
                               <span class="font-semibold text-xs truncate">{app.display_name}</span>
