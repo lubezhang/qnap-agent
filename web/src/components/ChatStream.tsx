@@ -482,7 +482,7 @@ export function ChatStream() {
         mentionItems: [] as MentionCandidate[],
       };
     }
-    const q = activeMentionTrigger.query.trim().toLowerCase();
+    const q = activeMentionTrigger.query.toLowerCase();
 
     // Sort bots: in rooms put current room members first; in direct chat put other bots first
     const orderedBots = [...visibleBots].sort((a, b) => {
@@ -670,21 +670,24 @@ export function ChatStream() {
     const trig = detectMentionAt(input, curCaret);
     let nextText: string;
     let nextCaret: number;
+    let insertedAtPos: number;
     if (trig) {
       const before = input.slice(0, trig.atPos);
       const after = input.slice(curCaret);
       const inserted = `@${name} `;
       nextText = `${before}${inserted}${after}`;
       nextCaret = before.length + inserted.length;
+      insertedAtPos = trig.atPos;
     } else {
       const sep = input && !/\s$/.test(input) ? ' ' : '';
       const inserted = `${sep}@${name} `;
       nextText = `${input}${inserted}`;
       nextCaret = nextText.length;
+      insertedAtPos = input.length + sep.length;
     }
     setInput(nextText);
     setCaretPos(nextCaret);
-    setDismissedMentionAt(null);
+    setDismissedMentionAt(insertedAtPos);
     setMentionIdx(0);
     setPlusMenuOpen(false);
     requestAnimationFrame(() => {
