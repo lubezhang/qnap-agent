@@ -125,11 +125,47 @@ const STARTER_ROLES: StarterRoleOption[] = [
   },
 ];
 
-marked.setOptions({ breaks: true, gfm: true });
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const codeRenderer = new marked.Renderer();
+codeRenderer.code = ({ text, lang }: { text: string; lang?: string }) => {
+  const cleanLang = (lang || '').trim().split(/\s+/)[0] || 'code';
+  const normalized = text.replace(/\n$/, '');
+  const lineCount = normalized ? normalized.split('\n').length : 0;
+  const escapedCode = escapeHtml(text);
+  const escapedLang = escapeHtml(cleanLang);
+  return (
+    `<div class="om-code-block" data-collapsed="false">` +
+    `<div class="om-code-header">` +
+    `<span class="om-code-meta">` +
+    `<span class="om-code-lang">${escapedLang}</span>` +
+    `<span class="om-code-lines">${lineCount} 行</span>` +
+    `</span>` +
+    `<span class="om-code-actions">` +
+    `<button type="button" class="om-code-btn" data-code-action="toggle">折叠</button>` +
+    `<button type="button" class="om-code-btn" data-code-action="copy">复制</button>` +
+    `</span>` +
+    `</div>` +
+    `<pre><code class="language-${escapedLang}">${escapedCode}</code></pre>` +
+    `</div>`
+  );
+};
+
+marked.setOptions({ breaks: true, gfm: true, renderer: codeRenderer });
 
 function renderMarkdown(md: string): string {
   const html = marked.parse(md || '', { async: false }) as string;
-  return DOMPurify.sanitize(html);
+  return DOMPurify.sanitize(html, {
+    ADD_TAGS: ['button'],
+    ADD_ATTR: ['data-code-action', 'data-collapsed', 'type'],
+  });
 }
 
 function formatTime(iso: string): string {
@@ -249,6 +285,8 @@ export function ChatStream() {
   const [sending, setSending] = useState(false);
   const [pendingImages, setPendingImages] = useState<PendingImageUpload[]>([]);
   const [dragOverComposer, setDragOverComposer] = useState(false);
+  const [quotedMessage, setQuotedMessage] = useState<{ id: string; content: string } | null>(null);
+  const [editingMessage, setEditingMessage] = useState<{ id: string; content: string } | null>(null);
   const [expandedProgressBot, setExpandedProgressBot] = useState<string | null>(null);
   const [progressNow, setProgressNow] = useState(() => Date.now());
   const [applyingStarter, setApplyingStarter] = useState<string | null>(null);
@@ -314,6 +352,8 @@ export function ChatStream() {
     setFindOpen(false);
     setFindQuery('');
     setFindIdx(0);
+    setQuotedMessage(null);
+    setEditingMessage(null);
     setAppliedStarterLabel(null);
   }, [tid]);
 
@@ -930,6 +970,58 @@ export function ChatStream() {
     uploadingImagesCount === 0 &&
     (input.trim().length > 0 || readyAttachments.length > 0);
 
+  function handleMessageStreamClick(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    const btn = target?.closest?.('[data-code-action]') as HTMLButtonElement | null;
+    if (!btn) return;
+    const action = btn.getAttribute('data-code-action');
+    const block = btn.closest('.om-code-block') as HTMLElement | null;
+    if (!block) return;
+
+    if (action === 'toggle') {
+      const collapsed = block.getAttribute('data-collapsed') === 'true';
+      block.setAttribute('data-collapsed', collapsed ? 'false' : 'true');
+      btn.textContent = collapsed ? '折叠' : '展开';
+      return;
+    }
+
+    if (action === 'copy') {
+      const codeEl = block.querySelector('pre code');
+      const raw = codeEl?.textContent || '';
+      if (!raw) return;
+      void navigator.clipboard?.writeText(raw);
+      const prevLabel = btn.textContent || '复制';
+      btn.textContent = '已复制';
+      showToast('已复制代码块');
+      window.setTimeout(() => {
+        if (btn.textContent === '已复制') {
+          btn.textContent = prevLabel;
+        }
+      }, 1500);
+    }
+  }
+
+  function startEditUserMessage(id: string, content: string) {
+    setQuotedMessage(null);
+    setEditingMessage({ id, content });
+    setInput(content);
+    setCaretPos(content.length);
+    setDismissedMentionAt(null);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(content.length, content.length);
+      }
+    });
+  }
+
+  function startQuoteUserMessage(id: string, content: string) {
+    setEditingMessage(null);
+    setQuotedMessage({ id, content });
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }
+
   async function onSend(e?: Event) {
     e?.preventDefault();
     if (!tid || sending) return;
@@ -937,19 +1029,32 @@ export function ChatStream() {
       showToast('图片仍在上传中，请稍候', 'warn');
       return;
     }
-    const text = input.trim();
+    const rawText = input.trim();
     const atts = [...readyAttachments];
-    if (!text && atts.length === 0) return;
+    if (!rawText && atts.length === 0) return;
+
+    const quoteSnapshot = quotedMessage;
+    const editSnapshot = editingMessage;
+    const finalContent =
+      quoteSnapshot && quoteSnapshot.content.trim()
+        ? `${quoteSnapshot.content
+            .trim()
+            .split('\n')
+            .map((line) => `> ${line}`)
+            .join('\n')}${rawText ? `\n\n${rawText}` : ''}`
+        : rawText;
 
     const prevPending = pendingImages;
     setInput('');
     setCaretPos(0);
     setDismissedMentionAt(null);
     setPlusMenuOpen(false);
+    setQuotedMessage(null);
+    setEditingMessage(null);
     setPendingImages([]);
     setSending(true);
     try {
-      const res = await api.submitTurn(tid, text, undefined, atts);
+      const res = await api.submitTurn(tid, finalContent, undefined, atts);
       for (const p of prevPending) {
         URL.revokeObjectURL(p.previewUrl);
       }
@@ -960,7 +1065,9 @@ export function ChatStream() {
         showToast('已加入插话队列，将在当前工具步骤后融入');
       }
     } catch (err: any) {
-      setInput(text);
+      setInput(rawText);
+      setQuotedMessage(quoteSnapshot);
+      setEditingMessage(editSnapshot);
       setPendingImages(prevPending);
       showToast(err?.message || '发送失败', 'error');
     } finally {
@@ -1393,7 +1500,10 @@ export function ChatStream() {
       )}
 
       {/* Airy Message Stream */}
-      <div class="flex-1 overflow-y-auto px-3 sm:px-6 py-3">
+      <div
+        class="flex-1 overflow-y-auto px-3 sm:px-6 py-3"
+        onClick={handleMessageStreamClick}
+      >
         <div class="max-w-[760px] mx-auto space-y-2.5">
           {visibleMessages.length === 0 && activeDrafts.length === 0 && (
             <div class="flex flex-col items-center justify-center text-center py-20 px-4">
@@ -1487,6 +1597,53 @@ export function ChatStream() {
                   )}
 
                   <div class={`w-full flex items-end gap-1.5 ${isUser ? 'justify-end' : 'justify-start'}`}>
+                    {isUser && m.content && (
+                      <div
+                        class="opacity-0 group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-0.5 shrink-0 mb-1 transition"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(m.content);
+                            showToast('已复制消息内容');
+                          }}
+                          class="w-6 h-6 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100"
+                          title="复制"
+                          aria-label="复制消息"
+                        >
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                            <rect x="9" y="9" width="13" height="13" rx="2" />
+                            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => startEditUserMessage(m.id, m.content)}
+                          class="w-6 h-6 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100"
+                          title="编辑并重发"
+                          aria-label="编辑消息"
+                        >
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M12 20h9" />
+                            <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => startQuoteUserMessage(m.id, m.content)}
+                          class="w-6 h-6 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100"
+                          title="引用回复"
+                          aria-label="引用消息"
+                        >
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M9 17H5a2 2 0 0 1-2-2v-3a5 5 0 0 1 5-5h1" />
+                            <path d="M21 17h-4a2 2 0 0 1-2-2v-3a5 5 0 0 1 5-5h1" />
+                          </svg>
+                        </button>
+                      </div>
+                    )}
+
                     <div
                       class={`${
                         isUser ? 'max-w-[82%] sm:max-w-[76%]' : 'max-w-[88%] sm:max-w-[82%]'
@@ -1535,7 +1692,7 @@ export function ChatStream() {
                         </div>
                       )}
 
-                      {m.content && (isUser && !m.content.includes('```') ? (
+                      {m.content && (isUser && !m.content.includes('```') && !m.content.trimStart().startsWith('> ') ? (
                         <div class="text-[14px] leading-[1.62] whitespace-pre-wrap break-words">
                           <MentionHighlightedText
                             text={m.content}
@@ -1989,6 +2146,52 @@ export function ChatStream() {
               }
             }}
           />
+
+          {/* Quote / Edit Context Bar above composer */}
+          {(quotedMessage || editingMessage) && (
+            <div
+              class="mb-2 px-3 py-2 rounded-2xl border flex items-center justify-between gap-2.5 text-xs"
+              style={{
+                background: 'var(--bg-card)',
+                borderColor: 'var(--border-subtle)',
+              }}
+            >
+              <div
+                class="flex items-start gap-2 min-w-0 flex-1 pl-2 border-l-2"
+                style={{ borderColor: 'var(--accent)' }}
+              >
+                <div class="min-w-0 flex-1">
+                  <div class="text-[11px] font-medium" style={{ color: 'var(--accent)' }}>
+                    {editingMessage ? '正在编辑消息（修改后按 Enter 重发）' : '引用消息'}
+                  </div>
+                  <div
+                    class="text-[12px] truncate mt-0.5"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {(editingMessage || quotedMessage)?.content.replace(/\s+/g, ' ')}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (editingMessage) {
+                    setEditingMessage(null);
+                    setInput('');
+                  }
+                  setQuotedMessage(null);
+                }}
+                class="w-6 h-6 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer transition hover:opacity-100 opacity-75"
+                style={{ color: 'var(--text-secondary)' }}
+                title="取消"
+                aria-label="取消"
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                  <path d="M18 6 6 18M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+          )}
 
           {/* Image Attachment Preview Tray above composer */}
           {pendingImages.length > 0 && (
