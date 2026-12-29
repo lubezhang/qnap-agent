@@ -489,6 +489,39 @@ export const api = {
     request<AppCenterOverview>('/api/app-center/transmission/config', {
       method: 'DELETE',
     }),
+  upsertPtSite: (input: {
+    id: string;
+    name?: string;
+    profile: string;
+    origin: string;
+    cookie?: string;
+    expected_account_id?: string;
+    user_agent?: string;
+    enabled?: boolean;
+    allow_export?: boolean;
+    auto_grant_primary?: boolean;
+  }) =>
+    request<{ overview: AppCenterOverview; probe_error?: string | null }>(
+      '/api/app-center/pt-sites/sites',
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    ),
+  testPtSite: (siteId: string) =>
+    request<{ overview: AppCenterOverview; probe_error?: string | null }>(
+      `/api/app-center/pt-sites/sites/${encodeURIComponent(siteId)}/test`,
+      {
+        method: 'POST',
+      },
+    ),
+  deletePtSite: (siteId: string) =>
+    request<AppCenterOverview>(
+      `/api/app-center/pt-sites/sites/${encodeURIComponent(siteId)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
   putComposioConfig: (input: {
     api_key?: string;
     base_url?: string;

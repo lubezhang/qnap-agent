@@ -2,6 +2,7 @@ pub mod builtin;
 pub mod fs_steward;
 pub mod media_hub;
 pub mod nas_sys;
+pub mod pt_sites;
 pub mod transmission;
 
 use crate::adapters::security::SandboxVault;
@@ -94,6 +95,13 @@ impl ToolRegistry {
             Arc::new(transmission::TransmissionFilesTool),
             Arc::new(transmission::TransmissionSessionGetTool),
             Arc::new(transmission::TransmissionSessionSetTool),
+            Arc::new(pt_sites::PtSitesListTool),
+            Arc::new(pt_sites::PtSitesDescribeTool),
+            Arc::new(pt_sites::PtSitesAccountTool),
+            Arc::new(pt_sites::PtSitesSearchTool),
+            Arc::new(pt_sites::PtSitesDetailTool),
+            Arc::new(pt_sites::PtSitesFilesTool),
+            Arc::new(pt_sites::PtSitesExportToTransmissionTool),
         ];
         for t in all {
             tools.insert(t.spec().name.clone(), t);

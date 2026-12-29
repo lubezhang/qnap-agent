@@ -164,6 +164,18 @@ export function AppCenterModal() {
   const [trUsername, setTrUsername] = useState('');
   const [trPassword, setTrPassword] = useState('');
 
+  // PT Sites scraping MCP management form
+  const [showPtSiteForm, setShowPtSiteForm] = useState(false);
+  const [ptEditingId, setPtEditingId] = useState<string | null>(null);
+  const [ptSiteId, setPtSiteId] = useState('');
+  const [ptSiteName, setPtSiteName] = useState('');
+  const [ptProfile, setPtProfile] = useState('pthome');
+  const [ptOrigin, setPtOrigin] = useState('');
+  const [ptCookie, setPtCookie] = useState('');
+  const [ptExpectedUid, setPtExpectedUid] = useState('');
+  const [ptAllowExport, setPtAllowExport] = useState(true);
+  const [ptEnabled, setPtEnabled] = useState(true);
+
   const visibleBots = useMemo(() => bots.value.filter((b) => !b.hidden), [bots.value]);
   const botMap = useMemo(() => {
     const m = new Map<string, BotProfile>();
@@ -211,6 +223,7 @@ export function AppCenterModal() {
   const customMcpServers = overview?.mcp_servers || [];
   const mediaHubConfig = overview?.media_hub_config;
   const transmissionConfig = overview?.transmission_config;
+  const ptSitesConfig = overview?.pt_sites_config;
   const composioConfig = overview?.composio_config;
   const composioApps = overview?.composio_apps || [];
 
@@ -575,6 +588,103 @@ export function AppCenterModal() {
       showToast('已断开 Transmission PT 下载服务连接');
     } catch (err: any) {
       showToast(err?.message || '断开连接失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  function openNewPtSiteForm() {
+    setPtEditingId(null);
+    setPtSiteId('');
+    setPtSiteName('');
+    setPtProfile('pthome');
+    setPtOrigin('https://');
+    setPtCookie('');
+    setPtExpectedUid('');
+    setPtAllowExport(true);
+    setPtEnabled(true);
+    setShowPtSiteForm(true);
+  }
+
+  function openEditPtSiteForm(site: import('../types').PtSiteView) {
+    setPtEditingId(site.id);
+    setPtSiteId(site.id);
+    setPtSiteName(site.name);
+    setPtProfile(site.profile);
+    setPtOrigin(site.origin);
+    setPtCookie('');
+    setPtExpectedUid(site.expected_account_id || '');
+    setPtAllowExport(site.allow_export);
+    setPtEnabled(site.enabled);
+    setShowPtSiteForm(true);
+  }
+
+  async function onSavePtSite(e: Event) {
+    e.preventDefault();
+    const id = ptSiteId.trim().toLowerCase();
+    if (!id) {
+      showToast('请填写站点 ID（如 pthome）', 'warn');
+      return;
+    }
+    if (!ptOrigin.trim()) {
+      showToast('请填写站点地址（https://...）', 'warn');
+      return;
+    }
+    setBusyKey('pt_sites:save');
+    try {
+      const res = await api.upsertPtSite({
+        id,
+        name: ptSiteName.trim() || undefined,
+        profile: ptProfile,
+        origin: ptOrigin.trim(),
+        cookie: ptCookie.trim() || undefined,
+        expected_account_id: ptExpectedUid.trim() || undefined,
+        enabled: ptEnabled,
+        allow_export: ptAllowExport,
+        auto_grant_primary: true,
+      });
+      setOverview(res.overview);
+      setPtCookie('');
+      setShowPtSiteForm(false);
+      await loadBootstrap();
+      if (res.probe_error) {
+        showToast(`站点 ${id} 已保存，但校验失败：${res.probe_error}`, 'warn');
+      } else {
+        showToast(`PT 站点 ${id} 已连接并校验通过`);
+      }
+    } catch (err: any) {
+      showToast(err?.message || '保存 PT 站点失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onTestPtSite(siteId: string) {
+    setBusyKey(`pt_sites:test:${siteId}`);
+    try {
+      const res = await api.testPtSite(siteId);
+      setOverview(res.overview);
+      if (res.probe_error) {
+        showToast(`站点 ${siteId} 校验失败：${res.probe_error}`, 'warn');
+      } else {
+        showToast(`站点 ${siteId} Cookie 有效`);
+      }
+    } catch (err: any) {
+      showToast(err?.message || '测试站点失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onDeletePtSite(siteId: string) {
+    setBusyKey(`pt_sites:del:${siteId}`);
+    try {
+      const next = await api.deletePtSite(siteId);
+      setOverview(next);
+      if (ptEditingId === siteId) setShowPtSiteForm(false);
+      showToast(`已移除 PT 站点 ${siteId}`);
+    } catch (err: any) {
+      showToast(err?.message || '移除站点失败', 'error');
     } finally {
       setBusyKey(null);
     }
@@ -1270,9 +1380,14 @@ export function AppCenterModal() {
                   const isTransmission = srv.id === 'builtin-transmission';
                   const trConnected = isTransmission && transmissionConfig?.status === 'connected';
                   const trError = isTransmission && transmissionConfig?.status === 'error';
-                  const isExternalBuiltin = isMediaHub || isTransmission;
-                  const extConnected = mhConnected || trConnected;
-                  const extError = mhError || trError;
+                  const isPtSites = srv.id === 'builtin-pt-sites';
+                  const ptConnected = isPtSites && (ptSitesConfig?.connected_count ?? 0) > 0;
+                  const ptError =
+                    isPtSites &&
+                    (ptSitesConfig?.sites ?? []).some((s) => s.enabled && s.status === 'error');
+                  const isExternalBuiltin = isMediaHub || isTransmission || isPtSites;
+                  const extConnected = mhConnected || trConnected || ptConnected;
+                  const extError = mhError || trError || ptError;
                   return (
                     <div
                       key={srv.id}
@@ -1296,7 +1411,9 @@ export function AppCenterModal() {
                                       ? '已连接 QnapMediaHub'
                                       : isTransmission
                                         ? '已连接 Transmission'
-                                        : '内置就绪'
+                                        : isPtSites
+                                          ? `已连接 ${ptSitesConfig?.connected_count ?? 0} 个 PT 站点`
+                                          : '内置就绪'
                                   }
                                 >
                                   <UiIcon name="check" size={12} />
@@ -1338,6 +1455,16 @@ export function AppCenterModal() {
                                 {trConnected && transmissionConfig.download_dir
                                   ? ` · ${transmissionConfig.download_dir}`
                                   : ''}
+                              </div>
+                            )}
+                            {isPtSites && ptSitesConfig && (
+                              <div
+                                class="text-[10px] font-mono truncate mt-0.5"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                {ptSitesConfig.site_count > 0
+                                  ? `已配置 ${ptSitesConfig.site_count} 个站点 · ${ptSitesConfig.connected_count} 个在线`
+                                  : '尚未配置 PT 站点（支持 PTHome / NovaHD / 52PT / NexusPHP）'}
                               </div>
                             )}
                             <p
@@ -1514,6 +1641,41 @@ export function AppCenterModal() {
                                   </button>
                                 </>
                               )}
+                            </div>
+                          </>
+                        ) : isPtSites ? (
+                          <>
+                            <span
+                              class="inline-flex items-center gap-1"
+                              style={{
+                                color: ptConnected
+                                  ? 'var(--accent)'
+                                  : ptError
+                                    ? 'var(--warn)'
+                                    : 'var(--text-muted)',
+                              }}
+                            >
+                              {ptConnected && <UiIcon name="check" size={11} />}
+                              {ptError && !ptConnected && <UiIcon name="warning" size={11} />}
+                              <span>
+                                {ptConnected
+                                  ? `在线 ${ptSitesConfig?.connected_count ?? 0}/${ptSitesConfig?.site_count ?? 0}`
+                                  : ptError
+                                    ? '站点异常'
+                                    : '未配置站点'}
+                              </span>
+                            </span>
+                            <div class="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  showPtSiteForm ? setShowPtSiteForm(false) : openNewPtSiteForm()
+                                }
+                                class="underline cursor-pointer"
+                                style={{ color: 'var(--accent)' }}
+                              >
+                                {showPtSiteForm ? '收起表单' : '添加站点'}
+                              </button>
                             </div>
                           </>
                         ) : (
@@ -1773,6 +1935,299 @@ export function AppCenterModal() {
                               style={{ background: 'var(--accent)', color: '#fff' }}
                             >
                               {busyKey === 'transmission:save' ? '连接测试中...' : '保存并连接'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {isPtSites && (ptSitesConfig?.sites.length ?? 0) > 0 && (
+                        <div class="space-y-1.5">
+                          {ptSitesConfig!.sites.map((site) => (
+                            <div
+                              key={site.id}
+                              class="px-2.5 py-2 rounded-xl border flex flex-col gap-1"
+                              style={{
+                                background: 'var(--bg-app)',
+                                borderColor:
+                                  site.status === 'error'
+                                    ? 'var(--warn)'
+                                    : 'var(--border-subtle)',
+                              }}
+                            >
+                              <div class="flex items-center justify-between gap-2 text-[11px]">
+                                <div class="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                  <span
+                                    class="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{
+                                      background:
+                                        site.status === 'connected'
+                                          ? 'var(--accent)'
+                                          : site.status === 'error'
+                                            ? 'var(--warn)'
+                                            : 'var(--text-muted)',
+                                    }}
+                                  />
+                                  <span class="font-medium truncate">{site.name || site.id}</span>
+                                  <code
+                                    class="text-[10px] font-mono px-1 rounded"
+                                    style={{
+                                      background: 'var(--bg-card)',
+                                      color: 'var(--text-muted)',
+                                    }}
+                                  >
+                                    {site.profile}
+                                  </code>
+                                  {site.allow_export && (
+                                    <span
+                                      class="text-[9px] px-1 rounded"
+                                      style={{
+                                        background: 'var(--accent-soft)',
+                                        color: 'var(--accent)',
+                                      }}
+                                    >
+                                      可推种
+                                    </span>
+                                  )}
+                                  {site.last_username && (
+                                    <span
+                                      class="text-[10px] truncate"
+                                      style={{ color: 'var(--text-secondary)' }}
+                                    >
+                                      @{site.last_username}
+                                    </span>
+                                  )}
+                                </div>
+                                <div class="flex items-center gap-2 shrink-0 text-[10px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditPtSiteForm(site)}
+                                    class="underline cursor-pointer"
+                                    style={{ color: 'var(--accent)' }}
+                                  >
+                                    编辑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyKey === `pt_sites:test:${site.id}`}
+                                    onClick={() => void onTestPtSite(site.id)}
+                                    class="underline cursor-pointer disabled:opacity-50"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {busyKey === `pt_sites:test:${site.id}` ? '测试中...' : '测试'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyKey === `pt_sites:del:${site.id}`}
+                                    onClick={() => void onDeletePtSite(site.id)}
+                                    class="underline cursor-pointer disabled:opacity-50"
+                                    style={{ color: 'var(--danger)' }}
+                                  >
+                                    删除
+                                  </button>
+                                </div>
+                              </div>
+                              <div
+                                class="text-[10px] font-mono truncate"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                {site.id} · {site.origin}
+                              </div>
+                              {site.last_error && (
+                                <div
+                                  class="text-[10px] break-all"
+                                  style={{ color: 'var(--warn)' }}
+                                >
+                                  {site.last_error}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {isPtSites && showPtSiteForm && (
+                        <form
+                          onSubmit={onSavePtSite}
+                          class="p-3 rounded-xl border space-y-2.5"
+                          style={{
+                            background: 'var(--bg-app)',
+                            borderColor: 'var(--accent)',
+                          }}
+                        >
+                          <div class="flex items-center justify-between gap-2">
+                            <span
+                              class="font-medium text-[11px]"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              {ptEditingId ? `编辑 PT 站点：${ptEditingId}` : '添加 PT 站点（Cookie 加密存入 vault.bin）'}
+                            </span>
+                          </div>
+
+                          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <div class="space-y-1">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                站点 ID（小写字母/数字）
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                disabled={Boolean(ptEditingId)}
+                                value={ptSiteId}
+                                onInput={(e) => setPtSiteId((e.target as HTMLInputElement).value)}
+                                placeholder="pthome"
+                                class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono disabled:opacity-60"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              />
+                            </div>
+                            <div class="space-y-1">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                站点适配 Profile
+                              </label>
+                              <select
+                                value={ptProfile}
+                                onChange={(e) => setPtProfile((e.target as HTMLSelectElement).value)}
+                                class="w-full px-2 py-1.5 rounded-lg border outline-none text-[11px]"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              >
+                                <option value="pthome">PTHome</option>
+                                <option value="novahd">NovaHD</option>
+                                <option value="52pt">52PT</option>
+                                <option value="nexusphp">通用 NexusPHP</option>
+                              </select>
+                            </div>
+                            <div class="space-y-1">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                显示名称（可选）
+                              </label>
+                              <input
+                                type="text"
+                                value={ptSiteName}
+                                onInput={(e) => setPtSiteName((e.target as HTMLInputElement).value)}
+                                placeholder="PTHome"
+                                class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px]"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <div class="sm:col-span-2 space-y-1">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                站点 Origin（必须 https://）
+                              </label>
+                              <input
+                                type="url"
+                                required
+                                value={ptOrigin}
+                                onInput={(e) => setPtOrigin((e.target as HTMLInputElement).value)}
+                                placeholder="https://pthome.net"
+                                class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              />
+                            </div>
+                            <div class="space-y-1">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                预期账号 ID（可选防串号）
+                              </label>
+                              <input
+                                type="text"
+                                value={ptExpectedUid}
+                                onInput={(e) =>
+                                  setPtExpectedUid((e.target as HTMLInputElement).value)
+                                }
+                                placeholder="12345"
+                                class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          <div class="space-y-1">
+                            <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                              站点 Cookie（不会回传给前端或模型）
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={ptCookie}
+                              onInput={(e) => setPtCookie((e.target as HTMLTextAreaElement).value)}
+                              placeholder={
+                                ptEditingId
+                                  ? '留空保持已加密保存的 Cookie'
+                                  : 'c_secure_uid=...; c_secure_pass=...; c_secure_ssl=...'
+                              }
+                              class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono resize-none"
+                              style={{
+                                background: 'var(--bg-input)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            />
+                          </div>
+
+                          <div class="flex items-center gap-4 text-[11px]">
+                            <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={ptAllowExport}
+                                onChange={(e) =>
+                                  setPtAllowExport((e.target as HTMLInputElement).checked)
+                                }
+                              />
+                              <span style={{ color: 'var(--text-secondary)' }}>
+                                允许下载种子并直推 Transmission
+                              </span>
+                            </label>
+                            <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={ptEnabled}
+                                onChange={(e) =>
+                                  setPtEnabled((e.target as HTMLInputElement).checked)
+                                }
+                              />
+                              <span style={{ color: 'var(--text-secondary)' }}>启用此站点</span>
+                            </label>
+                          </div>
+
+                          <div class="flex items-center justify-end gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setShowPtSiteForm(false)}
+                              class="px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer"
+                              style={{
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={busyKey === 'pt_sites:save'}
+                              class="px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                              style={{ background: 'var(--accent)', color: '#fff' }}
+                            >
+                              {busyKey === 'pt_sites:save' ? '校验保存中...' : '保存并校验'}
                             </button>
                           </div>
                         </form>

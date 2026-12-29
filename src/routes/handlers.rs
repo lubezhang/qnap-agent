@@ -1749,6 +1749,7 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
     let transmission_cfg = state
         .storage
         .with_core_read(core_repo::get_transmission_config)?;
+    let pt_sites_cfg = state.storage.with_core_read(core_repo::get_pt_sites_config)?;
     let comp_cfg = state.storage.with_core_read(core_repo::get_composio_config)?;
     let stored_apps = state.storage.with_core_read(core_repo::list_composio_apps)?;
 
@@ -1767,6 +1768,47 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
         .vault
         .has_secret(crate::integrations::transmission::TRANSMISSION_PASSWORD_ALIAS);
     let transmission_configured = transmission_cfg.configured;
+    let pt_site_views: Vec<crate::contracts::PtSiteView> = pt_sites_cfg
+        .sites
+        .into_iter()
+        .map(|s| {
+            let has_cookie = state
+                .vault
+                .has_secret(&crate::integrations::pt_sites::cookie_vault_alias(&s.id));
+            let status = if !has_cookie {
+                "unconfigured".into()
+            } else {
+                s.status
+            };
+            crate::contracts::PtSiteView {
+                id: s.id,
+                name: s.name,
+                profile: s.profile,
+                origin: s.origin,
+                expected_account_id: s.expected_account_id,
+                user_agent: s.user_agent,
+                rules: s.rules,
+                enabled: s.enabled,
+                allow_export: s.allow_export,
+                has_cookie,
+                status,
+                last_account_id: s.last_account_id,
+                last_username: s.last_username,
+                last_error: if has_cookie { s.last_error } else { None },
+                last_checked_at: s.last_checked_at,
+            }
+        })
+        .collect();
+    let pt_connected_count = pt_site_views
+        .iter()
+        .filter(|s| s.enabled && s.status == "connected")
+        .count();
+    let pt_sites_view = crate::contracts::PtSitesConfigView {
+        configured: !pt_site_views.is_empty(),
+        site_count: pt_site_views.len(),
+        connected_count: pt_connected_count,
+        sites: pt_site_views,
+    };
 
     Ok(crate::contracts::AppCenterOverview {
         templates,
@@ -1811,6 +1853,7 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
             },
             last_checked_at: transmission_cfg.last_checked_at,
         },
+        pt_sites_config: pt_sites_view,
         composio_config: crate::contracts::ComposioConfigView {
             configured,
             base_url: comp_cfg.base_url,
@@ -2721,6 +2764,325 @@ pub async fn delete_transmission_config(State(state): State<AppState>) -> Respon
             &cfg.base_url,
             "ok",
             "disconnected Transmission MCP",
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertPtSiteInput {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub profile: String,
+    pub origin: String,
+    #[serde(default)]
+    pub cookie: Option<String>,
+    #[serde(default)]
+    pub expected_account_id: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub rules: Option<crate::contracts::PtSiteRules>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub allow_export: Option<bool>,
+    #[serde(default)]
+    pub auto_grant_primary: Option<bool>,
+}
+
+pub async fn upsert_pt_site(
+    State(state): State<AppState>,
+    Json(input): Json<UpsertPtSiteInput>,
+) -> Response {
+    let site_id = match crate::integrations::pt_sites::validate_site_id(&input.id) {
+        Ok(id) => id,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let profile_id = input.profile.trim().to_ascii_lowercase();
+    let Some(profile_def) = crate::integrations::pt_sites::get_site_profile(&profile_id) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "不支持的 PT 站点类型: {}（支持: {}）",
+                profile_id,
+                crate::integrations::pt_sites::supported_profiles().join(", ")
+            ),
+        );
+    };
+    let origin = match crate::integrations::pt_sites::normalize_origin(&input.origin) {
+        Ok(o) => o,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_pt_sites_config)
+        .unwrap_or_default();
+    let existing = cfg.sites.iter().find(|s| s.id == site_id).cloned();
+
+    let alias = crate::integrations::pt_sites::cookie_vault_alias(&site_id);
+    let effective_cookie = if let Some(raw_cookie) = input
+        .cookie
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match crate::integrations::pt_sites::validate_cookie_header(raw_cookie) {
+            Ok(valid) => {
+                if let Err(e) = state.vault.set_secret(&alias, &valid) {
+                    return json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("加密保存 PT Cookie 失败: {e}"),
+                    );
+                }
+                valid
+            }
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        }
+    } else {
+        match state
+            .vault
+            .get_secret(&alias)
+            .ok()
+            .flatten()
+            .map(|z| z.to_string())
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(c) => c,
+            None => {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "首次添加 PT 站点必须提供有效的 Cookie",
+                );
+            }
+        }
+    };
+
+    let expected_account_id = input
+        .expected_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref eid) = expected_account_id
+        && (!eid.chars().all(|c| c.is_ascii_digit()) || eid.len() > 20)
+    {
+        return json_err(StatusCode::BAD_REQUEST, "预期账号 ID 必须为纯数字");
+    }
+
+    let name = input
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| profile_def.name.to_string());
+
+    let now = Utc::now();
+    let mut record = crate::contracts::PtSiteRecord {
+        id: site_id.clone(),
+        name,
+        profile: profile_id,
+        origin,
+        expected_account_id,
+        user_agent: input
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        rules: input
+            .rules
+            .or_else(|| existing.as_ref().map(|e| e.rules.clone()))
+            .unwrap_or_default(),
+        enabled: input
+            .enabled
+            .unwrap_or_else(|| existing.as_ref().map(|e| e.enabled).unwrap_or(true)),
+        allow_export: input
+            .allow_export
+            .unwrap_or_else(|| existing.as_ref().map(|e| e.allow_export).unwrap_or(false)),
+        status: "unconfigured".into(),
+        last_account_id: existing.as_ref().and_then(|e| e.last_account_id.clone()),
+        last_username: existing.as_ref().and_then(|e| e.last_username.clone()),
+        last_error: None,
+        last_checked_at: Some(now),
+    };
+
+    let probe_error = match crate::integrations::pt_sites::fetch_account(&record, &effective_cookie)
+        .await
+    {
+        Ok(acc) => {
+            record.status = "connected".into();
+            record.last_account_id = Some(acc.account_id);
+            record.last_username = acc.username;
+            record.last_error = None;
+            None
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            record.status = "error".into();
+            record.last_error = Some(msg.clone());
+            Some(msg)
+        }
+    };
+
+    if let Some(pos) = cfg.sites.iter().position(|s| s.id == site_id) {
+        cfg.sites[pos] = record.clone();
+    } else {
+        if cfg.sites.len() >= 30 {
+            return json_err(StatusCode::BAD_REQUEST, "最多支持配置 30 个 PT 站点");
+        }
+        cfg.sites.push(record.clone());
+    }
+
+    let auto_grant = input.auto_grant_primary.unwrap_or(true) && record.status == "connected";
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_pt_sites_config(c, &cfg)?;
+        if auto_grant {
+            let bots = core_repo::list_bots(c)?;
+            let pt_tools = crate::tools::pt_sites::PT_SITES_TOOL_NAMES;
+            let any_bot_enabled = bots.iter().any(|b| {
+                !b.hidden && b.allowed_tools.iter().any(|t| pt_tools.contains(&t.as_str()))
+            });
+            if !any_bot_enabled
+                && let Some(mut primary) = bots.into_iter().find(|b| b.id == "xiaozhi" && !b.hidden)
+            {
+                for &t in pt_tools {
+                    if !primary.allowed_tools.iter().any(|x| x == t) {
+                        primary.allowed_tools.push(t.to_string());
+                    }
+                }
+                primary.updated_at = now;
+                core_repo::upsert_bot(c, &primary)?;
+            }
+        }
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.pt_sites.upsert",
+            &record.id,
+            &record.status,
+            record.last_error.as_deref().unwrap_or("connected"),
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(json!({
+            "overview": overview,
+            "probe_error": probe_error,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn test_pt_site(
+    State(state): State<AppState>,
+    axum::extract::Path(site_id): axum::extract::Path<String>,
+) -> Response {
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_pt_sites_config)
+        .unwrap_or_default();
+    let Some(pos) = cfg.sites.iter().position(|s| s.id == site_id) else {
+        return json_err(StatusCode::NOT_FOUND, format!("未找到 PT 站点: {site_id}"));
+    };
+    let alias = crate::integrations::pt_sites::cookie_vault_alias(&site_id);
+    let Some(cookie) = state
+        .vault
+        .get_secret(&alias)
+        .ok()
+        .flatten()
+        .map(|z| z.to_string())
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return json_err(StatusCode::BAD_REQUEST, "该站点尚未保存有效 Cookie");
+    };
+
+    let now = Utc::now();
+    cfg.sites[pos].last_checked_at = Some(now);
+    let probe_error =
+        match crate::integrations::pt_sites::fetch_account(&cfg.sites[pos], &cookie).await {
+            Ok(acc) => {
+                cfg.sites[pos].status = "connected".into();
+                cfg.sites[pos].last_account_id = Some(acc.account_id);
+                cfg.sites[pos].last_username = acc.username;
+                cfg.sites[pos].last_error = None;
+                None
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                cfg.sites[pos].status = "error".into();
+                cfg.sites[pos].last_error = Some(msg.clone());
+                Some(msg)
+            }
+        };
+
+    let status_snap = cfg.sites[pos].status.clone();
+    let err_snap = cfg.sites[pos].last_error.clone();
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_pt_sites_config(c, &cfg)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.pt_sites.test",
+            &site_id,
+            &status_snap,
+            err_snap.as_deref().unwrap_or("ok"),
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(json!({
+            "overview": overview,
+            "probe_error": probe_error,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn delete_pt_site(
+    State(state): State<AppState>,
+    axum::extract::Path(site_id): axum::extract::Path<String>,
+) -> Response {
+    let alias = crate::integrations::pt_sites::cookie_vault_alias(&site_id);
+    let _ = state.vault.delete_secret(&alias);
+
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_pt_sites_config)
+        .unwrap_or_default();
+    let before = cfg.sites.len();
+    cfg.sites.retain(|s| s.id != site_id);
+    if cfg.sites.len() == before {
+        return json_err(StatusCode::NOT_FOUND, format!("未找到 PT 站点: {site_id}"));
+    }
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_pt_sites_config(c, &cfg)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.pt_sites.delete",
+            &site_id,
+            "ok",
+            "deleted PT site",
         )?;
         Ok(())
     }) {

@@ -671,6 +671,90 @@ pub struct TransmissionConfigView {
     pub last_checked_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PtSiteRules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploaded: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bonus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_table: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtSiteRecord {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub profile: String,
+    pub origin: String,
+    #[serde(default)]
+    pub expected_account_id: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub rules: PtSiteRules,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allow_export: bool,
+    #[serde(default = "default_unconfigured")]
+    pub status: String,
+    #[serde(default)]
+    pub last_account_id: Option<String>,
+    #[serde(default)]
+    pub last_username: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_checked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PtSitesConfigRecord {
+    #[serde(default)]
+    pub sites: Vec<PtSiteRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtSiteView {
+    pub id: String,
+    pub name: String,
+    pub profile: String,
+    pub origin: String,
+    pub expected_account_id: Option<String>,
+    pub user_agent: Option<String>,
+    pub rules: PtSiteRules,
+    pub enabled: bool,
+    pub allow_export: bool,
+    pub has_cookie: bool,
+    pub status: String,
+    pub last_account_id: Option<String>,
+    pub last_username: Option<String>,
+    pub last_error: Option<String>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PtSitesConfigView {
+    pub configured: bool,
+    pub site_count: usize,
+    pub connected_count: usize,
+    pub sites: Vec<PtSiteView>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppCenterOverview {
     pub templates: Vec<BotTemplate>,
@@ -678,6 +762,7 @@ pub struct AppCenterOverview {
     pub mcp_servers: Vec<McpServerRecord>,
     pub media_hub_config: MediaHubConfigView,
     pub transmission_config: TransmissionConfigView,
+    pub pt_sites_config: PtSitesConfigView,
     pub composio_config: ComposioConfigView,
     pub composio_apps: Vec<ComposioAppRecord>,
 }

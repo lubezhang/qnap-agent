@@ -372,6 +372,19 @@ export function McpServiceBadgeIcon({
     );
   }
 
+  if (serviceId === 'builtin-pt-sites') {
+    return (
+      <IconFrame accent="#10B981" size={size}>
+        <svg {...svgProps}>
+          <circle cx="12" cy="12" r="8" />
+          <path d="M4.5 12h15" opacity="0.6" />
+          <path d="M12 4a12 12 0 0 1 0 16" opacity="0.6" />
+          <path d="M12 4a12 12 0 0 0 0 16" opacity="0.6" />
+        </svg>
+      </IconFrame>
+    );
+  }
+
   // Custom MCP server badge
   return (
     <IconFrame accent="#2DD4BF" size={size}>

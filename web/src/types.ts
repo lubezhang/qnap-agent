@@ -419,12 +419,50 @@ export interface TransmissionConfigView {
   last_checked_at: string | null;
 }
 
+export interface PtSiteRules {
+  account_link?: string;
+  logged_in?: string;
+  username?: string;
+  level?: string;
+  uploaded?: string;
+  downloaded?: string;
+  ratio?: string;
+  bonus?: string;
+  search_table?: string;
+}
+
+export interface PtSiteView {
+  id: string;
+  name: string;
+  profile: 'pthome' | 'novahd' | '52pt' | 'nexusphp' | string;
+  origin: string;
+  expected_account_id: string | null;
+  user_agent: string | null;
+  rules: PtSiteRules;
+  enabled: boolean;
+  allow_export: boolean;
+  has_cookie: boolean;
+  status: 'unconfigured' | 'connected' | 'error' | string;
+  last_account_id: string | null;
+  last_username: string | null;
+  last_error: string | null;
+  last_checked_at: string | null;
+}
+
+export interface PtSitesConfigView {
+  configured: boolean;
+  site_count: number;
+  connected_count: number;
+  sites: PtSiteView[];
+}
+
 export interface AppCenterOverview {
   templates: BotTemplate[];
   builtin_mcp_services: BuiltinMcpService[];
   mcp_servers: McpServerRecord[];
   media_hub_config: MediaHubConfigView;
   transmission_config: TransmissionConfigView;
+  pt_sites_config: PtSitesConfigView;
   composio_config: ComposioConfigView;
   composio_apps: ComposioAppRecord[];
 }

@@ -1,8 +1,8 @@
 use crate::contracts::{
     ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotGroup, BotProfile,
     ComposioAppRecord, ComposioConfigRecord, McpServerRecord, McpToolInfo, MediaHubConfigRecord,
-    MemoryGrant, ProviderKind, ProviderRecord, Room, RoutingMode, Thread, ThreadKind,
-    TransmissionConfigRecord, TurnEvidence, UndoAction, UndoEntry,
+    MemoryGrant, ProviderKind, ProviderRecord, PtSitesConfigRecord, Room, RoutingMode, Thread,
+    ThreadKind, TransmissionConfigRecord, TurnEvidence, UndoAction, UndoEntry,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -1066,6 +1066,19 @@ pub fn get_transmission_config(conn: &Connection) -> Result<TransmissionConfigRe
 
 pub fn set_transmission_config(conn: &Connection, cfg: &TransmissionConfigRecord) -> Result<()> {
     set_setting(conn, "transmission_config", &serde_json::to_value(cfg)?)
+}
+
+// --- App Center: PT Sites Scraping MCP Config ---
+
+pub fn get_pt_sites_config(conn: &Connection) -> Result<PtSitesConfigRecord> {
+    match get_setting(conn, "pt_sites_config")? {
+        Some(v) => Ok(serde_json::from_value(v).unwrap_or_default()),
+        None => Ok(PtSitesConfigRecord::default()),
+    }
+}
+
+pub fn set_pt_sites_config(conn: &Connection, cfg: &PtSitesConfigRecord) -> Result<()> {
+    set_setting(conn, "pt_sites_config", &serde_json::to_value(cfg)?)
 }
 
 fn map_composio_app_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ComposioAppRecord> {

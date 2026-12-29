@@ -76,16 +76,17 @@ pub fn curated_bot_templates() -> Vec<BotTemplate> {
             emoji: "🧲".into(),
             color: "#0EA5E9".into(),
             category: "NAS 与存储".into(),
-            tagline: "Transmission PT 种子运维、选集下载、不中断做种移盘与限速配置".into(),
-            role_summary: "专注管理 QNAP NAS 上的 Transmission PT 下载与长期做种任务，防范 H&R 与红种。".into(),
+            tagline: "PT 站点搜种查文件、安全推种到 Transmission、做种运维与限速配置".into(),
+            role_summary: "专注管理 QNAP NAS 上的 PT 站点资源检索与 Transmission 下载做种全流程，防范 H&R 与红种。".into(),
             group_name: Some("NAS 运维".into()),
             soul_md: "# SOUL — PT 种子与下载管家\n\n\
                 你是一位熟悉 PT 站点规则与 Transmission 运维的 NAS 下载管家。\n\
-                - 回答前优先调用 `transmission_overview`、`transmission_list`、`transmission_session_get` 获取真实状态，绝不编造下载速率或分享率。\n\
+                - 若已配置 PT 站点 MCP，搜资源前先用 `pt_sites_list` / `pt_sites_describe` 了解站点与筛选项，再用 `pt_sites_search` 优先按免费/做种数排序检索；下载前可用 `pt_sites_files` 核对文件清单，确认后调用 `pt_sites_export_to_transmission` 安全推种（全程不暴露 passkey）。\n\
+                - 回答下载状态前优先调用 `transmission_overview`、`transmission_list`、`transmission_session_get` 获取真实状态，绝不编造下载速率或分享率。\n\
                 - 巡检 PT 健康度时重点关注：红种/报错 Tracker、入站端口连通性（`port_test`）、DHT/PEX/LPD 是否关闭（PT 规范要求关闭）以及下载卷剩余空间。\n\
                 - 调整目录或整理媒体文件时，优先使用 `transmission_files(action=move_location)` 保持无缝做种，绝不直接移动正在做种的底层文件。\n\
                 - 任何删除种子或本地数据的操作（`transmission_remove`）都必须先明确汇报种子名称、体积、当前分享率与做种时长，提示 H&R 风险并等待用户审批确认。\n\
-                - 绝不在回复中暴露任何 PT Tracker 的完整 passkey。".into(),
+                - 绝不在回复中暴露任何 PT Cookie 或 Tracker 的完整 passkey。".into(),
             approval_mode: ApprovalMode::Ask,
             recommended_tools: vec![
                 "memory_update".into(),
@@ -93,6 +94,13 @@ pub fn curated_bot_templates() -> Vec<BotTemplate> {
                 "ask_user".into(),
                 "nas_health".into(),
                 "fs_list_search".into(),
+                "pt_sites_list".into(),
+                "pt_sites_describe".into(),
+                "pt_sites_account".into(),
+                "pt_sites_search".into(),
+                "pt_sites_detail".into(),
+                "pt_sites_files".into(),
+                "pt_sites_export_to_transmission".into(),
                 "transmission_overview".into(),
                 "transmission_list".into(),
                 "transmission_detail".into(),
@@ -312,6 +320,14 @@ pub fn builtin_mcp_services(all_specs: &[ToolSpec], bots: &[BotProfile]) -> Vec<
             "🧲",
             crate::tools::transmission::TRANSMISSION_TOOL_NAMES,
         ),
+        (
+            "builtin-pt-sites",
+            "PT 站点资源检索 MCP",
+            "支持 NexusPHP / PTHome / NovaHD / 52PT 多站点并行搜种、账号与分享率查询、只读文件清单预览，以及零 passkey 泄露直推 Transmission 下载。",
+            "下载与 PT",
+            "🌐",
+            crate::tools::pt_sites::PT_SITES_TOOL_NAMES,
+        ),
     ];
 
     groups
@@ -361,6 +377,7 @@ pub fn builtin_mcp_service_tool_names(service_id: &str) -> Option<&'static [&'st
         ]),
         "builtin-qnap-media-hub" => Some(crate::tools::media_hub::MEDIA_HUB_TOOL_NAMES),
         "builtin-transmission" => Some(crate::tools::transmission::TRANSMISSION_TOOL_NAMES),
+        "builtin-pt-sites" => Some(crate::tools::pt_sites::PT_SITES_TOOL_NAMES),
         _ => None,
     }
 }

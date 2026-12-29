@@ -131,6 +131,18 @@ pub fn build_router(state: AppState) -> Router {
             post(handlers::test_transmission),
         )
         .route(
+            "/api/app-center/pt-sites/sites",
+            put(handlers::upsert_pt_site),
+        )
+        .route(
+            "/api/app-center/pt-sites/sites/{site_id}",
+            delete(handlers::delete_pt_site),
+        )
+        .route(
+            "/api/app-center/pt-sites/sites/{site_id}/test",
+            post(handlers::test_pt_site),
+        )
+        .route(
             "/api/app-center/composio/config",
             put(handlers::put_composio_config),
         )

@@ -28,7 +28,8 @@ rust-embed = "8"
 mime_guess = "2"
 
 # HTTP client (rustls + ring only, zero openssl-sys)
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-webpki-roots-no-provider", "__rustls-ring", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "deflate", "brotli", "rustls-tls-webpki-roots-no-provider", "__rustls-ring", "socks"] }
+scraper = "0.23"
 
 # Embedded SQLite + FTS5 (bundled in rusqlite 0.40 enables FTS5 by default)
 rusqlite = { version = "0.40", features = ["bundled", "functions", "fallible_uint"] }
@@ -42,6 +43,7 @@ toml = "1"
 # Crypto Vault (ChaCha20-Poly1305) & capability sandbox (cap-std)
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
 sha2 = "0.10"
 hmac = "0.12"
 rand = "0.10"
