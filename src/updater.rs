@@ -609,11 +609,11 @@ impl UpdaterService {
         };
 
         let Some(release) = release else {
-            bail!("未找到可安装的 GitHub Release 资产（*.qpkg）");
+            bail!("未找到可安装的版本安装包（*.qpkg）");
         };
         if !force && !available {
             bail!(
-                "当前版本 v{} 已是最新（GitHub 最新版 v{}）",
+                "当前版本 v{} 已是最新（远端最新版 v{}）",
                 self.current_version,
                 release.version
             );
@@ -1030,10 +1030,10 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 
 pub fn validate_repo_slug(repo: &str) -> Result<()> {
     let Some((owner, name)) = repo.split_once('/') else {
-        bail!("GitHub 仓库格式必须为 owner/repo，例如 lubezhang/qnap-agent");
+        bail!("更新源格式必须为 owner/repo");
     };
     if owner.is_empty() || name.is_empty() || name.contains('/') {
-        bail!("GitHub 仓库格式无效: {repo}");
+        bail!("更新源格式无效: {repo}");
     }
     let valid_part = |s: &str| {
         !s.starts_with('.')
@@ -1042,7 +1042,7 @@ pub fn validate_repo_slug(repo: &str) -> Result<()> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     if !valid_part(owner) || !valid_part(name) {
-        bail!("GitHub 仓库名包含非法字符: {repo}");
+        bail!("更新源名称包含非法字符: {repo}");
     }
     Ok(())
 }
@@ -1244,7 +1244,7 @@ async fn fetch_latest_release(
         req = req.bearer_auth(tok);
     }
 
-    let resp = req.send().await.context("连接 GitHub Releases API 失败")?;
+    let resp = req.send().await.context("连接更新服务失败")?;
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -1252,11 +1252,11 @@ async fn fetch_latest_release(
     if !status.is_success() {
         let err_body = resp.text().await.unwrap_or_default();
         let brief: String = err_body.chars().take(240).collect();
-        bail!("GitHub API 返回 HTTP {}: {}", status.as_u16(), brief);
+        bail!("更新服务返回 HTTP {}: {}", status.as_u16(), brief);
     }
 
     if cfg.include_prerelease {
-        let list: Vec<GhRelease> = resp.json().await.context("解析 GitHub Releases 列表失败")?;
+        let list: Vec<GhRelease> = resp.json().await.context("解析版本发布列表失败")?;
         let mut best: Option<(SemVer, ReleaseInfo)> = None;
         for rel in list {
             if rel.draft {
@@ -1274,7 +1274,7 @@ async fn fetch_latest_release(
         }
         Ok(best.map(|(_, info)| info))
     } else {
-        let rel: GhRelease = resp.json().await.context("解析 GitHub Latest Release 失败")?;
+        let rel: GhRelease = resp.json().await.context("解析最新版本信息失败")?;
         if rel.draft || rel.prerelease {
             return Ok(None);
         }
@@ -1354,7 +1354,10 @@ async fn send_download_request(
             req = req.bearer_auth(tok);
         }
     }
-    let resp = req.send().await.with_context(|| format!("下载失败: {url}"))?;
+    let resp = req
+        .send()
+        .await
+        .context("安装包下载失败，请检查网络连接或镜像/代理配置")?;
     if !resp.status().is_success() {
         bail!("下载返回 HTTP {}", resp.status().as_u16());
     }

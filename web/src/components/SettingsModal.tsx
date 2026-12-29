@@ -27,7 +27,7 @@ function formatBytes(bytes: number): string {
 function stageLabel(stage: UpdateStage): string {
   switch (stage) {
     case 'checking':
-      return '正在检查 GitHub Release...';
+      return '正在检查可用更新...';
     case 'downloading':
       return '正在下载 QPKG 安装包...';
     case 'verifying':
@@ -253,7 +253,7 @@ export function SettingsModal() {
       updateStatus.value = next;
       setUpdToken('');
       setUpdClearToken(false);
-      showToast('GitHub 自动更新策略已保存');
+      showToast('自动更新策略已保存');
     } catch (err: any) {
       showToast(err?.message || '保存更新配置失败', 'error');
     } finally {
@@ -702,47 +702,45 @@ export function SettingsModal() {
                 )}
 
                 {/* Release details */}
-                {upd?.latest && (
-                  <div
-                    class="p-3 rounded-lg border space-y-1.5"
-                    style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-subtle)' }}
-                  >
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                      <div class="font-medium">
-                        {upd.latest.name}
-                        {upd.latest.prerelease && (
-                          <span
-                            class="ml-1.5 px-1.5 py-0.5 rounded text-[10px]"
-                            style={{ background: 'var(--warn-soft)', color: 'var(--warn)' }}
-                          >
-                            Pre-release
-                          </span>
-                        )}
+                {upd?.latest && (() => {
+                  const cleanBody = (upd.latest.body || '')
+                    .split('\n')
+                    .filter((line) => !/github\.com|full changelog/i.test(line))
+                    .join('\n')
+                    .trim();
+                  return (
+                    <div
+                      class="p-3 rounded-lg border space-y-1.5"
+                      style={{ background: 'var(--bg-modal)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="font-medium">
+                          {upd.latest.name}
+                          {upd.latest.prerelease && (
+                            <span
+                              class="ml-1.5 px-1.5 py-0.5 rounded text-[10px]"
+                              style={{ background: 'var(--warn-soft)', color: 'var(--warn)' }}
+                            >
+                              预发布
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <a
-                        href={upd.latest.html_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="underline text-[11px]"
-                        style={{ color: 'var(--accent)' }}
-                      >
-                        在 GitHub 查看 ↗
-                      </a>
+                      <div class="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                        安装包：{upd.latest.asset_name}（{formatBytes(upd.latest.asset_size)}）
+                        {upd.latest.checksum_url ? ' · 含 SHA256 校验' : ''}
+                      </div>
+                      {cleanBody && (
+                        <pre
+                          class="whitespace-pre-wrap font-sans text-[11px] max-h-40 overflow-y-auto pt-1 border-t"
+                          style={{ color: 'var(--text-secondary)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          {cleanBody}
+                        </pre>
+                      )}
                     </div>
-                    <div class="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                      资产：{upd.latest.asset_name}（{formatBytes(upd.latest.asset_size)}）
-                      {upd.latest.checksum_url ? ' · 含 SHA256SUMS.txt 校验' : ''}
-                    </div>
-                    {upd.latest.body && (
-                      <pre
-                        class="whitespace-pre-wrap font-sans text-[11px] max-h-40 overflow-y-auto pt-1 border-t"
-                        style={{ color: 'var(--text-secondary)', borderColor: 'var(--border-subtle)' }}
-                      >
-                        {upd.latest.body}
-                      </pre>
-                    )}
-                  </div>
-                )}
+                  );
+                })()}
 
                 <div class="flex flex-wrap justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                   <span>上次检查：{upd?.last_checked_at ? new Date(upd.last_checked_at).toLocaleString() : '尚未检查'}</span>
@@ -756,7 +754,7 @@ export function SettingsModal() {
                 class="p-4 rounded-xl border space-y-3"
                 style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
               >
-                <div class="font-medium">GitHub 自动更新策略</div>
+                <div class="font-medium">自动更新策略</div>
 
                 <div class="space-y-2">
                   <label class="flex items-center gap-2 cursor-pointer">
@@ -781,19 +779,19 @@ export function SettingsModal() {
                       checked={updPrerelease}
                       onChange={(e) => setUpdPrerelease((e.target as HTMLInputElement).checked)}
                     />
-                    <span>包含 GitHub Pre-release 预发布版本</span>
+                    <span>包含预发布测试版本</span>
                   </label>
                 </div>
 
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
-                    <div class="mb-1" style={{ color: 'var(--text-secondary)' }}>GitHub 仓库（owner/repo）</div>
+                    <div class="mb-1" style={{ color: 'var(--text-secondary)' }}>更新源（owner/repo）</div>
                     <input
                       type="text"
                       required
                       value={updRepo}
                       onInput={(e) => setUpdRepo((e.target as HTMLInputElement).value)}
-                      placeholder="lubezhang/qnap-agent"
+                      placeholder="owner/repo"
                       class="w-full px-2.5 py-1.5 rounded-lg border font-mono outline-none"
                       style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
                     />
@@ -816,7 +814,7 @@ export function SettingsModal() {
                       type="url"
                       value={updMirror}
                       onInput={(e) => setUpdMirror((e.target as HTMLInputElement).value)}
-                      placeholder="如 https://gh-proxy.com/"
+                      placeholder="如 https://mirror.example.com/"
                       class="w-full px-2.5 py-1.5 rounded-lg border font-mono outline-none"
                       style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
                     />
@@ -837,14 +835,14 @@ export function SettingsModal() {
                 <div class="space-y-1.5">
                   <div class="flex items-center justify-between">
                     <span style={{ color: 'var(--text-secondary)' }}>
-                      GitHub Token（可选，提高 API 限额或访问私有库；加密存 vault.bin）
+                      访问令牌（可选，提高更新接口限额或私有源鉴权；加密存 vault.bin）
                     </span>
                     {upd?.config.has_github_token && (
                       <span
                         class="px-1.5 py-0.5 rounded text-[10px]"
                         style={{ background: 'var(--success-soft)', color: 'var(--success)' }}
                       >
-                        已配置 Token
+                        已配置令牌
                       </span>
                     )}
                   </div>
@@ -853,7 +851,7 @@ export function SettingsModal() {
                       type="password"
                       value={updToken}
                       onInput={(e) => setUpdToken((e.target as HTMLInputElement).value)}
-                      placeholder={upd?.config.has_github_token ? '留空保留现有 Token，输入新值可覆盖' : 'ghp_...（只写不回显）'}
+                      placeholder={upd?.config.has_github_token ? '留空保留现有令牌，输入新值可覆盖' : '输入访问令牌（只写不回显）'}
                       class="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border outline-none"
                       style={{ background: 'var(--bg-input)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
                     />
