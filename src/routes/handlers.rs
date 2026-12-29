@@ -1745,6 +1745,7 @@ pub async fn upload_update(
 fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contracts::AppCenterOverview> {
     let bots = state.storage.with_core_read(core_repo::list_bots)?;
     let mcp_servers = state.storage.with_core_read(core_repo::list_mcp_servers)?;
+    let media_hub_cfg = state.storage.with_core_read(core_repo::get_media_hub_config)?;
     let comp_cfg = state.storage.with_core_read(core_repo::get_composio_config)?;
     let stored_apps = state.storage.with_core_read(core_repo::list_composio_apps)?;
 
@@ -1756,11 +1757,32 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
     let configured = state
         .vault
         .has_secret(crate::integrations::composio::COMPOSIO_API_KEY_ALIAS);
+    let media_hub_configured = state
+        .vault
+        .has_secret(crate::integrations::media_hub::MEDIA_HUB_TOKEN_ALIAS);
 
     Ok(crate::contracts::AppCenterOverview {
         templates,
         builtin_mcp_services,
         mcp_servers,
+        media_hub_config: crate::contracts::MediaHubConfigView {
+            configured: media_hub_configured,
+            base_url: media_hub_cfg.base_url,
+            username: media_hub_cfg.username,
+            server_name: media_hub_cfg.server_name,
+            server_version: media_hub_cfg.server_version,
+            status: if media_hub_configured {
+                media_hub_cfg.status
+            } else {
+                "unconfigured".into()
+            },
+            last_error: if media_hub_configured {
+                media_hub_cfg.last_error
+            } else {
+                None
+            },
+            last_checked_at: media_hub_cfg.last_checked_at,
+        },
         composio_config: crate::contracts::ComposioConfigView {
             configured,
             base_url: comp_cfg.base_url,
@@ -2184,6 +2206,255 @@ pub async fn patch_mcp_server_bots(
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     Json(srv).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PutMediaHubConfigInput {
+    pub base_url: Option<String>,
+    pub access_token: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    #[serde(default)]
+    pub auto_grant_primary: Option<bool>,
+}
+
+pub async fn put_media_hub_config(
+    State(state): State<AppState>,
+    Json(input): Json<PutMediaHubConfigInput>,
+) -> Response {
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_media_hub_config)
+        .unwrap_or_default();
+
+    let raw_url = input
+        .base_url
+        .as_deref()
+        .unwrap_or(&cfg.base_url);
+    let base_url = match crate::integrations::media_hub::normalize_base_url(raw_url) {
+        Ok(u) => u,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    cfg.base_url = base_url.clone();
+
+    let provided_token = input
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let provided_user = input
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let provided_pass = input
+        .password
+        .as_deref()
+        .filter(|s| !s.is_empty());
+
+    let effective_token = if let Some(tok) = provided_token {
+        if let Err(e) = state
+            .vault
+            .set_secret(crate::integrations::media_hub::MEDIA_HUB_TOKEN_ALIAS, tok)
+        {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        tok.to_string()
+    } else if let (Some(user), Some(pass)) = (provided_user, provided_pass) {
+        match crate::integrations::media_hub::login_with_password(&base_url, user, pass).await {
+            Ok(login) => {
+                if let Err(e) = state.vault.set_secret(
+                    crate::integrations::media_hub::MEDIA_HUB_TOKEN_ALIAS,
+                    &login.token,
+                ) {
+                    return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+                }
+                cfg.username = Some(login.username);
+                login.token
+            }
+            Err(e) => {
+                return json_err(StatusCode::BAD_GATEWAY, format!("登录 QnapMediaHub 失败：{e}"));
+            }
+        }
+    } else if let Ok(Some(existing)) = state
+        .vault
+        .get_secret(crate::integrations::media_hub::MEDIA_HUB_TOKEN_ALIAS)
+    {
+        existing.to_string()
+    } else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "请提供 QnapMediaHub 访问令牌（Token）或管理员用户名与密码",
+        );
+    };
+
+    let probe_res =
+        crate::integrations::media_hub::probe_connection(&base_url, &effective_token).await;
+    let now = Utc::now();
+    cfg.last_checked_at = Some(now);
+    let probe_error = match probe_res {
+        Ok(info) => {
+            cfg.server_name = Some(info.server_name);
+            cfg.server_version = Some(info.version);
+            if info.username.is_some() {
+                cfg.username = info.username;
+            }
+            cfg.status = "connected".into();
+            cfg.last_error = None;
+            None
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            cfg.status = "error".into();
+            cfg.last_error = Some(msg.clone());
+            Some(msg)
+        }
+    };
+
+    let auto_grant = input.auto_grant_primary.unwrap_or(true) && cfg.status == "connected";
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_media_hub_config(c, &cfg)?;
+        if auto_grant {
+            let bots = core_repo::list_bots(c)?;
+            let mh_tools = crate::tools::media_hub::MEDIA_HUB_TOOL_NAMES;
+            let any_bot_enabled = bots.iter().any(|b| {
+                !b.hidden && b.allowed_tools.iter().any(|t| mh_tools.contains(&t.as_str()))
+            });
+            if !any_bot_enabled
+                && let Some(mut primary) = bots.into_iter().find(|b| b.id == "xiaozhi" && !b.hidden)
+            {
+                for &t in mh_tools {
+                    if !primary.allowed_tools.iter().any(|x| x == t) {
+                        primary.allowed_tools.push(t.to_string());
+                    }
+                }
+                primary.updated_at = now;
+                core_repo::upsert_bot(c, &primary)?;
+            }
+        }
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.media_hub.config",
+            &cfg.base_url,
+            &cfg.status,
+            cfg.last_error.as_deref().unwrap_or("connected"),
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(json!({
+            "overview": overview,
+            "probe_error": probe_error,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn test_media_hub(State(state): State<AppState>) -> Response {
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_media_hub_config)
+        .unwrap_or_default();
+    let Some(token) = state
+        .vault
+        .get_secret(crate::integrations::media_hub::MEDIA_HUB_TOKEN_ALIAS)
+        .ok()
+        .flatten()
+        .map(|z| z.to_string())
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "尚未配置 QnapMediaHub 连接凭据，请先点击「配置连接」",
+        );
+    };
+
+    let now = Utc::now();
+    cfg.last_checked_at = Some(now);
+    let probe_error =
+        match crate::integrations::media_hub::probe_connection(&cfg.base_url, &token).await {
+            Ok(info) => {
+                cfg.server_name = Some(info.server_name);
+                cfg.server_version = Some(info.version);
+                if info.username.is_some() {
+                    cfg.username = info.username;
+                }
+                cfg.status = "connected".into();
+                cfg.last_error = None;
+                None
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                cfg.status = "error".into();
+                cfg.last_error = Some(msg.clone());
+                Some(msg)
+            }
+        };
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_media_hub_config(c, &cfg)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.media_hub.test",
+            &cfg.base_url,
+            &cfg.status,
+            cfg.last_error.as_deref().unwrap_or("ok"),
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(json!({
+            "overview": overview,
+            "probe_error": probe_error,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn delete_media_hub_config(State(state): State<AppState>) -> Response {
+    let _ = state
+        .vault
+        .delete_secret(crate::integrations::media_hub::MEDIA_HUB_TOKEN_ALIAS);
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_media_hub_config)
+        .unwrap_or_default();
+    cfg.username = None;
+    cfg.server_name = None;
+    cfg.server_version = None;
+    cfg.status = "unconfigured".into();
+    cfg.last_error = None;
+    cfg.last_checked_at = None;
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_media_hub_config(c, &cfg)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.media_hub.disconnect",
+            &cfg.base_url,
+            "ok",
+            "disconnected QnapMediaHub MCP",
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 #[derive(Deserialize)]

@@ -346,6 +346,19 @@ export function McpServiceBadgeIcon({
     );
   }
 
+  if (serviceId === 'builtin-qnap-media-hub') {
+    return (
+      <IconFrame accent="#F59E0B" size={size}>
+        <svg {...svgProps}>
+          <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+          <path d="m10 9.2 5.2 2.8-5.2 2.8V9.2Z" fill="currentColor" stroke="none" />
+          <path d="M7 4.5v15" opacity="0.4" />
+          <path d="M17 4.5v15" opacity="0.4" />
+        </svg>
+      </IconFrame>
+    );
+  }
+
   // Custom MCP server badge
   return (
     <IconFrame accent="#2DD4BF" size={size}>

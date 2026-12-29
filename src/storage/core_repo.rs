@@ -1,8 +1,8 @@
 use crate::contracts::{
     ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotGroup, BotProfile,
-    ComposioAppRecord, ComposioConfigRecord, McpServerRecord, McpToolInfo, MemoryGrant,
-    ProviderKind, ProviderRecord, Room, RoutingMode, Thread, ThreadKind, TurnEvidence, UndoAction,
-    UndoEntry,
+    ComposioAppRecord, ComposioConfigRecord, McpServerRecord, McpToolInfo, MediaHubConfigRecord,
+    MemoryGrant, ProviderKind, ProviderRecord, Room, RoutingMode, Thread, ThreadKind,
+    TurnEvidence, UndoAction, UndoEntry,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -1040,6 +1040,19 @@ pub fn get_composio_config(conn: &Connection) -> Result<ComposioConfigRecord> {
 
 pub fn set_composio_config(conn: &Connection, cfg: &ComposioConfigRecord) -> Result<()> {
     set_setting(conn, "composio_config", &serde_json::to_value(cfg)?)
+}
+
+// --- App Center: QnapMediaHub Plugin MCP Config ---
+
+pub fn get_media_hub_config(conn: &Connection) -> Result<MediaHubConfigRecord> {
+    match get_setting(conn, "media_hub_config")? {
+        Some(v) => Ok(serde_json::from_value(v).unwrap_or_default()),
+        None => Ok(MediaHubConfigRecord::default()),
+    }
+}
+
+pub fn set_media_hub_config(conn: &Connection, cfg: &MediaHubConfigRecord) -> Result<()> {
+    set_setting(conn, "media_hub_config", &serde_json::to_value(cfg)?)
 }
 
 fn map_composio_app_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ComposioAppRecord> {

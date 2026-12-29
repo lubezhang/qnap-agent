@@ -1,5 +1,6 @@
 pub mod builtin;
 pub mod fs_steward;
+pub mod media_hub;
 pub mod nas_sys;
 
 use crate::adapters::security::SandboxVault;
@@ -73,6 +74,15 @@ impl ToolRegistry {
             Arc::new(fs_steward::FsOrganizeMoveTool),
             Arc::new(fs_steward::FsDedupScanTool),
             Arc::new(fs_steward::FsDeleteTool),
+            Arc::new(media_hub::MediaHubOverviewTool),
+            Arc::new(media_hub::MediaHubLibrariesTool),
+            Arc::new(media_hub::MediaHubSearchTool),
+            Arc::new(media_hub::MediaHubDetailTool),
+            Arc::new(media_hub::MediaHubScanTool),
+            Arc::new(media_hub::MediaHubAuditTool),
+            Arc::new(media_hub::MediaHubMetadataSearchTool),
+            Arc::new(media_hub::MediaHubRematchTool),
+            Arc::new(media_hub::MediaHubSubtitlesTool),
         ];
         for t in all {
             tools.insert(t.spec().name.clone(), t);

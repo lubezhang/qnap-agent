@@ -118,6 +118,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/app-center/mcp/{id}/sync", post(handlers::sync_mcp_server))
         .route("/api/app-center/mcp/{id}/bots", patch(handlers::patch_mcp_server_bots))
         .route(
+            "/api/app-center/media-hub/config",
+            put(handlers::put_media_hub_config).delete(handlers::delete_media_hub_config),
+        )
+        .route("/api/app-center/media-hub/test", post(handlers::test_media_hub))
+        .route(
             "/api/app-center/composio/config",
             put(handlers::put_composio_config),
         )

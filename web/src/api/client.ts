@@ -438,6 +438,31 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ bot_ids }),
     }),
+  putMediaHubConfig: (input: {
+    base_url?: string;
+    access_token?: string;
+    username?: string;
+    password?: string;
+    auto_grant_primary?: boolean;
+  }) =>
+    request<{ overview: AppCenterOverview; probe_error?: string | null }>(
+      '/api/app-center/media-hub/config',
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    ),
+  testMediaHub: () =>
+    request<{ overview: AppCenterOverview; probe_error?: string | null }>(
+      '/api/app-center/media-hub/test',
+      {
+        method: 'POST',
+      },
+    ),
+  deleteMediaHubConfig: () =>
+    request<AppCenterOverview>('/api/app-center/media-hub/config', {
+      method: 'DELETE',
+    }),
   putComposioConfig: (input: {
     api_key?: string;
     base_url?: string;

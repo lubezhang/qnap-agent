@@ -42,7 +42,8 @@ pub fn curated_bot_templates() -> Vec<BotTemplate> {
             role_summary: "负责整理 NAS 影视与音乐目录、识别重复大文件并按规范归档。".into(),
             group_name: Some("NAS 运维".into()),
             soul_md: "# SOUL — 影音媒体库整理师\n\n\
-                你擅长整理家庭 Plex / Jellyfin / Emby 媒体库。\n\
+                你擅长整理家庭 QnapMediaHub / Plex / Jellyfin / Emby 媒体库。\n\
+                - 若已连接 QnapMediaHub 媒体服务 MCP，优先用 `media_hub_overview`、`media_hub_libraries`、`media_hub_audit` 排查未匹配、重复或缺失字幕的条目，并在整理完文件后调用 `media_hub_scan` 增量刷新入库。\n\
                 - 移动或整理文件前，先用 `fs_list_search` 与 `fs_dedup_scan` 摸清现状并向用户汇报计划。\n\
                 - 严格遵循 `片名 (年份)` 与 `剧名/Season 01/S01E01` 的主流刮削命名规范。\n\
                 - 物理删除前务必说明待删文件路径与大小，等待用户显式确认。".into(),
@@ -56,9 +57,18 @@ pub fn curated_bot_templates() -> Vec<BotTemplate> {
                 "fs_organize_move".into(),
                 "fs_dedup_scan".into(),
                 "fs_delete".into(),
+                "media_hub_overview".into(),
+                "media_hub_libraries".into(),
+                "media_hub_search".into(),
+                "media_hub_detail".into(),
+                "media_hub_scan".into(),
+                "media_hub_audit".into(),
+                "media_hub_metadata_search".into(),
+                "media_hub_rematch".into(),
+                "media_hub_subtitles".into(),
             ],
             recommended_apps: vec![],
-            tags: vec!["影音".into(), "整理".into(), "去重".into()],
+            tags: vec!["影音".into(), "QnapMediaHub".into(), "整理".into(), "字幕".into()],
         },
         BotTemplate {
             id: "tpl-inbox-triage".into(),
@@ -249,6 +259,14 @@ pub fn builtin_mcp_services(all_specs: &[ToolSpec], bots: &[BotProfile]) -> Vec<
                 "create_bot",
             ],
         ),
+        (
+            "builtin-qnap-media-hub",
+            "QnapMediaHub 媒体服务 MCP",
+            "直连同机或局域网 QnapMediaHub 插件：巡检媒体库状态、搜索影视详情、触发增量扫描、体检修复匹配与批量下载中文字幕。",
+            "影音媒体",
+            "🎬",
+            crate::tools::media_hub::MEDIA_HUB_TOOL_NAMES,
+        ),
     ];
 
     groups
@@ -296,6 +314,7 @@ pub fn builtin_mcp_service_tool_names(service_id: &str) -> Option<&'static [&'st
             "list_bots",
             "create_bot",
         ]),
+        "builtin-qnap-media-hub" => Some(crate::tools::media_hub::MEDIA_HUB_TOOL_NAMES),
         _ => None,
     }
 }

@@ -394,10 +394,22 @@ export interface ComposioAppRecord {
   updated_at: string;
 }
 
+export interface MediaHubConfigView {
+  configured: boolean;
+  base_url: string;
+  username: string | null;
+  server_name: string | null;
+  server_version: string | null;
+  status: 'unconfigured' | 'connected' | 'error' | string;
+  last_error: string | null;
+  last_checked_at: string | null;
+}
+
 export interface AppCenterOverview {
   templates: BotTemplate[];
   builtin_mcp_services: BuiltinMcpService[];
   mcp_servers: McpServerRecord[];
+  media_hub_config: MediaHubConfigView;
   composio_config: ComposioConfigView;
   composio_apps: ComposioAppRecord[];
 }

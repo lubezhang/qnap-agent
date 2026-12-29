@@ -149,6 +149,14 @@ export function AppCenterModal() {
   const [compBaseUrl, setCompBaseUrl] = useState('https://backend.composio.dev/api/v3');
   const compKeyInputRef = useRef<HTMLInputElement>(null);
 
+  // QnapMediaHub plugin MCP connection form
+  const [showMediaHubForm, setShowMediaHubForm] = useState(false);
+  const [mhBaseUrl, setMhBaseUrl] = useState('http://127.0.0.1:8620');
+  const [mhAuthMode, setMhAuthMode] = useState<'password' | 'token'>('password');
+  const [mhUsername, setMhUsername] = useState('');
+  const [mhPassword, setMhPassword] = useState('');
+  const [mhToken, setMhToken] = useState('');
+
   const visibleBots = useMemo(() => bots.value.filter((b) => !b.hidden), [bots.value]);
   const botMap = useMemo(() => {
     const m = new Map<string, BotProfile>();
@@ -163,6 +171,10 @@ export function AppCenterModal() {
       setOverview(data);
       setCompEntityId(data.composio_config.entity_id || 'qnap-owner');
       setCompBaseUrl(data.composio_config.base_url || 'https://backend.composio.dev/api/v3');
+      setMhBaseUrl(data.media_hub_config?.base_url || 'http://127.0.0.1:8620');
+      if (data.media_hub_config?.username) {
+        setMhUsername(data.media_hub_config.username);
+      }
     } catch (err: any) {
       showToast(err?.message || '加载应用中心失败', 'error');
     } finally {
@@ -187,6 +199,7 @@ export function AppCenterModal() {
   const templates = overview?.templates || [];
   const builtinServices = overview?.builtin_mcp_services || [];
   const customMcpServers = overview?.mcp_servers || [];
+  const mediaHubConfig = overview?.media_hub_config;
   const composioConfig = overview?.composio_config;
   const composioApps = overview?.composio_apps || [];
 
@@ -237,8 +250,11 @@ export function AppCenterModal() {
   const connectedComposio = filteredComposio.filter((a) => a.connected);
   const availableComposio = filteredComposio.filter((a) => !a.connected);
 
+  const readyBuiltinCount = builtinServices.filter((s) =>
+    s.id === 'builtin-qnap-media-hub' ? mediaHubConfig?.status === 'connected' : true,
+  ).length;
   const totalConnectedCount =
-    builtinServices.length +
+    readyBuiltinCount +
     customMcpServers.filter((s) => s.enabled && s.status === 'connected').length +
     composioApps.filter((a) => a.connected).length;
 
@@ -401,6 +417,87 @@ export function AppCenterModal() {
       showToast(`已更新「${srv.name}」的机器人访问权限`);
     } catch (err: any) {
       showToast(err?.message || '更新权限失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onSaveMediaHubConfig(e: Event) {
+    e.preventDefault();
+    if (!mhBaseUrl.trim()) {
+      showToast('请填写 QnapMediaHub 服务地址', 'warn');
+      return;
+    }
+    if (mhAuthMode === 'password' && !mediaHubConfig?.configured && (!mhUsername.trim() || !mhPassword)) {
+      showToast('请输入 QnapMediaHub 管理员用户名和密码', 'warn');
+      return;
+    }
+    if (mhAuthMode === 'token' && !mediaHubConfig?.configured && !mhToken.trim()) {
+      showToast('请输入 QnapMediaHub 访问令牌（Token）', 'warn');
+      return;
+    }
+
+    setBusyKey('mediahub:save');
+    try {
+      const payload =
+        mhAuthMode === 'password'
+          ? {
+              base_url: mhBaseUrl.trim(),
+              username: mhUsername.trim() || undefined,
+              password: mhPassword || undefined,
+            }
+          : {
+              base_url: mhBaseUrl.trim(),
+              access_token: mhToken.trim() || undefined,
+            };
+      const res = await api.putMediaHubConfig(payload);
+      setOverview(res.overview);
+      setMhPassword('');
+      setMhToken('');
+      setShowMediaHubForm(false);
+      await loadBootstrap();
+      if (res.probe_error) {
+        showToast(`配置已保存，但连接测试失败：${res.probe_error}`, 'warn');
+      } else {
+        const sname = res.overview.media_hub_config?.server_name || 'QnapMediaHub';
+        showToast(`已连接 ${sname} 媒体服务 MCP`);
+      }
+    } catch (err: any) {
+      showToast(err?.message || '连接 QnapMediaHub 失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onTestMediaHub() {
+    setBusyKey('mediahub:test');
+    try {
+      const res = await api.testMediaHub();
+      setOverview(res.overview);
+      if (res.probe_error) {
+        showToast(`QnapMediaHub 连接失败：${res.probe_error}`, 'warn');
+      } else {
+        const cfg = res.overview.media_hub_config;
+        showToast(
+          `连接正常：${cfg.server_name || 'QnapMediaHub'}${cfg.server_version ? ` v${cfg.server_version}` : ''}`,
+        );
+      }
+    } catch (err: any) {
+      showToast(err?.message || '测试连接失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onDisconnectMediaHub() {
+    setBusyKey('mediahub:disconnect');
+    try {
+      const next = await api.deleteMediaHubConfig();
+      setOverview(next);
+      setShowMediaHubForm(false);
+      showToast('已断开 QnapMediaHub 媒体服务连接');
+    } catch (err: any) {
+      showToast(err?.message || '断开连接失败', 'error');
     } finally {
       setBusyKey(null);
     }
@@ -1090,13 +1187,16 @@ export function AppCenterModal() {
                   const accessKey = `builtin:${srv.id}`;
                   const expanded = expandedServiceId === accessKey;
                   const editing = editingAccessKey === accessKey;
+                  const isMediaHub = srv.id === 'builtin-qnap-media-hub';
+                  const mhConnected = isMediaHub && mediaHubConfig?.status === 'connected';
+                  const mhError = isMediaHub && mediaHubConfig?.status === 'error';
                   return (
                     <div
                       key={srv.id}
                       class="p-3.5 rounded-2xl border flex flex-col gap-2"
                       style={{
                         background: 'var(--bg-card)',
-                        borderColor: 'var(--border-subtle)',
+                        borderColor: mhError ? 'var(--warn)' : 'var(--border-subtle)',
                       }}
                     >
                       <div class="flex items-start justify-between gap-2">
@@ -1105,11 +1205,36 @@ export function AppCenterModal() {
                           <div class="min-w-0">
                             <div class="flex items-center gap-1.5 flex-wrap">
                               <span class="font-semibold text-xs">{srv.name}</span>
-                              <span style={{ color: 'var(--accent)' }} title="内置就绪">
-                                <UiIcon name="check" size={12} />
-                              </span>
+                              {(!isMediaHub || mhConnected) && (
+                                <span
+                                  style={{ color: 'var(--accent)' }}
+                                  title={isMediaHub ? '已连接 QnapMediaHub' : '内置就绪'}
+                                >
+                                  <UiIcon name="check" size={12} />
+                                </span>
+                              )}
+                              {mhError && (
+                                <span style={{ color: 'var(--warn)' }} title="连接异常">
+                                  <UiIcon name="warning" size={12} />
+                                </span>
+                              )}
                               {renderBotEmojiStack(srv.enabled_bot_ids)}
                             </div>
+                            {isMediaHub && mediaHubConfig && (
+                              <div
+                                class="text-[10px] font-mono truncate mt-0.5"
+                                style={{ color: 'var(--text-muted)' }}
+                                title={mediaHubConfig.base_url}
+                              >
+                                {mediaHubConfig.base_url}
+                                {mhConnected && mediaHubConfig.server_version
+                                  ? ` · v${mediaHubConfig.server_version}`
+                                  : ''}
+                                {mhConnected && mediaHubConfig.username
+                                  ? ` · ${mediaHubConfig.username}`
+                                  : ''}
+                              </div>
+                            )}
                             <p
                               class="text-[11px] mt-0.5 leading-snug"
                               style={{ color: 'var(--text-secondary)' }}
@@ -1133,6 +1258,15 @@ export function AppCenterModal() {
                         </button>
                       </div>
 
+                      {isMediaHub && mediaHubConfig?.last_error && (
+                        <div
+                          class="px-2.5 py-1.5 rounded-lg text-[10px] break-all"
+                          style={{ background: 'var(--warn-soft)', color: 'var(--warn)' }}
+                        >
+                          {mediaHubConfig.last_error}
+                        </div>
+                      )}
+
                       <div class="flex items-center justify-between gap-2 text-[11px] pt-0.5">
                         <div class="truncate" style={{ color: 'var(--text-muted)' }}>
                           使用：{renderBotNamesSummary(srv.enabled_bot_ids)}
@@ -1148,15 +1282,214 @@ export function AppCenterModal() {
                       </div>
 
                       <div
-                        class="flex items-center justify-between text-[10px] pt-1 border-t"
+                        class="flex items-center justify-between gap-2 text-[10px] pt-1 border-t"
                         style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
                       >
-                        <span class="inline-flex items-center gap-1" style={{ color: 'var(--accent)' }}>
-                          <UiIcon name="check" size={11} />
-                          <span>内置 · active</span>
-                        </span>
-                        <span>{srv.category}</span>
+                        {isMediaHub ? (
+                          <>
+                            <span
+                              class="inline-flex items-center gap-1"
+                              style={{
+                                color: mhConnected
+                                  ? 'var(--accent)'
+                                  : mhError
+                                    ? 'var(--warn)'
+                                    : 'var(--text-muted)',
+                              }}
+                            >
+                              {mhConnected && <UiIcon name="check" size={11} />}
+                              {mhError && <UiIcon name="warning" size={11} />}
+                              <span>
+                                {mhConnected
+                                  ? `插件直连 · ${mediaHubConfig?.server_name || '已连接'}`
+                                  : mhError
+                                    ? '连接异常'
+                                    : '未配置连接'}
+                              </span>
+                            </span>
+                            <div class="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setShowMediaHubForm((v) => !v)}
+                                class="underline cursor-pointer"
+                                style={{ color: 'var(--accent)' }}
+                              >
+                                {showMediaHubForm
+                                  ? '收起配置'
+                                  : mediaHubConfig?.configured
+                                    ? '编辑连接'
+                                    : '配置连接'}
+                              </button>
+                              {mediaHubConfig?.configured && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busyKey === 'mediahub:test'}
+                                    onClick={() => void onTestMediaHub()}
+                                    class="underline cursor-pointer disabled:opacity-50"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {busyKey === 'mediahub:test' ? '测试中...' : '测试'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyKey === 'mediahub:disconnect'}
+                                    onClick={() => void onDisconnectMediaHub()}
+                                    class="underline cursor-pointer disabled:opacity-50"
+                                    style={{ color: 'var(--danger)' }}
+                                  >
+                                    断开
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <span class="inline-flex items-center gap-1" style={{ color: 'var(--accent)' }}>
+                              <UiIcon name="check" size={11} />
+                              <span>内置 · active</span>
+                            </span>
+                            <span>{srv.category}</span>
+                          </>
+                        )}
                       </div>
+
+                      {isMediaHub && showMediaHubForm && (
+                        <form
+                          onSubmit={onSaveMediaHubConfig}
+                          class="p-3 rounded-xl border space-y-2.5"
+                          style={{
+                            background: 'var(--bg-app)',
+                            borderColor: 'var(--accent)',
+                          }}
+                        >
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="font-medium text-[11px]" style={{ color: 'var(--text-primary)' }}>
+                              连接 QnapMediaHub 插件（凭据加密存入 vault.bin）
+                            </span>
+                            <div class="inline-flex rounded-lg border overflow-hidden text-[10px]" style={{ borderColor: 'var(--border-subtle)' }}>
+                              <button
+                                type="button"
+                                onClick={() => setMhAuthMode('password')}
+                                class="px-2 py-0.5 cursor-pointer"
+                                style={{
+                                  background: mhAuthMode === 'password' ? 'var(--accent)' : 'transparent',
+                                  color: mhAuthMode === 'password' ? '#fff' : 'var(--text-secondary)',
+                                }}
+                              >
+                                账号密码
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setMhAuthMode('token')}
+                                class="px-2 py-0.5 cursor-pointer"
+                                style={{
+                                  background: mhAuthMode === 'token' ? 'var(--accent)' : 'transparent',
+                                  color: mhAuthMode === 'token' ? '#fff' : 'var(--text-secondary)',
+                                }}
+                              >
+                                Token
+                              </button>
+                            </div>
+                          </div>
+
+                          <div class="space-y-1">
+                            <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                              服务地址（同台 NAS 默认 http://127.0.0.1:8620）
+                            </label>
+                            <input
+                              type="url"
+                              required
+                              value={mhBaseUrl}
+                              onInput={(e) => setMhBaseUrl((e.target as HTMLInputElement).value)}
+                              placeholder="http://127.0.0.1:8620"
+                              class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                              style={{
+                                background: 'var(--bg-input)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            />
+                          </div>
+
+                          {mhAuthMode === 'password' ? (
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <div class="space-y-1">
+                                <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                  管理员用户名
+                                </label>
+                                <input
+                                  type="text"
+                                  value={mhUsername}
+                                  onInput={(e) => setMhUsername((e.target as HTMLInputElement).value)}
+                                  placeholder="admin"
+                                  class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px]"
+                                  style={{
+                                    background: 'var(--bg-input)',
+                                    borderColor: 'var(--border-strong)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                />
+                              </div>
+                              <div class="space-y-1">
+                                <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                  密码（仅用于换取 Token，不落盘）
+                                </label>
+                                <input
+                                  type="password"
+                                  value={mhPassword}
+                                  onInput={(e) => setMhPassword((e.target as HTMLInputElement).value)}
+                                  placeholder={mediaHubConfig?.configured ? '留空沿用已有 Token' : '输入管理员密码'}
+                                  class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px]"
+                                  style={{
+                                    background: 'var(--bg-input)',
+                                    borderColor: 'var(--border-strong)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <div class="space-y-1">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                访问令牌（X-Emby-Token / X-Plex-Token）
+                              </label>
+                              <input
+                                type="password"
+                                value={mhToken}
+                                onInput={(e) => setMhToken((e.target as HTMLInputElement).value)}
+                                placeholder={mediaHubConfig?.configured ? '留空保持原有 Token' : '粘贴 QnapMediaHub 访问令牌'}
+                                class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              />
+                            </div>
+                          )}
+
+                          <div class="flex items-center justify-end gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setShowMediaHubForm(false)}
+                              class="px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer"
+                              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={busyKey === 'mediahub:save'}
+                              class="px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                              style={{ background: 'var(--accent)', color: '#fff' }}
+                            >
+                              {busyKey === 'mediahub:save' ? '连接测试中...' : '保存并连接'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
 
                       {expanded && (
                         <div

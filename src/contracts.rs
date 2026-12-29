@@ -566,10 +566,58 @@ pub struct ComposioAppRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaHubConfigRecord {
+    pub base_url: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub server_name: Option<String>,
+    #[serde(default)]
+    pub server_version: Option<String>,
+    #[serde(default = "default_unconfigured")]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_checked_at: Option<DateTime<Utc>>,
+}
+
+fn default_unconfigured() -> String {
+    "unconfigured".into()
+}
+
+impl Default for MediaHubConfigRecord {
+    fn default() -> Self {
+        Self {
+            base_url: "http://127.0.0.1:8620".into(),
+            username: None,
+            server_name: None,
+            server_version: None,
+            status: "unconfigured".into(),
+            last_error: None,
+            last_checked_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaHubConfigView {
+    pub configured: bool,
+    pub base_url: String,
+    pub username: Option<String>,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppCenterOverview {
     pub templates: Vec<BotTemplate>,
     pub builtin_mcp_services: Vec<BuiltinMcpService>,
     pub mcp_servers: Vec<McpServerRecord>,
+    pub media_hub_config: MediaHubConfigView,
     pub composio_config: ComposioConfigView,
     pub composio_apps: Vec<ComposioAppRecord>,
 }
