@@ -901,7 +901,17 @@ impl RuntimeEngine {
     ) {
         let chain = vec![bot_id.clone()];
         let _ = self
-            .execute_bot_turn_inner(thread, bot_id, prompt, authority, active, chain, true, None)
+            .execute_bot_turn_inner(
+                thread,
+                bot_id,
+                prompt,
+                authority,
+                active,
+                chain,
+                true,
+                None,
+                false,
+            )
             .await;
     }
 
@@ -916,6 +926,7 @@ impl RuntimeEngine {
         delegation_chain: Vec<String>,
         acquire_slot: bool,
         delegation_envelope: Option<String>,
+        suppress_chat_output: bool,
     ) -> BotTurnOutcome {
         let Ok(Some(bot)) = self.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) else {
             return BotTurnOutcome {
@@ -993,7 +1004,13 @@ impl RuntimeEngine {
             Ok(v) => v,
             Err(e) => {
                 let err_msg = e.to_string();
-                self.finish_with_error(&thread, &bot, &mut assignment, &err_msg);
+                self.finish_with_error(
+                    &thread,
+                    &bot,
+                    &mut assignment,
+                    &err_msg,
+                    suppress_chat_output,
+                );
                 return BotTurnOutcome {
                     assignment_id,
                     status: AssignmentStatus::Failed,
@@ -1163,11 +1180,27 @@ impl RuntimeEngine {
                 match delta {
                     LlmStreamDelta::Text(t) => {
                         step_text.push_str(&t);
-                        self.bus.push_delta(&thread.id, &bot.id, &assistant_msg_id, "assistant_text", &t);
+                        if !suppress_chat_output {
+                            self.bus.push_delta(
+                                &thread.id,
+                                &bot.id,
+                                &assistant_msg_id,
+                                "assistant_text",
+                                &t,
+                            );
+                        }
                     }
                     LlmStreamDelta::Reasoning(r) => {
                         step_reasoning.push_str(&r);
-                        self.bus.push_delta(&thread.id, &bot.id, &assistant_msg_id, "reasoning_text", &r);
+                        if !suppress_chat_output {
+                            self.bus.push_delta(
+                                &thread.id,
+                                &bot.id,
+                                &assistant_msg_id,
+                                "reasoning_text",
+                                &r,
+                            );
+                        }
                     }
                     LlmStreamDelta::ToolCall(tc) => {
                         step_calls.push(tc);
@@ -1181,7 +1214,13 @@ impl RuntimeEngine {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     let err_str = e.to_string();
-                    self.finish_with_error(&thread, &bot, &mut assignment, &err_str);
+                    self.finish_with_error(
+                        &thread,
+                        &bot,
+                        &mut assignment,
+                        &err_str,
+                        suppress_chat_output,
+                    );
                     return BotTurnOutcome {
                         assignment_id: assignment.id,
                         status: AssignmentStatus::Failed,
@@ -1202,7 +1241,13 @@ impl RuntimeEngine {
                         };
                     }
                     let err_str = "模型流式任务异常中止".to_string();
-                    self.finish_with_error(&thread, &bot, &mut assignment, &err_str);
+                    self.finish_with_error(
+                        &thread,
+                        &bot,
+                        &mut assignment,
+                        &err_str,
+                        suppress_chat_output,
+                    );
                     return BotTurnOutcome {
                         assignment_id: assignment.id,
                         status: AssignmentStatus::Failed,
@@ -1322,30 +1367,6 @@ impl RuntimeEngine {
             Some(self.vault.redact_text(&final_reasoning_text))
         };
 
-        let msg = MessageRecord {
-            id: assistant_msg_id,
-            thread_id: thread.id.clone(),
-            role: MessageRole::Assistant,
-            bot_id: Some(bot.id.clone()),
-            content: redacted_content.clone(),
-            reasoning: redacted_reasoning,
-            metadata: json!({
-                "assignment_id": assignment.id,
-                "model": model,
-                "steps": assignment.evidence.steps,
-                "tool_calls": assignment.evidence.tool_calls,
-            }),
-            pending_req_id: None,
-            created_at: Utc::now(),
-        };
-
-        let _ = self
-            .storage
-            .with_messages_write(|c| messages_repo::insert_message(c, &msg));
-        let _ = self
-            .storage
-            .with_core_write(|c| core_repo::touch_thread(c, &thread.id));
-
         assignment.status = AssignmentStatus::Completed;
         assignment.updated_at = Utc::now();
         self.save_and_emit_assignment(&assignment);
@@ -1355,16 +1376,79 @@ impl RuntimeEngine {
                 .record_daily_log(&bot.id, &thread.title, &redacted_content);
         }
 
-        self.bus.flush_deltas();
-        self.bus.emit(
-            "turn.completed",
-            Some(thread.id.clone()),
-            Some(bot.id.clone()),
-            json!({
-                "assignment_id": assignment.id,
-                "message": msg,
-            }),
-        );
+        if suppress_chat_output {
+            // In `coordinate_bots(reply="wait")` mode, the delegated teammate returns its
+            // structured result to the caller bot instead of posting a duplicate assistant
+            // bubble into the shared chat stream. Keep an Activity audit entry for traceability.
+            let summary_preview: String = redacted_content.chars().take(320).collect();
+            let audit_activity = MessageRecord {
+                id: assistant_msg_id,
+                thread_id: thread.id.clone(),
+                role: MessageRole::Activity,
+                bot_id: Some(bot.id.clone()),
+                content: format!("已完成协作子任务并交回结果（{} 次工具调用）", assignment.evidence.tool_calls),
+                reasoning: None,
+                metadata: json!({
+                    "delegated_reply": true,
+                    "assignment_id": assignment.id,
+                    "model": model,
+                    "steps": assignment.evidence.steps,
+                    "tool_calls": assignment.evidence.tool_calls,
+                    "summary": summary_preview,
+                }),
+                pending_req_id: None,
+                created_at: Utc::now(),
+            };
+            let _ = self
+                .storage
+                .with_messages_write(|c| messages_repo::insert_message(c, &audit_activity));
+
+            self.bus.flush_deltas();
+            self.bus.emit(
+                "turn.completed",
+                Some(thread.id.clone()),
+                Some(bot.id.clone()),
+                json!({
+                    "assignment_id": assignment.id,
+                    "silent": true,
+                }),
+            );
+        } else {
+            let msg = MessageRecord {
+                id: assistant_msg_id,
+                thread_id: thread.id.clone(),
+                role: MessageRole::Assistant,
+                bot_id: Some(bot.id.clone()),
+                content: redacted_content.clone(),
+                reasoning: redacted_reasoning,
+                metadata: json!({
+                    "assignment_id": assignment.id,
+                    "model": model,
+                    "steps": assignment.evidence.steps,
+                    "tool_calls": assignment.evidence.tool_calls,
+                }),
+                pending_req_id: None,
+                created_at: Utc::now(),
+            };
+
+            let _ = self
+                .storage
+                .with_messages_write(|c| messages_repo::insert_message(c, &msg));
+            let _ = self
+                .storage
+                .with_core_write(|c| core_repo::touch_thread(c, &thread.id));
+
+            self.bus.flush_deltas();
+            self.bus.emit(
+                "turn.completed",
+                Some(thread.id.clone()),
+                Some(bot.id.clone()),
+                json!({
+                    "assignment_id": assignment.id,
+                    "message": msg,
+                }),
+            );
+        }
 
         BotTurnOutcome {
             assignment_id: assignment.id,
@@ -1534,7 +1618,11 @@ impl RuntimeEngine {
         if req.consult {
             raw_task.push_str("\n【模式限制】本次为只读咨询（consult=true），请仅结合已有信息或只读查询回答，禁止执行任何写/删操作。\n");
         }
-        raw_task.push_str("\n【协作约束】请以你自己的职责、工具与安全审批规则直接完成任务并清晰汇报结果；禁止使用 coordinate_bots 反向委派回发起方或祖先 Bot。");
+        if req.wait_for_reply {
+            raw_task.push_str("\n【协作约束】请以你自己的职责、工具与安全审批规则直接完成任务；你的回复将作为内部协作结果交回发起方，由发起方统一向主人汇总呈现，请直接给出简洁、准确、完整的执行事实与关键参数；禁止使用 coordinate_bots 反向委派回发起方或祖先 Bot。");
+        } else {
+            raw_task.push_str("\n【协作约束】本次为单向移交（reply=none），发起方不会等待你的回复；请以你自己的职责、工具与安全审批规则直接完成任务并向主人清晰汇报最终结果；禁止使用 coordinate_bots 反向委派回发起方或祖先 Bot。");
+        }
 
         let envelope = tag_provenance(
             &format!("bot:{}", req.caller_bot_name),
@@ -1583,6 +1671,7 @@ impl RuntimeEngine {
                             next_chain,
                             true,
                             Some(env),
+                            false,
                         )
                         .await;
                 });
@@ -1625,6 +1714,7 @@ impl RuntimeEngine {
                         next_chain,
                         false,
                         Some(env),
+                        true,
                     )
                     .await;
                 (target_id, target_name, outcome)
@@ -1645,8 +1735,8 @@ impl RuntimeEngine {
                         None
                     } else {
                         let chars: Vec<char> = out.reply_text.chars().collect();
-                        if chars.len() > 2400 {
-                            Some(format!("{}…", chars[..2400].iter().collect::<String>()))
+                        if chars.len() > 4000 {
+                            Some(format!("{}…", chars[..4000].iter().collect::<String>()))
                         } else {
                             Some(out.reply_text)
                         }
@@ -1728,12 +1818,28 @@ impl RuntimeEngine {
         bot: &BotProfile,
         assignment: &mut Assignment,
         err_text: &str,
+        suppress_chat_output: bool,
     ) {
         let redacted = self.vault.redact_text(err_text);
         assignment.status = AssignmentStatus::Failed;
         assignment.error = Some(redacted.clone());
         assignment.updated_at = Utc::now();
         self.save_and_emit_assignment(assignment);
+
+        self.bus.flush_deltas();
+        if suppress_chat_output {
+            self.bus.emit(
+                "runtime.error",
+                Some(thread.id.clone()),
+                Some(bot.id.clone()),
+                json!({
+                    "assignment_id": assignment.id,
+                    "error": redacted,
+                    "silent": true,
+                }),
+            );
+            return;
+        }
 
         let msg = MessageRecord {
             id: Uuid::now_v7().to_string(),
@@ -1750,7 +1856,6 @@ impl RuntimeEngine {
             .storage
             .with_messages_write(|c| messages_repo::insert_message(c, &msg));
 
-        self.bus.flush_deltas();
         self.bus.emit(
             "runtime.error",
             Some(thread.id.clone()),

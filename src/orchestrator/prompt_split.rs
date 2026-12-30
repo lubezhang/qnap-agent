@@ -59,7 +59,7 @@ pub fn build_prompt_split(
     }
     if has_coordinate {
         roster_text.push_str(
-            "\n[跨 Bot 协作规范] 当某项子任务属于团队中其他专职 Bot 的职责（例如把已获取的 PT 种子引用 `torrent_ref` 交给下载管家执行下载）时，切勿只在回复正文中写 `@Bot`——那只是普通文本不会唤醒对方；请直接调用 `coordinate_bots(bot_ids=[...], message=..., reason=..., done_when=...)` 真正委派任务（可先调 `list_bots` 确认准确名称与工具能力）。收到委派任务时，直接完成并汇报结果，禁止反向委派给发起方或祖先 Bot。\n",
+            "\n[跨 Bot 协作规范] 当某项子任务属于团队中其他专职 Bot 的职责（例如把已获取的 PT 种子引用 `torrent_ref` 交给下载管家执行下载）时，切勿只在回复正文中写 `@Bot`——那只是普通文本不会唤醒对方；请直接调用 `coordinate_bots(bot_ids=[...], message=..., reason=..., done_when=...)` 真正委派任务（可先调 `list_bots` 确认准确名称与工具能力）。默认 `reply=\"wait\"` 下，队友执行结果仅返回给你，不会在聊天流中重复发言，由你统一汇总给主人；若使用 `reply=\"none\"` 单向移交，则队友会直接向主人回复，你只需简短确认已交棒即可。收到委派任务时，直接完成并汇报结果，禁止反向委派给发起方或祖先 Bot。\n",
         );
     }
     match approval_mode {

@@ -434,7 +434,7 @@ impl Tool for CoordinateBotsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "coordinate_bots".into(),
-            description: "跨 Bot 任务委派与协作（参考 OpenMausBot）：将专职工作委派给 1~4 个来自 list_bots 的队友 Bot，在当前会话中由对方以自身权限与工具执行。对方重点依据你传入的 message、done_when 与必要引用（如 torrent_ref）开展工作。默认等待所有被委派 Bot 执行完毕并返回其结果摘要，便于核对完成标准后继续汇总；设 reply=\"none\" 可单向移交不阻塞等待；设 consult=true 仅向对方只读咨询（禁止对方写操作）。严禁委派给自己、发起方或祖先 Bot（否则将被拒绝）；切勿只在文本里写 @Bot 代替调用本工具。".into(),
+            description: "跨 Bot 任务委派与协作（参考 OpenMausBot）：将专职工作委派给 1~4 个来自 list_bots 的队友 Bot，在当前会话中由对方以自身权限与工具执行。对方重点依据你传入的 message、done_when 与必要引用（如 torrent_ref）开展工作。默认 reply=\"wait\" 等待队友执行完成并把结果交回给你（队友不会单独向聊天流发重复回复气泡），由你核对后统一向主人呈现最终结果；设 reply=\"none\" 则单向移交不阻塞等待，队友完成后会直接向主人展示完整回复（此时你仅需简短告知已移交）；设 consult=true 仅向对方只读咨询（禁止对方写操作）。严禁委派给自己、发起方或祖先 Bot（否则将被拒绝）；切勿只在文本里写 @Bot 代替调用本工具。".into(),
             risk: ToolRisk::ReadOnly,
             parameters: json!({
                 "type": "object",

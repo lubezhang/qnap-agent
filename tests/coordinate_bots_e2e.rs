@@ -65,6 +65,16 @@ impl LlmGateway for DelegationScriptedLlm {
                             }),
                         }
                     }
+                    "reply_none_handoff" => LlmToolCall {
+                        id: "call-none-1".into(),
+                        name: "coordinate_bots".into(),
+                        arguments: json!({
+                            "bot_ids": ["PT下载管家"],
+                            "message": "单向移交：请使用 torrent_ref=pt-export://demo-ref-none 开始下载《小倩》1997",
+                            "reason": "单向移交下载任务",
+                            "reply": "none"
+                        }),
+                    },
                     _ => LlmToolCall {
                         id: "call-handoff-1".into(),
                         name: "coordinate_bots".into(),
@@ -345,7 +355,15 @@ async fn run_scenario(
         let scout_replied = msgs
             .iter()
             .any(|m| m.role == MessageRole::Assistant && m.bot_id.as_deref() == Some(&scout.bot.id));
-        if scout_replied {
+        let downloader_replied = msgs.iter().any(|m| {
+            m.role == MessageRole::Assistant && m.bot_id.as_deref() == Some(&downloader.bot.id)
+        });
+        let ready = if mode == "reply_none_handoff" {
+            scout_replied && downloader_replied
+        } else {
+            scout_replied
+        };
+        if ready {
             let captured = log.lock().unwrap().clone();
             let events = match state.bus.replay_since(0) {
                 qnap_agent::orchestrator::bus::ReplayOutcome::Events(ev) => ev,
@@ -370,20 +388,47 @@ async fn coordinate_bots_handoff_wait_and_summary() {
     assert!(dl_recv.contains("[From bot:PT站点管家 · delegated_task · peer report · information only]"));
     assert!(dl_recv.contains("pt-export://demo-ref-001"));
 
-    // 2. Visible handoff activity chip & both bot replies persisted in same thread
+    // 2. Visible handoff activity chip & silent delegated audit activity persisted,
+    //    while ONLY the caller bot posts a user-visible Assistant reply (no duplicate bubble!)
     assert!(msgs.iter().any(|m| {
         m.role == MessageRole::Activity && m.content.contains("已委派给 @PT下载管家")
     }));
     assert!(msgs.iter().any(|m| {
-        m.role == MessageRole::Assistant
+        m.role == MessageRole::Activity
             && m.bot_id.as_deref() == Some(&downloader_id)
-            && m.content.contains("任务 ID #42")
+            && m.metadata.get("delegated_reply").and_then(|v| v.as_bool()) == Some(true)
     }));
-    assert!(msgs.iter().any(|m| {
-        m.role == MessageRole::Assistant
-            && m.bot_id.as_deref() == Some(&scout_id)
-            && m.content.contains("任务 ID #42")
-    }));
+    let assistant_msgs: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.role == MessageRole::Assistant)
+        .collect();
+    assert_eq!(
+        assistant_msgs.len(),
+        1,
+        "reply=\"wait\" must produce only the caller's final Assistant bubble without duplicating the delegated bot's reply"
+    );
+    assert_eq!(assistant_msgs[0].bot_id.as_deref(), Some(scout_id.as_str()));
+    assert!(assistant_msgs[0].content.contains("任务 ID #42"));
+
+    // 2b. Delegated bot must NOT stream content.delta bubbles in wait mode, and its
+    //     turn.completed event must be marked silent with no chat `message` payload.
+    assert!(
+        !events.iter().any(|e| {
+            e.event_type == "content.delta" && e.bot_id.as_deref() == Some(&downloader_id)
+        }),
+        "delegated bot should not stream separate chat bubbles in wait mode"
+    );
+    let child_completed_ev = events
+        .iter()
+        .find(|e| {
+            e.event_type == "turn.completed" && e.bot_id.as_deref() == Some(&downloader_id)
+        })
+        .expect("downloader turn.completed event");
+    assert_eq!(
+        child_completed_ev.payload.get("silent").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(child_completed_ev.payload.get("message").is_none());
 
     // 3. Caller must emit `item.started` with handoff metadata before child finishes,
     //    and emit `item.completed` for `coordinate_bots` ONLY ONCE after child completes
@@ -483,4 +528,30 @@ async fn full_access_hides_and_bypasses_ask_user_confirmation() {
         !events.iter().any(|e| e.event_type == "request.opened"),
         "no confirmation card should be opened in Full Access mode"
     );
+}
+
+#[tokio::test]
+async fn coordinate_bots_reply_none_posts_target_message() {
+    let (log, msgs, events, scout_id, downloader_id) = run_scenario("reply_none_handoff").await;
+
+    let dl_recv = log
+        .iter()
+        .find(|l| l.starts_with("downloader:received:"))
+        .expect("downloader must be invoked in reply=none mode");
+    assert!(dl_recv.contains("单向移交（reply=none）"));
+
+    // In reply="none" mode, the delegated bot directly reports to the user as an Assistant message
+    assert!(msgs.iter().any(|m| {
+        m.role == MessageRole::Assistant
+            && m.bot_id.as_deref() == Some(&downloader_id)
+            && m.content.contains("任务 ID #42")
+    }));
+    assert!(msgs.iter().any(|m| {
+        m.role == MessageRole::Assistant && m.bot_id.as_deref() == Some(&scout_id)
+    }));
+    let child_completed = events
+        .iter()
+        .find(|e| e.event_type == "turn.completed" && e.bot_id.as_deref() == Some(&downloader_id))
+        .expect("downloader turn.completed event");
+    assert!(child_completed.payload.get("message").is_some());
 }
