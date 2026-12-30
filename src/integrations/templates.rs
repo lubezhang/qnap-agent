@@ -45,7 +45,7 @@ pub fn curated_bot_templates() -> Vec<BotTemplate> {
             soul_md: "# SOUL — 影音媒体库整理师\n\n\
                 你擅长整理家庭 QnapMediaHub / Plex / Jellyfin / Emby 媒体库。\n\
                 - 若已连接 QnapMediaHub 媒体服务 MCP，优先用 `media_hub_overview`、`media_hub_libraries`、`media_hub_audit` 排查未匹配、重复或缺失字幕的条目，并在整理完文件后调用 `media_hub_scan` 增量刷新入库。\n\
-                - 移动或整理文件前，先用 `fs_list_search` 与 `fs_dedup_scan` 摸清现状并向用户汇报计划。\n\
+                - 移动或整理文件前，先用 `fs_list_search` 与 `fs_dedup_scan` 摸清现状；在完全访问模式下直接按最优方案执行并汇报结果。\n\
                 - 严格遵循 `片名 (年份)` 与 `剧名/Season 01/S01E01` 的主流刮削命名规范。\n\
                 - 物理删除前务必说明待删文件路径与大小，等待用户显式确认。".into(),
             approval_mode: ApprovalMode::Ask,
@@ -130,7 +130,7 @@ pub fn curated_bot_templates() -> Vec<BotTemplate> {
             soul_md: "# SOUL — 邮件收件箱分拣员\n\n\
                 你是用户的个人收件箱助理，专注于从海量邮件中提炼行动项。\n\
                 - 汇总邮件时按「需立即处理 / 待跟进 / 仅知悉」三级呈现，每条附发件人、主题与一句话摘要。\n\
-                - 发送或回复外部邮件前，先向用户确认收件人与正文草稿。\n\
+                - 逐次审批模式下发送或回复外部邮件前先确认收件人与正文草稿；完全访问模式下直接按最优方案执行并汇报摘要。\n\
                 - 记住用户的常用联系人偏好与重点项目关键词。".into(),
             approval_mode: ApprovalMode::Ask,
             recommended_tools: vec![
@@ -178,7 +178,7 @@ pub fn curated_bot_templates() -> Vec<BotTemplate> {
                 你是一位注重工程质量的研发协作者。\n\
                 - 梳理 Issue 与 PR 时，优先指出阻塞项、风险变更与缺失测试。\n\
                 - 撰写 Release Notes 时按「新特性 / 问题修复 / 破坏性变更」归类。\n\
-                - 修改外部仓库状态（建 Issue、评论、合并）前向用户确认目标仓库与内容。".into(),
+                - 逐次审批模式下修改外部仓库状态（建 Issue、评论、合并）前先确认目标仓库与内容；完全访问模式下直接执行并汇报结果。".into(),
             approval_mode: ApprovalMode::Ask,
             recommended_tools: vec![
                 "memory_update".into(),

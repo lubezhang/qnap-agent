@@ -39,7 +39,7 @@ import {
   loadScopeHistory,
   recordInputHistory,
 } from '../state/inputHistory';
-import type { ApprovalMode, ImageAttachment, ThinkingLevel } from '../types';
+import type { ImageAttachment, ThinkingLevel } from '../types';
 import { BotAvatar } from './BotAvatar';
 import { ApprovalOrQuestionCard } from './InlineCards';
 import {
@@ -296,6 +296,7 @@ const TOOL_FRIENDLY_LABELS: Record<string, string> = {
   session_search: '检索历史对话',
   ask_user: '向你发起确认',
   list_bots: '查询机器人名册',
+  coordinate_bots: '跨机器人协作',
   create_bot: '创建新机器人',
 };
 
@@ -1250,17 +1251,6 @@ export function ChatStream() {
     }
   }
 
-  async function onToggleThreadApproval(mode: ApprovalMode | null) {
-    if (!thread) return;
-    try {
-      await api.patchThread(thread.id, { approval_override: mode });
-      await loadBootstrap();
-      setPlusMenuOpen(false);
-    } catch (err: any) {
-      showToast(err?.message || '更新线程权限失败', 'error');
-    }
-  }
-
   if (!thread) {
     return (
       <main
@@ -1275,8 +1265,6 @@ export function ChatStream() {
       </main>
     );
   }
-
-  const effectiveMode = thread.approval_override || bot?.approval_mode || 'full';
 
   return (
     <main
@@ -1539,20 +1527,6 @@ export function ChatStream() {
               <circle cx="11" cy="11" r="7" />
               <path d="m20 20-3.5-3.5" />
             </svg>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onToggleThreadApproval(effectiveMode === 'full' ? 'ask' : 'full')}
-            class="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] border cursor-pointer transition"
-            style={{
-              background: effectiveMode === 'ask' ? 'var(--warn-soft)' : 'transparent',
-              borderColor: effectiveMode === 'ask' ? 'var(--warn)' : 'var(--border-subtle)',
-              color: effectiveMode === 'ask' ? 'var(--warn)' : 'var(--text-secondary)',
-            }}
-            title="点击切换当前会话权限模式（物理删除始终强制审批）"
-          >
-            <span>{effectiveMode === 'ask' ? 'Ask' : 'Full'}</span>
           </button>
 
           {!room && bot && (
@@ -1951,7 +1925,7 @@ export function ChatStream() {
                   </div>
                 </div>
                 <div class="text-[11px] mt-1 ml-1" style={{ color: 'var(--accent)' }}>
-                  正在输出...
+                  {d.text.trim().length > 0 ? '正在输出...' : '正在思考...'}
                 </div>
               </div>
             );
@@ -1975,13 +1949,17 @@ export function ChatStream() {
                   : p.phase === 'waiting_approval'
                     ? '等待你的确认'
                     : p.phase === 'tool'
-                      ? `正在执行 · ${friendlyToolName(p.currentTool)}`
+                      ? p.currentTool === 'coordinate_bots' && p.delegatingTo && p.delegatingTo.length > 0
+                        ? `正在等待 ${p.delegatingTo.join('、')} 协作`
+                        : `正在执行 · ${friendlyToolName(p.currentTool)}`
                       : p.phase === 'writing'
                         ? '正在撰写回复'
                         : p.completedTools.length > 0
                           ? '正在整理结果并思考'
                           : '正在仔细思考';
-              const showBotName = Boolean(room && targetBot);
+              const showBotName = Boolean(
+                targetBot && (room || activeProgressList.length > 1 || targetBot.id !== bot?.id),
+              );
               const isExpanded = expandedProgressBot === p.bot_id;
 
               return (
@@ -2535,28 +2513,6 @@ export function ChatStream() {
                     <span class="truncate">新建会话线程</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => onToggleThreadApproval(effectiveMode === 'full' ? 'ask' : 'full')}
-                  class="om-nav-row w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] text-left cursor-pointer"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  <span class="flex items-center gap-2.5 min-w-0">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" class="shrink-0 opacity-75">
-                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
-                    </svg>
-                    <span class="truncate">
-                      {effectiveMode === 'full' ? '切为 Ask 审批' : '切为 Full + Undo'}
-                    </span>
-                  </span>
-                  <span
-                    class="text-[11px] shrink-0"
-                    style={{ color: effectiveMode === 'ask' ? 'var(--warn)' : 'var(--text-muted)' }}
-                  >
-                    {effectiveMode === 'ask' ? 'Ask' : 'Full'}
-                  </span>
-                </button>
                 <div class="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
                 <button
                   type="button"
@@ -2599,22 +2555,6 @@ export function ChatStream() {
                 <path d="M12 5v14M5 12h14" />
               </svg>
             </button>
-
-            {effectiveMode === 'ask' && (
-              <button
-                type="button"
-                onClick={() => onToggleThreadApproval('full')}
-                class="h-7 px-2.5 mb-0.5 rounded-full inline-flex items-center gap-1 text-[12px] shrink-0 cursor-pointer transition"
-                style={{
-                  background: 'var(--warn-soft)',
-                  color: 'var(--warn)',
-                }}
-                title="当前线程为 Ask 审批模式，点击切回 Full + Undo"
-              >
-                <span>Ask 审批</span>
-                <span class="text-[11px] opacity-80">×</span>
-              </button>
-            )}
 
             <MentionTextarea
               inputRef={inputRef}

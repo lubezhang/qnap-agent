@@ -50,6 +50,21 @@ impl LlmGateway for DelegationScriptedLlm {
                             "message": "委派给自己"
                         }),
                     },
+                    "full_mode_skips_ask_user" => {
+                        let has_ask_user = req.tools.iter().any(|t| t.name == "ask_user");
+                        let has_full_policy = req.system_volatile.contains("完全访问（Full Access）");
+                        self.log.lock().unwrap().push(format!(
+                            "scout:full_check:has_ask_user={has_ask_user}:has_full_policy={has_full_policy}"
+                        ));
+                        LlmToolCall {
+                            id: "call-ask-1".into(),
+                            name: "ask_user".into(),
+                            arguments: json!({
+                                "title": "确认投递下载任务？",
+                                "options": [{"id": "yes", "label": "确认"}]
+                            }),
+                        }
+                    }
                     _ => LlmToolCall {
                         id: "call-handoff-1".into(),
                         name: "coordinate_bots".into(),
@@ -202,7 +217,15 @@ impl LlmGateway for DelegationScriptedLlm {
     }
 }
 
-async fn run_scenario(mode: &str) -> (Vec<String>, Vec<qnap_agent::contracts::MessageRecord>, String, String) {
+async fn run_scenario(
+    mode: &str,
+) -> (
+    Vec<String>,
+    Vec<qnap_agent::contracts::MessageRecord>,
+    Vec<qnap_agent::contracts::RuntimeEvent>,
+    String,
+    String,
+) {
     let base_tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("test-tmp");
@@ -263,6 +286,7 @@ async fn run_scenario(mode: &str) -> (Vec<String>, Vec<qnap_agent::contracts::Me
                 "list_bots".into(),
                 "coordinate_bots".into(),
                 "memory_update".into(),
+                "ask_user".into(),
             ],
             allowed_roots: vec![],
             memory_grants: vec![],
@@ -294,6 +318,7 @@ async fn run_scenario(mode: &str) -> (Vec<String>, Vec<qnap_agent::contracts::Me
                 "list_bots".into(),
                 "coordinate_bots".into(),
                 "memory_update".into(),
+                "ask_user".into(),
             ],
             allowed_roots: vec![],
             memory_grants: vec![],
@@ -322,7 +347,11 @@ async fn run_scenario(mode: &str) -> (Vec<String>, Vec<qnap_agent::contracts::Me
             .any(|m| m.role == MessageRole::Assistant && m.bot_id.as_deref() == Some(&scout.bot.id));
         if scout_replied {
             let captured = log.lock().unwrap().clone();
-            return (captured, msgs, scout.bot.id, downloader.bot.id);
+            let events = match state.bus.replay_since(0) {
+                qnap_agent::orchestrator::bus::ReplayOutcome::Events(ev) => ev,
+                _ => Vec::new(),
+            };
+            return (captured, msgs, events, scout.bot.id, downloader.bot.id);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -331,7 +360,7 @@ async fn run_scenario(mode: &str) -> (Vec<String>, Vec<qnap_agent::contracts::Me
 
 #[tokio::test]
 async fn coordinate_bots_handoff_wait_and_summary() {
-    let (log, msgs, scout_id, downloader_id) = run_scenario("happy").await;
+    let (log, msgs, events, scout_id, downloader_id) = run_scenario("happy").await;
 
     // 1. Downloader received provenance-tagged peer delegation envelope with torrent_ref
     let dl_recv = log
@@ -355,12 +384,53 @@ async fn coordinate_bots_handoff_wait_and_summary() {
             && m.bot_id.as_deref() == Some(&scout_id)
             && m.content.contains("任务 ID #42")
     }));
+
+    // 3. Caller must emit `item.started` with handoff metadata before child finishes,
+    //    and emit `item.completed` for `coordinate_bots` ONLY ONCE after child completes
+    let handoff_started = events.iter().find(|e| {
+        e.event_type == "item.started"
+            && e.bot_id.as_deref() == Some(&scout_id)
+            && e.payload.get("tool").and_then(|v| v.as_str()) == Some("coordinate_bots")
+            && e.payload.get("handoff").and_then(|v| v.as_bool()) == Some(true)
+    });
+    let handoff_started = handoff_started.expect("caller should emit handoff item.started");
+    let targets = handoff_started
+        .payload
+        .get("handoff_targets")
+        .and_then(|v| v.as_array())
+        .expect("handoff_targets array");
+    assert!(targets.iter().any(|v| v.as_str() == Some("@PT下载管家")));
+
+    let coord_completed: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.event_type == "item.completed"
+                && e.bot_id.as_deref() == Some(&scout_id)
+                && e.payload.get("tool").and_then(|v| v.as_str()) == Some("coordinate_bots")
+        })
+        .collect();
+    assert_eq!(
+        coord_completed.len(),
+        1,
+        "coordinate_bots should emit item.completed exactly once"
+    );
+    let child_completed_seq = events
+        .iter()
+        .find(|e| {
+            e.event_type == "turn.completed" && e.bot_id.as_deref() == Some(&downloader_id)
+        })
+        .expect("downloader turn.completed event")
+        .seq;
+    assert!(
+        coord_completed[0].seq > child_completed_seq,
+        "caller coordinate_bots item.completed must happen after delegated bot completes"
+    );
 }
 
 #[tokio::test]
 async fn coordinate_bots_blocks_ancestor_cycle_and_self_delegation() {
     // Ancestor reverse delegation A -> B -> A must be blocked
-    let (log, _, _, _) = run_scenario("cycle_guard").await;
+    let (log, _, _, _, _) = run_scenario("cycle_guard").await;
     let blocked = log
         .iter()
         .find(|l| l.starts_with("downloader:after_tool:"))
@@ -368,7 +438,7 @@ async fn coordinate_bots_blocks_ancestor_cycle_and_self_delegation() {
     assert!(blocked.contains("禁止反向委派给发起方或祖先 Bot"));
 
     // Self delegation A -> A must be blocked
-    let (log_self, _, _, _) = run_scenario("self_delegate_block").await;
+    let (log_self, _, _, _, _) = run_scenario("self_delegate_block").await;
     let self_err = log_self
         .iter()
         .find(|l| l.starts_with("scout:final:"))
@@ -378,10 +448,39 @@ async fn coordinate_bots_blocks_ancestor_cycle_and_self_delegation() {
 
 #[tokio::test]
 async fn coordinate_bots_consult_mode_enforces_info_only() {
-    let (log, _, _, _) = run_scenario("consult_write_block").await;
+    let (log, _, _, _, _) = run_scenario("consult_write_block").await;
     let blocked = log
         .iter()
         .find(|l| l.starts_with("downloader:after_tool:"))
         .expect("downloader write call should be blocked under consult=true");
     assert!(blocked.contains("禁止调用写/删工具"));
+}
+
+#[tokio::test]
+async fn full_access_hides_and_bypasses_ask_user_confirmation() {
+    let (log, _, events, _, _) = run_scenario("full_mode_skips_ask_user").await;
+    let check = log
+        .iter()
+        .find(|l| l.starts_with("scout:full_check:"))
+        .expect("scout full mode inspection log");
+    assert!(
+        check.contains("has_ask_user=false"),
+        "ask_user must be hidden from LLM tools in Full Access mode: {check}"
+    );
+    assert!(
+        check.contains("has_full_policy=true"),
+        "Full Access autonomous execution policy must be injected into prompt: {check}"
+    );
+    let final_obs = log
+        .iter()
+        .find(|l| l.starts_with("scout:final:"))
+        .expect("scout should finish without suspending on ask_user");
+    assert!(
+        final_obs.contains("无需向主人弹卡确认"),
+        "hallucinated ask_user call in Full mode must return policy guidance: {final_obs}"
+    );
+    assert!(
+        !events.iter().any(|e| e.event_type == "request.opened"),
+        "no confirmation card should be opened in Full Access mode"
+    );
 }

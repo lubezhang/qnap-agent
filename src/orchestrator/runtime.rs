@@ -573,6 +573,17 @@ impl RuntimeEngine {
             bail!("{reason}");
         }
 
+        // Step 2.5: In Full Access mode, never suspend the turn on `ask_user` confirmation cards —
+        // steer the model to choose the most reasonable next step autonomously.
+        if approval_mode == ApprovalMode::Full && spec.name == "ask_user" {
+            return Ok(tag_provenance(
+                "system:approval_policy",
+                "policy_notice",
+                Authority::InfoOnly,
+                "当前会话已开启「完全访问（Full Access）」权限，无需向主人弹卡确认。请立即基于当前上下文自行决定最合理的方案并直接继续执行后续步骤，切勿再次调用 ask_user 或停下来等待确认。",
+            ));
+        }
+
         // Step 3: ApprovalBroker gate
         // - PhysicalDelete ALWAYS prompts regardless of Full / Ask mode
         // - Ask mode prompts for ReversibleWrite as well
@@ -996,9 +1007,20 @@ impl RuntimeEngine {
         let soul = self.memory.read_soul(&bot.id).unwrap_or_default();
         let mut tool_specs = self.tools.specs_for_bot(&bot);
         tool_specs.extend(self.collect_external_tool_specs(&bot));
+        if approval_mode == ApprovalMode::Full {
+            tool_specs.retain(|t| t.name != "ask_user");
+        }
         let roster = self.storage.with_core_read(core_repo::list_bots).unwrap_or_default();
         let mem_ctx = self.memory.assemble_memory_context(&bot, &thread, &prompt).await;
-        let split = build_prompt_split(&self.cfg, &bot, &soul, &tool_specs, &roster, &mem_ctx);
+        let split = build_prompt_split(
+            &self.cfg,
+            &bot,
+            approval_mode,
+            &soul,
+            &tool_specs,
+            &roster,
+            &mem_ctx,
+        );
 
         // Load recent thread history
         let history = self
@@ -1484,12 +1506,14 @@ impl RuntimeEngine {
             .with_messages_write(|c| messages_repo::insert_message(c, &handoff_activity));
         self.bus.flush_deltas();
         self.bus.emit(
-            "item.completed",
+            "item.started",
             Some(thread.id.clone()),
             Some(req.caller_bot_id.clone()),
             json!({
                 "tool": "coordinate_bots",
-                "ok": true,
+                "handoff": true,
+                "handoff_targets": target_names,
+                "wait_for_reply": req.wait_for_reply,
                 "message": handoff_activity,
             }),
         );

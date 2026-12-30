@@ -367,6 +367,25 @@ export function BotPanel() {
     }
   }
 
+  async function onChangeApprovalMode(mode: ApprovalMode) {
+    if (!bot) return;
+    try {
+      await api.patchBot(bot.id, { approval_mode: mode });
+      const overriddenThreads = threads.value.filter(
+        (t) => t.bot_id === bot.id && t.approval_override !== null,
+      );
+      if (overriddenThreads.length > 0) {
+        await Promise.all(
+          overriddenThreads.map((t) => api.patchThread(t.id, { approval_override: null })),
+        );
+      }
+      await loadBootstrap();
+      showToast(`已切换为 ${mode === 'full' ? '完全访问' : '逐次审批'}`);
+    } catch (err: any) {
+      showToast(err?.message || '更新访问权限失败', 'error');
+    }
+  }
+
   async function onPatchBot(patch: Record<string, any>, toastText?: string) {
     if (!bot) return;
     try {
@@ -1613,7 +1632,7 @@ export function BotPanel() {
                 [
                   'full',
                   '完全访问（Full Access + Undo）',
-                  '常规只读与可逆写操作自动执行并记入撤销账本可一键回滚；物理删除始终强制弹审批卡。',
+                  '权限放开后无需反复确认，由模型自行决定最合理的步骤连续执行并记入撤销账本可一键回滚；物理删除仍受安全底线保护。',
                 ],
                 [
                   'ask',
@@ -1627,7 +1646,7 @@ export function BotPanel() {
                 <button
                   key={m}
                   type="button"
-                  onClick={() => onPatchBot({ approval_mode: m }, `已切换为 ${m === 'full' ? '完全访问' : '逐次审批'}`)}
+                  onClick={() => void onChangeApprovalMode(m)}
                   class="w-full rounded-2xl border p-3.5 text-left cursor-pointer transition space-y-1"
                   style={{
                     background: 'var(--bg-card)',

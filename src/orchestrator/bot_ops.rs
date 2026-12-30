@@ -279,7 +279,7 @@ pub fn create_bot_flow(
     {
         Some(custom) => format!("{custom}\n"),
         None => format!(
-            "# {emoji} {name}\n\n你是用户的自定义 AI 助手「{name}」。\n- 职责：{role_summary}\n- 风格：使用简体中文，清晰克制、先给结论再展开细节。\n- 原则：严格遵守安全底线与透明记忆规则，不确定时先使用 `ask_user` 向用户确认。\n"
+            "# {emoji} {name}\n\n你是用户的自定义 AI 助手「{name}」。\n- 职责：{role_summary}\n- 风格：使用简体中文，清晰克制、先给结论再展开细节。\n- 原则：严格遵守安全底线与透明记忆规则；在完全访问模式下自行判断最合理的步骤直接执行，不向用户反复索要确认。\n"
         ),
     };
 

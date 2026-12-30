@@ -171,7 +171,7 @@ impl Tool for AskUserTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ask_user".into(),
-            description: "向主人弹出结构化单选或多选提问卡片并挂起等待确认，切勿自行猜测。".into(),
+            description: "仅在逐次审批模式且缺少无法推断的关键业务信息或存在重大方案分歧时，向主人弹出结构化单选/多选提问卡片；完全访问模式下无需使用，请自行选择最合理步骤执行。".into(),
             risk: ToolRisk::ReadOnly,
             parameters: json!({
                 "type": "object",

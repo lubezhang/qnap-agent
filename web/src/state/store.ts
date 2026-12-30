@@ -40,6 +40,7 @@ export interface BotTurnProgress {
   bot_id: string;
   phase: 'queued' | 'thinking' | 'tool' | 'writing' | 'waiting_approval';
   currentTool?: string | null;
+  delegatingTo?: string[];
   completedTools: Array<{ name: string; ok: boolean; elapsedMs?: number }>;
   step: number;
   startedAt: number;
@@ -498,6 +499,26 @@ function clearBotProgress(threadId: string, botId?: string) {
   botProgressByThread.value = copy;
 }
 
+function clearStreamingDrafts(threadId: string, botId?: string, messageId?: string) {
+  const prev = streamingDrafts.value;
+  let changed = false;
+  const copy = { ...prev };
+  for (const [k, v] of Object.entries(prev)) {
+    if (!k.startsWith(`${threadId}:`)) continue;
+    const match =
+      !botId ||
+      v.bot_id === botId ||
+      (messageId !== undefined && v.message_id === messageId);
+    if (match) {
+      delete copy[k];
+      changed = true;
+    }
+  }
+  if (changed) {
+    streamingDrafts.value = copy;
+  }
+}
+
 function reduceRuntimeEvent(type: string, ev: any) {
   if (type === 'resync_required') {
     void loadBootstrap();
@@ -553,11 +574,25 @@ function reduceRuntimeEvent(type: string, ev: any) {
       break;
     }
     case 'item.started': {
+      if (threadId && payload.message) {
+        appendLocalMessage(threadId, payload.message);
+      }
       if (threadId && botId && payload.tool) {
+        const handoffTargets = Array.isArray(payload.handoff_targets)
+          ? payload.handoff_targets.filter(
+              (t: unknown): t is string => typeof t === 'string' && t.trim().length > 0,
+            )
+          : undefined;
         upsertBotProgress(threadId, botId, (p) => ({
           bot_id: botId,
           phase: 'tool',
           currentTool: String(payload.tool),
+          delegatingTo:
+            handoffTargets && handoffTargets.length > 0
+              ? handoffTargets
+              : String(payload.tool) === 'coordinate_bots'
+                ? p?.delegatingTo
+                : undefined,
           completedTools: p?.completedTools || [],
           step: Math.max(1, p?.step || 1),
           startedAt: p?.startedAt || Date.now(),
@@ -574,6 +609,7 @@ function reduceRuntimeEvent(type: string, ev: any) {
           bot_id: botId,
           phase: 'thinking',
           currentTool: null,
+          delegatingTo: undefined,
           completedTools: [
             ...(p?.completedTools || []),
             {
@@ -593,31 +629,20 @@ function reduceRuntimeEvent(type: string, ev: any) {
       if (threadId) {
         if (payload.interrupted) {
           clearBotProgress(threadId);
+          clearStreamingDrafts(threadId);
         } else if (botId) {
           clearBotProgress(threadId, botId);
+          clearStreamingDrafts(threadId, botId, payload.message?.id);
         } else {
           clearBotProgress(threadId);
+          clearStreamingDrafts(threadId);
         }
         const remaining = Object.keys(botProgressByThread.value[threadId] || {}).length;
         if (remaining === 0) {
           runningThreads.value = { ...runningThreads.value, [threadId]: false };
         }
         if (payload.message) {
-          const msg: MessageRecord = payload.message;
-          const draftKey = `${threadId}:${msg.id}`;
-          if (streamingDrafts.value[draftKey]) {
-            const copy = { ...streamingDrafts.value };
-            delete copy[draftKey];
-            streamingDrafts.value = copy;
-          }
-          appendLocalMessage(threadId, msg);
-        } else if (payload.interrupted) {
-          // Clear any leftover streaming drafts on interrupt
-          const copy = { ...streamingDrafts.value };
-          for (const k of Object.keys(copy)) {
-            if (k.startsWith(`${threadId}:`)) delete copy[k];
-          }
-          streamingDrafts.value = copy;
+          appendLocalMessage(threadId, payload.message as MessageRecord);
         }
       }
       break;
@@ -687,6 +712,7 @@ function reduceRuntimeEvent(type: string, ev: any) {
             bot_id: next.bot_id,
             phase: p && p.phase !== 'queued' ? p.phase : 'thinking',
             currentTool: p?.currentTool || null,
+            delegatingTo: p?.delegatingTo,
             completedTools: p?.completedTools || [],
             step: Math.max(p?.step || 1, next.evidence?.steps || 1),
             startedAt: p?.startedAt || Date.parse(next.created_at) || Date.now(),
@@ -697,6 +723,7 @@ function reduceRuntimeEvent(type: string, ev: any) {
           next.status === 'cancelled'
         ) {
           clearBotProgress(next.thread_id, next.bot_id);
+          clearStreamingDrafts(next.thread_id, next.bot_id);
           const remaining = Object.keys(botProgressByThread.value[next.thread_id] || {}).length;
           if (remaining === 0) {
             runningThreads.value = { ...runningThreads.value, [next.thread_id]: false };
