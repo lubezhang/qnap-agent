@@ -37,6 +37,7 @@ rusqlite = { version = "0.40", features = ["bundled", "functions", "fallible_uin
 # Serialization, config & JSON Schema
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
 schemars = "1"
 toml = "1"
 

@@ -143,6 +143,18 @@ pub fn build_router(state: AppState) -> Router {
             post(handlers::test_pt_site),
         )
         .route(
+            "/api/app-center/pt-sites/subscription",
+            put(handlers::put_pt_subscription).delete(handlers::delete_pt_subscription),
+        )
+        .route(
+            "/api/app-center/pt-sites/subscription/sync",
+            post(handlers::sync_pt_subscription),
+        )
+        .route(
+            "/api/app-center/pt-sites/subscription/test",
+            post(handlers::test_pt_subscription),
+        )
+        .route(
             "/api/app-center/composio/config",
             put(handlers::put_composio_config),
         )

@@ -694,6 +694,41 @@ pub struct PtSiteRules {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PtProxyNodeRecord {
+    pub id: String,
+    pub name: String,
+    pub scheme: String,
+    pub server: String,
+    pub port: u16,
+    #[serde(default)]
+    pub has_auth: bool,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_tested_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PtProxySubscriptionRecord {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub source_host: Option<String>,
+    #[serde(default)]
+    pub total_in_feed: usize,
+    #[serde(default)]
+    pub skipped_unsupported: usize,
+    #[serde(default)]
+    pub last_synced_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<PtProxyNodeRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PtSiteRecord {
     pub id: String,
     #[serde(default)]
@@ -706,6 +741,8 @@ pub struct PtSiteRecord {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub proxy_node_id: Option<String>,
     #[serde(default)]
     pub rules: PtSiteRules,
     #[serde(default = "default_true")]
@@ -728,6 +765,8 @@ pub struct PtSiteRecord {
 pub struct PtSitesConfigRecord {
     #[serde(default)]
     pub sites: Vec<PtSiteRecord>,
+    #[serde(default)]
+    pub subscription: PtProxySubscriptionRecord,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -739,6 +778,9 @@ pub struct PtSiteView {
     pub expected_account_id: Option<String>,
     pub user_agent: Option<String>,
     pub proxy_url: Option<String>,
+    pub proxy_node_id: Option<String>,
+    pub proxy_node_name: Option<String>,
+    pub proxy_node_latency_ms: Option<u64>,
     pub rules: PtSiteRules,
     pub enabled: bool,
     pub allow_export: bool,
@@ -756,6 +798,7 @@ pub struct PtSitesConfigView {
     pub site_count: usize,
     pub connected_count: usize,
     pub sites: Vec<PtSiteView>,
+    pub subscription: PtProxySubscriptionRecord,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

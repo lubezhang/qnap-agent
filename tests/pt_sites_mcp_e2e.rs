@@ -1000,3 +1000,182 @@ async fn pt_sites_unit3d_and_tbdev_profiles_e2e() {
     assert_eq!(v["tracker_hosts"][0], "tracker.pthome.mock");
     assert!(received_metainfo.lock().unwrap().is_none());
 }
+
+async fn spawn_mock_clash_sub_and_proxy() -> (String, String, u16) {
+    // 1. Minimal HTTP proxy that serves 204 for any GET request (used for latency probe)
+    let proxy_app = Router::new().fallback(get(|| async { StatusCode::NO_CONTENT }));
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(proxy_listener, proxy_app).await.unwrap();
+    });
+
+    // 2. Mock Clash YAML subscription server
+    let yaml_body = format!(
+        r#"proxies:
+  - name: "香港测试节点"
+    type: http
+    server: 127.0.0.1
+    port: {proxy_port}
+    tls: false
+    username: proxy_user
+    password: SUPER_SECRET_PROXY_PASS
+  - name: "日本HTTPS节点"
+    type: http
+    server: example.invalid
+    port: 443
+    tls: true
+    username: jp_user
+    password: SUPER_SECRET_JP_PASS
+  - name: "不支持的VLESS"
+    type: vless
+    server: 1.2.3.4
+    port: 443
+  - name: "不支持的SOCKS5TLS"
+    type: socks5
+    server: 1.2.3.4
+    port: 443
+    tls: true
+"#
+    );
+    let sub_app = Router::new().route(
+        "/sub",
+        get(move || {
+            let body = yaml_body.clone();
+            async move { body }
+        }),
+    );
+    let sub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sub_addr = sub_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(sub_listener, sub_app).await.unwrap();
+    });
+
+    (
+        format!("http://{sub_addr}/sub?token=SUB_SECRET_TOKEN_XYZ"),
+        format!("http://127.0.0.1:{proxy_port}/generate_204"),
+        proxy_port,
+    )
+}
+
+#[tokio::test]
+async fn pt_sites_clash_subscription_sync_test_and_binding() {
+    let (sub_url, test_url, _proxy_port) = spawn_mock_clash_sub_and_proxy().await;
+    let pt_origin = spawn_mock_pt_site().await;
+
+    let base_tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-tmp");
+    std::fs::create_dir_all(&base_tmp).unwrap();
+    let tmp = tempfile::tempdir_in(&base_tmp).unwrap();
+    let cfg = AppConfig::new(tmp.path().join("agent-data"), "127.0.0.1".into(), 0).unwrap();
+    let handles = compose_app(cfg.clone(), Some(Arc::new(DummyLlm))).unwrap();
+    let state = handles.state.clone();
+    let app = build_router(state.clone());
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/pair")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "pairing_code": handles.pairing_code,
+                "password": "owner-password-123"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let session_cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. Save & sync Clash subscription with latency test
+    let (st, val) = send_json(
+        &app,
+        Method::PUT,
+        "/api/app-center/pt-sites/subscription",
+        Some(&session_cookie),
+        Some(json!({
+            "subscription_url": sub_url,
+            "test_latency": true,
+            "test_url": test_url
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sub sync: {val}");
+    assert!(val["sync_error"].is_null());
+    let serialized = serde_json::to_string(&val).unwrap();
+    assert!(!serialized.contains("SUB_SECRET_TOKEN_XYZ"));
+    assert!(!serialized.contains("SUPER_SECRET_PROXY_PASS"));
+    assert!(!serialized.contains("SUPER_SECRET_JP_PASS"));
+
+    let sub = &val["overview"]["pt_sites_config"]["subscription"];
+    assert_eq!(sub["configured"], true);
+    assert_eq!(sub["total_in_feed"], 4);
+    assert_eq!(sub["skipped_unsupported"], 2);
+    let nodes = sub["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    // Reachable local HTTP proxy node must be sorted first with non-null latency_ms
+    assert_eq!(nodes[0]["name"], "香港测试节点");
+    assert!(nodes[0]["latency_ms"].as_u64().is_some());
+    assert!(nodes[1]["latency_ms"].is_null());
+
+    let hk_node_id = nodes[0]["id"].as_str().unwrap().to_string();
+
+    // 2. Re-test latency endpoint
+    let (st, test_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/app-center/pt-sites/subscription/test",
+        Some(&session_cookie),
+        Some(json!({ "test_url": test_url })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(test_val["reachable"], 1);
+    assert_eq!(test_val["total"], 2);
+
+    // 3. Bind site to selected subscription node
+    let (st, site_val) = send_json(
+        &app,
+        Method::PUT,
+        "/api/app-center/pt-sites/sites",
+        Some(&session_cookie),
+        Some(json!({
+            "id": "pthome",
+            "profile": "pthome",
+            "origin": pt_origin,
+            "cookie": MOCK_COOKIE,
+            "proxy_node_id": hk_node_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bind node: {site_val}");
+    let site_view = &site_val["overview"]["pt_sites_config"]["sites"][0];
+    assert_eq!(site_view["proxy_node_id"], hk_node_id);
+    assert_eq!(site_view["proxy_node_name"], "香港测试节点");
+    assert!(site_view["proxy_node_latency_ms"].as_u64().is_some());
+
+    // 4. Delete subscription and verify vault secrets & bindings cleaned up
+    let (st, del_val) = send_json(
+        &app,
+        Method::DELETE,
+        "/api/app-center/pt-sites/subscription",
+        Some(&session_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_val["pt_sites_config"]["subscription"]["configured"], false);
+    assert!(del_val["pt_sites_config"]["sites"][0]["proxy_node_id"].is_null());
+    assert!(!state.vault.has_secret("pt_clash_subscription_url"));
+    assert!(!state.vault.has_secret("pt_proxy_node_secrets"));
+}

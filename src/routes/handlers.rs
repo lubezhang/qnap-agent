@@ -1768,6 +1768,17 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
         .vault
         .has_secret(crate::integrations::transmission::TRANSMISSION_PASSWORD_ALIAS);
     let transmission_configured = transmission_cfg.configured;
+    let sub_has_url = state
+        .vault
+        .has_secret(crate::integrations::pt_sites::PT_CLASH_SUB_URL_ALIAS);
+    let mut pt_subscription = pt_sites_cfg.subscription;
+    pt_subscription.configured = sub_has_url && pt_subscription.configured;
+    let node_lookup: std::collections::HashMap<String, (String, Option<u64>)> = pt_subscription
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), (n.name.clone(), n.latency_ms)))
+        .collect();
+
     let pt_site_views: Vec<crate::contracts::PtSiteView> = pt_sites_cfg
         .sites
         .into_iter()
@@ -1780,6 +1791,12 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
             } else {
                 s.status
             };
+            let (proxy_node_name, proxy_node_latency_ms) = s
+                .proxy_node_id
+                .as_ref()
+                .and_then(|id| node_lookup.get(id))
+                .map(|(name, ms)| (Some(name.clone()), *ms))
+                .unwrap_or((None, None));
             crate::contracts::PtSiteView {
                 id: s.id,
                 name: s.name,
@@ -1788,6 +1805,9 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
                 expected_account_id: s.expected_account_id,
                 user_agent: s.user_agent,
                 proxy_url: s.proxy_url,
+                proxy_node_id: s.proxy_node_id,
+                proxy_node_name,
+                proxy_node_latency_ms,
                 rules: s.rules,
                 enabled: s.enabled,
                 allow_export: s.allow_export,
@@ -1809,6 +1829,7 @@ fn build_app_center_overview(state: &AppState) -> anyhow::Result<crate::contract
         site_count: pt_site_views.len(),
         connected_count: pt_connected_count,
         sites: pt_site_views,
+        subscription: pt_subscription,
     };
 
     Ok(crate::contracts::AppCenterOverview {
@@ -2793,6 +2814,8 @@ pub struct UpsertPtSiteInput {
     #[serde(default)]
     pub proxy_url: Option<String>,
     #[serde(default)]
+    pub proxy_node_id: Option<String>,
+    #[serde(default)]
     pub rules: Option<crate::contracts::PtSiteRules>,
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -2892,17 +2915,37 @@ pub async fn upsert_pt_site(
         return json_err(StatusCode::BAD_REQUEST, "预期账号 ID 必须为纯数字");
     }
 
-    let proxy_url = input
-        .proxy_url
+    let proxy_node_id = input
+        .proxy_node_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if let Some(ref p) = proxy_url
-        && let Err(e) = crate::updater::validate_proxy_url(p)
+    if let Some(ref nid) = proxy_node_id
+        && !cfg.subscription.nodes.iter().any(|n| &n.id == nid)
     {
-        return json_err(StatusCode::BAD_REQUEST, e.to_string());
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("所选 Clash 代理节点不存在: {nid}，请先同步订阅"),
+        );
     }
+
+    let proxy_url = if proxy_node_id.is_some() {
+        None
+    } else {
+        let p = input
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref url) = p
+            && let Err(e) = crate::updater::validate_proxy_url(url)
+        {
+            return json_err(StatusCode::BAD_REQUEST, e.to_string());
+        }
+        p
+    };
 
     let name = input
         .name
@@ -2926,6 +2969,7 @@ pub async fn upsert_pt_site(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         proxy_url,
+        proxy_node_id,
         rules: input
             .rules
             .or_else(|| existing.as_ref().map(|e| e.rules.clone()))
@@ -2943,9 +2987,12 @@ pub async fn upsert_pt_site(
         last_checked_at: Some(now),
     };
 
-    let probe_error = match crate::integrations::pt_sites::fetch_account(&record, &effective_cookie)
-        .await
-    {
+    let resolved_record =
+        crate::integrations::pt_sites::with_resolved_proxy(&record, state.vault.as_ref());
+    let probe_error =
+        match crate::integrations::pt_sites::fetch_account(&resolved_record, &effective_cookie)
+            .await
+        {
         Ok(acc) => {
             record.status = "connected".into();
             record.last_account_id = Some(acc.account_id);
@@ -3039,8 +3086,10 @@ pub async fn test_pt_site(
 
     let now = Utc::now();
     cfg.sites[pos].last_checked_at = Some(now);
+    let resolved_site =
+        crate::integrations::pt_sites::with_resolved_proxy(&cfg.sites[pos], state.vault.as_ref());
     let probe_error =
-        match crate::integrations::pt_sites::fetch_account(&cfg.sites[pos], &cookie).await {
+        match crate::integrations::pt_sites::fetch_account(&resolved_site, &cookie).await {
             Ok(acc) => {
                 cfg.sites[pos].status = "connected".into();
                 cfg.sites[pos].last_account_id = Some(acc.account_id);
@@ -3109,6 +3158,243 @@ pub async fn delete_pt_site(
             &site_id,
             "ok",
             "deleted PT site",
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(overview).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutPtSubscriptionInput {
+    pub subscription_url: String,
+    #[serde(default)]
+    pub test_latency: Option<bool>,
+    #[serde(default)]
+    pub test_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct TestPtSubscriptionInput {
+    #[serde(default)]
+    pub test_url: Option<String>,
+}
+
+async fn sync_subscription_inner(
+    state: &AppState,
+    sub_url: &str,
+    run_latency_test: bool,
+    test_url: Option<&str>,
+) -> std::result::Result<(crate::contracts::AppCenterOverview, Option<String>), (StatusCode, String)>
+{
+    let (clean_url, host) = crate::integrations::pt_sites::validate_subscription_url(sub_url)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    state
+        .vault
+        .set_secret(
+            crate::integrations::pt_sites::PT_CLASH_SUB_URL_ALIAS,
+            &clean_url,
+        )
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("加密保存 Clash 订阅链接失败: {e}"),
+            )
+        })?;
+
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_pt_sites_config)
+        .unwrap_or_default();
+    let now = Utc::now();
+
+    let sync_error = match crate::integrations::pt_sites::fetch_clash_subscription(&clean_url).await {
+        Ok(mut parsed) => {
+            if run_latency_test && !parsed.nodes.is_empty() {
+                crate::integrations::pt_sites::test_proxy_nodes_latency(
+                    &mut parsed.nodes,
+                    &parsed.node_secrets,
+                    test_url,
+                )
+                .await;
+            }
+            if let Err(e) = crate::integrations::pt_sites::save_proxy_node_secrets(
+                state.vault.as_ref(),
+                &parsed.node_secrets,
+            ) {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+            cfg.subscription = crate::contracts::PtProxySubscriptionRecord {
+                configured: true,
+                source_host: Some(parsed.source_host),
+                total_in_feed: parsed.total_in_feed,
+                skipped_unsupported: parsed.skipped_unsupported,
+                last_synced_at: Some(now),
+                last_error: None,
+                nodes: parsed.nodes,
+            };
+            None
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            cfg.subscription.configured = true;
+            cfg.subscription.source_host = Some(host);
+            cfg.subscription.last_synced_at = Some(now);
+            cfg.subscription.last_error = Some(msg.clone());
+            Some(msg)
+        }
+    };
+
+    let node_count = cfg.subscription.nodes.len();
+    let err_snap = cfg.subscription.last_error.clone();
+    state
+        .storage
+        .with_core_write(|c| {
+            core_repo::set_pt_sites_config(c, &cfg)?;
+            core_repo::append_audit(
+                c,
+                "owner",
+                "app_center.pt_sites.subscription_sync",
+                cfg.subscription.source_host.as_deref().unwrap_or("clash"),
+                if err_snap.is_none() { "ok" } else { "error" },
+                err_snap
+                    .as_deref()
+                    .unwrap_or(&format!("synced {node_count} usable nodes")),
+            )?;
+            Ok(())
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let overview = build_app_center_overview(state)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((overview, sync_error))
+}
+
+pub async fn put_pt_subscription(
+    State(state): State<AppState>,
+    Json(input): Json<PutPtSubscriptionInput>,
+) -> Response {
+    let run_test = input.test_latency.unwrap_or(true);
+    match sync_subscription_inner(&state, &input.subscription_url, run_test, input.test_url.as_deref()).await {
+        Ok((overview, sync_error)) => Json(json!({
+            "overview": overview,
+            "sync_error": sync_error,
+        }))
+        .into_response(),
+        Err((code, msg)) => json_err(code, msg),
+    }
+}
+
+pub async fn sync_pt_subscription(
+    State(state): State<AppState>,
+    body: Option<Json<TestPtSubscriptionInput>>,
+) -> Response {
+    let Some(sub_url) = state
+        .vault
+        .get_secret(crate::integrations::pt_sites::PT_CLASH_SUB_URL_ALIAS)
+        .ok()
+        .flatten()
+        .map(|z| z.to_string())
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return json_err(StatusCode::BAD_REQUEST, "尚未保存 Clash 订阅链接");
+    };
+    let test_url = body.as_ref().and_then(|b| b.test_url.as_deref());
+    match sync_subscription_inner(&state, &sub_url, true, test_url).await {
+        Ok((overview, sync_error)) => Json(json!({
+            "overview": overview,
+            "sync_error": sync_error,
+        }))
+        .into_response(),
+        Err((code, msg)) => json_err(code, msg),
+    }
+}
+
+pub async fn test_pt_subscription(
+    State(state): State<AppState>,
+    body: Option<Json<TestPtSubscriptionInput>>,
+) -> Response {
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_pt_sites_config)
+        .unwrap_or_default();
+    if cfg.subscription.nodes.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "当前没有可测速的订阅代理节点，请先同步订阅");
+    }
+    let secrets = crate::integrations::pt_sites::load_proxy_node_secrets(state.vault.as_ref());
+    let test_url = body.as_ref().and_then(|b| b.test_url.as_deref());
+    crate::integrations::pt_sites::test_proxy_nodes_latency(
+        &mut cfg.subscription.nodes,
+        &secrets,
+        test_url,
+    )
+    .await;
+
+    let reachable = cfg
+        .subscription
+        .nodes
+        .iter()
+        .filter(|n| n.latency_ms.is_some())
+        .count();
+    let total = cfg.subscription.nodes.len();
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_pt_sites_config(c, &cfg)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.pt_sites.subscription_test",
+            cfg.subscription.source_host.as_deref().unwrap_or("clash"),
+            "ok",
+            &format!("tested {reachable}/{total} reachable"),
+        )?;
+        Ok(())
+    }) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    match build_app_center_overview(&state) {
+        Ok(overview) => Json(json!({
+            "overview": overview,
+            "reachable": reachable,
+            "total": total,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn delete_pt_subscription(State(state): State<AppState>) -> Response {
+    let _ = state
+        .vault
+        .delete_secret(crate::integrations::pt_sites::PT_CLASH_SUB_URL_ALIAS);
+    let _ = state
+        .vault
+        .delete_secret(crate::integrations::pt_sites::PT_PROXY_NODE_SECRETS_ALIAS);
+
+    let mut cfg = state
+        .storage
+        .with_core_read(core_repo::get_pt_sites_config)
+        .unwrap_or_default();
+    cfg.subscription = crate::contracts::PtProxySubscriptionRecord::default();
+    for s in &mut cfg.sites {
+        s.proxy_node_id = None;
+    }
+
+    if let Err(e) = state.storage.with_core_write(|c| {
+        core_repo::set_pt_sites_config(c, &cfg)?;
+        core_repo::append_audit(
+            c,
+            "owner",
+            "app_center.pt_sites.subscription_delete",
+            "clash",
+            "ok",
+            "deleted Clash subscription and cleared node bindings",
         )?;
         Ok(())
     }) {

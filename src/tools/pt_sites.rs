@@ -46,7 +46,8 @@ fn require_enabled_site(
         .map(|z| z.to_string())
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| anyhow!("PT 站点 {site_id} 尚未配置有效 Cookie，请在应用中心重新保存"))?;
-    Ok((site, cookie))
+    let resolved_site = pt_sites::with_resolved_proxy(&site, ctx.vault.as_ref());
+    Ok((resolved_site, cookie))
 }
 
 fn compact_json(value: &Value) -> Result<String> {

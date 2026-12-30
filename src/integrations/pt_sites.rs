@@ -1,4 +1,5 @@
-use crate::contracts::PtSiteRecord;
+use crate::adapters::security::SandboxVault;
+use crate::contracts::{PtProxyNodeRecord, PtSiteRecord};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use chrono::{NaiveDateTime, TimeZone, Utc};
@@ -20,6 +21,9 @@ use url::Url;
 
 pub const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TORRENT_BYTES: usize = 5 * 1024 * 1024;
+pub const PT_CLASH_SUB_URL_ALIAS: &str = "pt_clash_subscription_url";
+pub const PT_PROXY_NODE_SECRETS_ALIAS: &str = "pt_proxy_node_secrets";
+pub const DEFAULT_PROXY_TEST_URL: &str = "https://cp.cloudflare.com/generate_204";
 const STAGED_TORRENT_TTL_SECS: u64 = 30 * 60;
 const STAGED_TORRENT_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -2498,6 +2502,348 @@ async fn search_unit3d_site(
         has_more,
         account_id: "api".into(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Clash VPN subscription parser, vault secret store & concurrent latency test
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ParsedClashSubscription {
+    pub source_host: String,
+    pub total_in_feed: usize,
+    pub skipped_unsupported: usize,
+    pub nodes: Vec<PtProxyNodeRecord>,
+    pub node_secrets: HashMap<String, String>,
+}
+
+pub fn validate_subscription_url(raw: &str) -> Result<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Clash 订阅链接不能为空");
+    }
+    let parsed = Url::parse(trimmed).with_context(|| "无效的 Clash 订阅链接格式")?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("订阅链接缺少主机名"))?
+        .to_string();
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        _ => bail!("Clash 订阅链接必须使用 https://（仅本机回环地址允许 http://）"),
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "metadata.google.internal" || lower == "169.254.169.254" {
+        bail!("拒绝访问云元数据地址");
+    }
+    Ok((trimmed.to_string(), host))
+}
+
+pub fn load_proxy_node_secrets(vault: &dyn SandboxVault) -> HashMap<String, String> {
+    vault
+        .get_secret(PT_PROXY_NODE_SECRETS_ALIAS)
+        .ok()
+        .flatten()
+        .and_then(|z| serde_json::from_str::<HashMap<String, String>>(&z).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_proxy_node_secrets(
+    vault: &dyn SandboxVault,
+    secrets: &HashMap<String, String>,
+) -> Result<()> {
+    let json = serde_json::to_string(secrets)?;
+    vault
+        .set_secret(PT_PROXY_NODE_SECRETS_ALIAS, &json)
+        .context("加密保存代理节点凭据失败")
+}
+
+/// Returns a clone of `site` whose `proxy_url` is resolved from `proxy_node_id` (if selected).
+pub fn with_resolved_proxy(site: &PtSiteRecord, vault: &dyn SandboxVault) -> PtSiteRecord {
+    let mut resolved = site.clone();
+    if let Some(node_id) = site
+        .proxy_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let secrets = load_proxy_node_secrets(vault);
+        if let Some(url) = secrets.get(node_id) {
+            resolved.proxy_url = Some(url.clone());
+        }
+    }
+    resolved
+}
+
+fn yaml_str(val: Option<&serde_yaml_ng::Value>) -> Option<String> {
+    match val? {
+        serde_yaml_ng::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn yaml_bool(val: Option<&serde_yaml_ng::Value>) -> bool {
+    match val {
+        Some(serde_yaml_ng::Value::Bool(b)) => *b,
+        Some(serde_yaml_ng::Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+pub fn parse_clash_subscription_yaml(
+    raw_bytes: &[u8],
+    source_host: &str,
+) -> Result<ParsedClashSubscription> {
+    let raw_text = String::from_utf8_lossy(raw_bytes);
+    let parsed_doc = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw_text).or_else(|_| {
+        // Fallback: some subscriptions wrap Clash YAML in Base64
+        let compact: String = raw_text.chars().filter(|c| !c.is_whitespace()).collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(compact.as_bytes()))
+            .context("订阅内容既不是有效 Clash YAML 也不是有效 Base64")?;
+        let text = String::from_utf8_lossy(&decoded);
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text)
+            .context("解析 Clash 订阅 YAML 失败")
+    })?;
+
+    let proxies = parsed_doc
+        .get("proxies")
+        .and_then(|v| v.as_sequence())
+        .ok_or_else(|| anyhow!("订阅中未找到 proxies 节点列表（请确认该订阅支持 Clash YAML 格式）"))?;
+
+    let total_in_feed = proxies.len();
+    let mut skipped_unsupported = 0usize;
+    let mut nodes = Vec::new();
+    let mut node_secrets = HashMap::new();
+    let mut seen_ids = HashSet::new();
+
+    for entry in proxies {
+        let Some(map) = entry.as_mapping() else {
+            skipped_unsupported += 1;
+            continue;
+        };
+        let get_k = |k: &str| map.get(serde_yaml_ng::Value::String(k.to_string()));
+        let ptype = yaml_str(get_k("type"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let tls = yaml_bool(get_k("tls"));
+        let skip_cert = yaml_bool(get_k("skip-cert-verify"));
+        let has_dialer = yaml_str(get_k("dialer-proxy")).is_some();
+
+        // Only keep protocols that reqwest can dial directly without a local Clash daemon
+        let scheme = match (ptype.as_str(), tls, skip_cert, has_dialer) {
+            ("http", true, false, false) => "https",
+            ("http", false, _, false) => "http",
+            ("socks5", false, _, false) => "socks5h",
+            _ => {
+                skipped_unsupported += 1;
+                continue;
+            }
+        };
+
+        let Some(server) = yaml_str(get_k("server")) else {
+            skipped_unsupported += 1;
+            continue;
+        };
+        let Some(port) = get_k("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+        else {
+            skipped_unsupported += 1;
+            continue;
+        };
+
+        let name = yaml_str(get_k("name")).unwrap_or_else(|| format!("{server}:{port}"));
+        let username = yaml_str(get_k("username")).unwrap_or_default();
+        let password = yaml_str(get_k("password")).unwrap_or_default();
+        let has_auth = !username.is_empty() || !password.is_empty();
+
+        let auth_part = if has_auth {
+            let u: String =
+                url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
+            let p: String =
+                url::form_urlencoded::byte_serialize(password.as_bytes()).collect();
+            format!("{u}:{p}@")
+        } else {
+            String::new()
+        };
+        let host_part = if server.contains(':') && !server.starts_with('[') {
+            format!("[{server}]")
+        } else {
+            server.clone()
+        };
+        let full_url = format!("{scheme}://{auth_part}{host_part}:{port}");
+        if crate::updater::validate_proxy_url(&full_url).is_err() {
+            skipped_unsupported += 1;
+            continue;
+        }
+
+        let digest = hex::encode(Sha256::digest(
+            format!("{name}|{scheme}|{server}|{port}").as_bytes(),
+        ));
+        let id = format!("node-{}", &digest[..12]);
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+
+        node_secrets.insert(id.clone(), full_url);
+        nodes.push(PtProxyNodeRecord {
+            id,
+            name,
+            scheme: scheme.to_string(),
+            server,
+            port,
+            has_auth,
+            latency_ms: None,
+            last_error: None,
+            last_tested_at: None,
+        });
+    }
+
+    Ok(ParsedClashSubscription {
+        source_host: source_host.to_string(),
+        total_in_feed,
+        skipped_unsupported,
+        nodes,
+        node_secrets,
+    })
+}
+
+pub async fn fetch_clash_subscription(sub_url: &str) -> Result<ParsedClashSubscription> {
+    let (clean_url, host) = validate_subscription_url(sub_url)?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(0)
+        .build()
+        .context("build subscription HTTP client")?;
+
+    let resp = client
+        .get(&clean_url)
+        .header(USER_AGENT, HeaderValue::from_static("clash-verge/v2.2.3"))
+        .header(ACCEPT, HeaderValue::from_static("*/*"))
+        .send()
+        .await
+        .map_err(|e| anyhow!("拉取 Clash 订阅失败: {}", format_error_chain(&e)))?;
+
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        bail!("拉取 Clash 订阅失败（HTTP {status}）");
+    }
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_PAGE_BYTES
+    {
+        bail!("订阅响应体积超过 4MB 上限");
+    }
+
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| anyhow!("读取订阅响应流失败: {}", format_error_chain(&e)))?;
+        if buf.len() + chunk.len() > MAX_PAGE_BYTES {
+            bail!("订阅响应体积超过 4MB 上限");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    parse_clash_subscription_yaml(&buf, &host)
+}
+
+async fn probe_single_proxy_node(
+    proxy_url: &str,
+    test_url: &str,
+) -> std::result::Result<u64, String> {
+    let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| format!("代理配置无效: {e}"))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(6))
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .proxy(proxy)
+        .build()
+        .map_err(|e| format!("构建测速客户端失败: {e}"))?;
+
+    let start = Instant::now();
+    let resp = client
+        .get(test_url)
+        .header(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT))
+        .send()
+        .await
+        .map_err(|e| format_error_chain(&e))?;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let status = resp.status().as_u16();
+    if (200..400).contains(&status) {
+        Ok(elapsed_ms.max(1))
+    } else {
+        Err(format!("HTTP {status}"))
+    }
+}
+
+/// Concurrently measures latency (max 8 in-flight) for all nodes and sorts fastest-first.
+pub async fn test_proxy_nodes_latency(
+    nodes: &mut Vec<PtProxyNodeRecord>,
+    secrets: &HashMap<String, String>,
+    test_url: Option<&str>,
+) {
+    let target = test_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PROXY_TEST_URL)
+        .to_string();
+
+    let jobs: Vec<(usize, Option<String>)> = nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| (idx, secrets.get(&n.id).cloned()))
+        .collect();
+
+    let results: Vec<(usize, std::result::Result<u64, String>)> = futures_util::stream::iter(jobs)
+        .map(|(idx, proxy_opt)| {
+            let t = target.clone();
+            async move {
+                let res = match proxy_opt {
+                    Some(url) => probe_single_proxy_node(&url, &t).await,
+                    None => Err("缺少代理节点凭据，请重新同步订阅".into()),
+                };
+                (idx, res)
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+
+    let now = Utc::now();
+    for (idx, res) in results {
+        if let Some(node) = nodes.get_mut(idx) {
+            node.last_tested_at = Some(now);
+            match res {
+                Ok(ms) => {
+                    node.latency_ms = Some(ms);
+                    node.last_error = None;
+                }
+                Err(err) => {
+                    node.latency_ms = None;
+                    let short: String = err.chars().take(160).collect();
+                    node.last_error = Some(short);
+                }
+            }
+        }
+    }
+
+    // Sort: reachable nodes fastest-first, unreachable/untested at the end
+    nodes.sort_by(|a, b| match (a.latency_ms, b.latency_ms) {
+        (Some(la), Some(lb)) => la.cmp(&lb).then_with(|| a.name.cmp(&b.name)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.name.cmp(&b.name),
+    });
 }
 
 // ---------------------------------------------------------------------------

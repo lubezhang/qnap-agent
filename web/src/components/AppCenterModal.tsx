@@ -173,9 +173,15 @@ export function AppCenterModal() {
   const [ptOrigin, setPtOrigin] = useState('');
   const [ptCookie, setPtCookie] = useState('');
   const [ptExpectedUid, setPtExpectedUid] = useState('');
+  const [ptProxyMode, setPtProxyMode] = useState<'direct' | 'node' | 'custom'>('direct');
+  const [ptProxyNodeId, setPtProxyNodeId] = useState('');
   const [ptProxyUrl, setPtProxyUrl] = useState('');
   const [ptAllowExport, setPtAllowExport] = useState(true);
   const [ptEnabled, setPtEnabled] = useState(true);
+
+  // Clash subscription proxy pool panel for PT sites
+  const [showPtSubPanel, setShowPtSubPanel] = useState(false);
+  const [ptSubUrl, setPtSubUrl] = useState('');
 
   const visibleBots = useMemo(() => bots.value.filter((b) => !b.hidden), [bots.value]);
   const botMap = useMemo(() => {
@@ -602,6 +608,8 @@ export function AppCenterModal() {
     setPtOrigin('https://');
     setPtCookie('');
     setPtExpectedUid('');
+    setPtProxyMode('direct');
+    setPtProxyNodeId('');
     setPtProxyUrl('');
     setPtAllowExport(true);
     setPtEnabled(true);
@@ -616,7 +624,19 @@ export function AppCenterModal() {
     setPtOrigin(site.origin);
     setPtCookie('');
     setPtExpectedUid(site.expected_account_id || '');
-    setPtProxyUrl(site.proxy_url || '');
+    if (site.proxy_node_id) {
+      setPtProxyMode('node');
+      setPtProxyNodeId(site.proxy_node_id);
+      setPtProxyUrl('');
+    } else if (site.proxy_url) {
+      setPtProxyMode('custom');
+      setPtProxyNodeId('');
+      setPtProxyUrl(site.proxy_url);
+    } else {
+      setPtProxyMode('direct');
+      setPtProxyNodeId('');
+      setPtProxyUrl('');
+    }
     setPtAllowExport(site.allow_export);
     setPtEnabled(site.enabled);
     setShowPtSiteForm(true);
@@ -633,6 +653,10 @@ export function AppCenterModal() {
       showToast('请填写站点地址（https://...）', 'warn');
       return;
     }
+    if (ptProxyMode === 'node' && !ptProxyNodeId) {
+      showToast('请选择一个订阅节点，或切回直连模式', 'warn');
+      return;
+    }
     setBusyKey('pt_sites:save');
     try {
       const res = await api.upsertPtSite({
@@ -642,7 +666,8 @@ export function AppCenterModal() {
         origin: ptOrigin.trim(),
         cookie: ptCookie.trim() || undefined,
         expected_account_id: ptExpectedUid.trim() || undefined,
-        proxy_url: ptProxyUrl.trim() || undefined,
+        proxy_node_id: ptProxyMode === 'node' ? ptProxyNodeId : undefined,
+        proxy_url: ptProxyMode === 'custom' ? ptProxyUrl.trim() || undefined : undefined,
         enabled: ptEnabled,
         allow_export: ptAllowExport,
         auto_grant_primary: true,
@@ -661,6 +686,85 @@ export function AppCenterModal() {
     } finally {
       setBusyKey(null);
     }
+  }
+
+  async function onSavePtSubscription(e: Event) {
+    e.preventDefault();
+    const url = ptSubUrl.trim();
+    if (!url) {
+      showToast('请填写 Clash 订阅链接（https://...）', 'warn');
+      return;
+    }
+    setBusyKey('pt_sub:save');
+    try {
+      const res = await api.putPtSubscription({ subscription_url: url, test_latency: true });
+      setOverview(res.overview);
+      setPtSubUrl('');
+      const sub = res.overview.pt_sites_config.subscription;
+      if (res.sync_error) {
+        showToast(`订阅保存但同步失败：${res.sync_error}`, 'warn');
+      } else {
+        const okCount = sub.nodes.filter((n) => n.latency_ms !== null).length;
+        showToast(`已同步 ${sub.nodes.length} 个可用节点（${okCount} 个测速连通）`);
+      }
+    } catch (err: any) {
+      showToast(err?.message || '同步 Clash 订阅失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onSyncPtSubscription() {
+    setBusyKey('pt_sub:sync');
+    try {
+      const res = await api.syncPtSubscription();
+      setOverview(res.overview);
+      const sub = res.overview.pt_sites_config.subscription;
+      if (res.sync_error) {
+        showToast(`刷新订阅失败：${res.sync_error}`, 'warn');
+      } else {
+        const okCount = sub.nodes.filter((n) => n.latency_ms !== null).length;
+        showToast(`已刷新 ${sub.nodes.length} 个可用节点（${okCount} 个测速连通）`);
+      }
+    } catch (err: any) {
+      showToast(err?.message || '刷新订阅失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onTestPtSubscription() {
+    setBusyKey('pt_sub:test');
+    try {
+      const res = await api.testPtSubscription();
+      setOverview(res.overview);
+      showToast(`节点测速完成：${res.reachable}/${res.total} 个节点连通`);
+    } catch (err: any) {
+      showToast(err?.message || '节点测速失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function onDeletePtSubscription() {
+    setBusyKey('pt_sub:del');
+    try {
+      const next = await api.deletePtSubscription();
+      setOverview(next);
+      setShowPtSubPanel(false);
+      showToast('已清除 Clash 订阅配置');
+    } catch (err: any) {
+      showToast(err?.message || '清除订阅失败', 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  function latencyColor(ms: number | null): string {
+    if (ms === null) return 'var(--danger)';
+    if (ms <= 500) return 'var(--accent)';
+    if (ms <= 1500) return 'var(--warn)';
+    return 'var(--danger)';
   }
 
   async function onTestPtSite(siteId: string) {
@@ -1669,7 +1773,19 @@ export function AppCenterModal() {
                                     : '未配置站点'}
                               </span>
                             </span>
-                            <div class="flex items-center gap-2">
+                            <div class="flex items-center gap-2.5">
+                              <button
+                                type="button"
+                                onClick={() => setShowPtSubPanel((v) => !v)}
+                                class="underline cursor-pointer"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                {showPtSubPanel
+                                  ? '收起订阅'
+                                  : ptSitesConfig?.subscription?.configured
+                                    ? `订阅代理 (${ptSitesConfig.subscription.nodes.length})`
+                                    : 'Clash 订阅'}
+                              </button>
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1944,6 +2060,152 @@ export function AppCenterModal() {
                         </form>
                       )}
 
+                      {isPtSites && showPtSubPanel && (
+                        <div
+                          class="p-3 rounded-xl border space-y-2.5"
+                          style={{
+                            background: 'var(--bg-app)',
+                            borderColor: 'var(--border-strong)',
+                          }}
+                        >
+                          <div class="flex items-center justify-between gap-2 flex-wrap">
+                            <span
+                              class="font-medium text-[11px]"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              Clash VPN 订阅代理池（订阅与凭据加密存 vault.bin）
+                            </span>
+                            {ptSitesConfig?.subscription?.configured && (
+                              <div class="flex items-center gap-2 text-[10px]">
+                                <button
+                                  type="button"
+                                  disabled={busyKey === 'pt_sub:test'}
+                                  onClick={() => void onTestPtSubscription()}
+                                  class="underline cursor-pointer disabled:opacity-50"
+                                  style={{ color: 'var(--accent)' }}
+                                >
+                                  {busyKey === 'pt_sub:test' ? '测速中...' : '全部测速'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyKey === 'pt_sub:sync'}
+                                  onClick={() => void onSyncPtSubscription()}
+                                  class="underline cursor-pointer disabled:opacity-50"
+                                  style={{ color: 'var(--text-secondary)' }}
+                                >
+                                  {busyKey === 'pt_sub:sync' ? '同步中...' : '刷新订阅'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyKey === 'pt_sub:del'}
+                                  onClick={() => void onDeletePtSubscription()}
+                                  class="underline cursor-pointer disabled:opacity-50"
+                                  style={{ color: 'var(--danger)' }}
+                                >
+                                  清除
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          <form onSubmit={onSavePtSubscription} class="flex items-center gap-2">
+                            <input
+                              type="url"
+                              required
+                              value={ptSubUrl}
+                              onInput={(e) => setPtSubUrl((e.target as HTMLInputElement).value)}
+                              placeholder={
+                                ptSitesConfig?.subscription?.configured
+                                  ? `已保存 (${ptSitesConfig.subscription.source_host || '已加密'})，输入新链接可替换`
+                                  : '粘贴 Clash 订阅链接 https://...'
+                              }
+                              class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                              style={{
+                                background: 'var(--bg-input)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)',
+                              }}
+                            />
+                            <button
+                              type="submit"
+                              disabled={busyKey === 'pt_sub:save'}
+                              class="px-2.5 py-1.5 rounded-lg text-[11px] font-medium shrink-0 cursor-pointer disabled:opacity-50"
+                              style={{ background: 'var(--accent)', color: '#fff' }}
+                            >
+                              {busyKey === 'pt_sub:save' ? '同步测速中...' : '同步并测速'}
+                            </button>
+                          </form>
+
+                          {ptSitesConfig?.subscription?.last_error && (
+                            <div
+                              class="px-2 py-1 rounded-lg text-[10px] break-all"
+                              style={{ background: 'var(--warn-soft)', color: 'var(--warn)' }}
+                            >
+                              {ptSitesConfig.subscription.last_error}
+                            </div>
+                          )}
+
+                          {ptSitesConfig?.subscription?.configured && (
+                            <div class="space-y-1.5">
+                              <div
+                                class="flex items-center justify-between text-[10px]"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                <span>
+                                  可用节点 {ptSitesConfig.subscription.nodes.length} /{' '}
+                                  {ptSitesConfig.subscription.total_in_feed}
+                                  {ptSitesConfig.subscription.skipped_unsupported > 0
+                                    ? `（已跳过 ${ptSitesConfig.subscription.skipped_unsupported} 个非标准 HTTPS/SOCKS5 节点）`
+                                    : ''}
+                                </span>
+                              </div>
+                              {ptSitesConfig.subscription.nodes.length > 0 && (
+                                <div class="max-h-40 overflow-y-auto space-y-1 pr-0.5">
+                                  {ptSitesConfig.subscription.nodes.map((node) => (
+                                    <div
+                                      key={node.id}
+                                      class="px-2 py-1 rounded-lg border flex items-center justify-between gap-2 text-[10px]"
+                                      style={{
+                                        background: 'var(--bg-card)',
+                                        borderColor: 'var(--border-subtle)',
+                                      }}
+                                    >
+                                      <div class="flex items-center gap-1.5 min-w-0">
+                                        <span class="truncate font-medium">{node.name}</span>
+                                        <code
+                                          class="text-[9px] font-mono px-1 rounded shrink-0"
+                                          style={{
+                                            background: 'var(--bg-app)',
+                                            color: 'var(--text-muted)',
+                                          }}
+                                        >
+                                          {node.scheme}
+                                        </code>
+                                      </div>
+                                      <span
+                                        class="font-mono shrink-0"
+                                        style={{
+                                          color: node.last_tested_at
+                                            ? latencyColor(node.latency_ms)
+                                            : 'var(--text-muted)',
+                                        }}
+                                        title={node.last_error || undefined}
+                                      >
+                                        {node.latency_ms !== null
+                                          ? `${node.latency_ms} ms`
+                                          : node.last_tested_at
+                                            ? '不可用'
+                                            : '未测速'}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {isPtSites && (ptSitesConfig?.sites.length ?? 0) > 0 && (
                         <div class="space-y-1.5">
                           {ptSitesConfig!.sites.map((site) => (
@@ -2035,6 +2297,15 @@ export function AppCenterModal() {
                                 style={{ color: 'var(--text-muted)' }}
                               >
                                 {site.id} · {site.origin}
+                                {site.proxy_node_name
+                                  ? ` · 代理: ${site.proxy_node_name}${
+                                      site.proxy_node_latency_ms !== null
+                                        ? ` (${site.proxy_node_latency_ms} ms)`
+                                        : ''
+                                    }`
+                                  : site.proxy_url
+                                    ? ' · 自定义代理'
+                                    : ''}
                               </div>
                               {site.last_error && (
                                 <div
@@ -2176,22 +2447,78 @@ export function AppCenterModal() {
                             </div>
                           </div>
 
-                          <div class="space-y-1">
-                            <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
-                              代理地址（可选，Cloudflare 站点直连超时可填 http:// 或 socks5h://）
-                            </label>
-                            <input
-                              type="text"
-                              value={ptProxyUrl}
-                              onInput={(e) => setPtProxyUrl((e.target as HTMLInputElement).value)}
-                              placeholder="http://192.168.1.2:7890 或 socks5h://127.0.0.1:7891（留空直连）"
-                              class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                          <div class="space-y-1.5">
+                            <div class="flex items-center justify-between gap-2">
+                              <label class="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                                代理模式（Cloudflare 站点可从 Clash 订阅选择节点）
+                              </label>
+                              {(ptSitesConfig?.subscription?.nodes.length ?? 0) > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={busyKey === 'pt_sub:test'}
+                                  onClick={() => void onTestPtSubscription()}
+                                  class="text-[10px] underline cursor-pointer disabled:opacity-50"
+                                  style={{ color: 'var(--accent)' }}
+                                >
+                                  {busyKey === 'pt_sub:test' ? '测速中...' : '刷新节点延时'}
+                                </button>
+                              )}
+                            </div>
+                            <select
+                              value={
+                                ptProxyMode === 'node'
+                                  ? `node:${ptProxyNodeId}`
+                                  : ptProxyMode === 'custom'
+                                    ? '__custom__'
+                                    : '__direct__'
+                              }
+                              onChange={(e) => {
+                                const val = (e.target as HTMLSelectElement).value;
+                                if (val === '__direct__') {
+                                  setPtProxyMode('direct');
+                                  setPtProxyNodeId('');
+                                } else if (val === '__custom__') {
+                                  setPtProxyMode('custom');
+                                  setPtProxyNodeId('');
+                                } else if (val.startsWith('node:')) {
+                                  setPtProxyMode('node');
+                                  setPtProxyNodeId(val.slice(5));
+                                }
+                              }}
+                              class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px]"
                               style={{
                                 background: 'var(--bg-input)',
                                 borderColor: 'var(--border-strong)',
                                 color: 'var(--text-primary)',
                               }}
-                            />
+                            >
+                              <option value="__direct__">直连（不使用代理）</option>
+                              {(ptSitesConfig?.subscription?.nodes ?? []).map((node) => (
+                                <option key={node.id} value={`node:${node.id}`}>
+                                  {node.name} · {node.scheme.toUpperCase()} ·{' '}
+                                  {node.latency_ms !== null
+                                    ? `${node.latency_ms} ms`
+                                    : node.last_tested_at
+                                      ? '不可用/超时'
+                                      : '未测速'}
+                                </option>
+                              ))}
+                              <option value="__custom__">手动填写自定义代理地址...</option>
+                            </select>
+                            {ptProxyMode === 'custom' && (
+                              <input
+                                type="text"
+                                value={ptProxyUrl}
+                                onInput={(e) => setPtProxyUrl((e.target as HTMLInputElement).value)}
+                                placeholder="https://user:pass@host:443 或 socks5h://127.0.0.1:7897"
+                                class="w-full px-2.5 py-1.5 rounded-lg border outline-none text-[11px] font-mono"
+                                style={{
+                                  background: 'var(--bg-input)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)',
+                                }}
+                              />
+                            )}
                           </div>
 
                           <div class="space-y-1">

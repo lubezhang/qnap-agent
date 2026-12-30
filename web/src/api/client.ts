@@ -498,6 +498,7 @@ export const api = {
     expected_account_id?: string;
     user_agent?: string;
     proxy_url?: string;
+    proxy_node_id?: string;
     enabled?: boolean;
     allow_export?: boolean;
     auto_grant_primary?: boolean;
@@ -523,6 +524,32 @@ export const api = {
         method: 'DELETE',
       },
     ),
+  putPtSubscription: (input: { subscription_url: string; test_latency?: boolean }) =>
+    request<{ overview: AppCenterOverview; sync_error?: string | null }>(
+      '/api/app-center/pt-sites/subscription',
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    ),
+  syncPtSubscription: () =>
+    request<{ overview: AppCenterOverview; sync_error?: string | null }>(
+      '/api/app-center/pt-sites/subscription/sync',
+      {
+        method: 'POST',
+      },
+    ),
+  testPtSubscription: () =>
+    request<{ overview: AppCenterOverview; reachable: number; total: number }>(
+      '/api/app-center/pt-sites/subscription/test',
+      {
+        method: 'POST',
+      },
+    ),
+  deletePtSubscription: () =>
+    request<AppCenterOverview>('/api/app-center/pt-sites/subscription', {
+      method: 'DELETE',
+    }),
   putComposioConfig: (input: {
     api_key?: string;
     base_url?: string;

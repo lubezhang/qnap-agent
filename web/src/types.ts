@@ -431,6 +431,28 @@ export interface PtSiteRules {
   search_table?: string;
 }
 
+export interface PtProxyNodeRecord {
+  id: string;
+  name: string;
+  scheme: 'https' | 'http' | 'socks5h' | string;
+  server: string;
+  port: number;
+  has_auth: boolean;
+  latency_ms: number | null;
+  last_error: string | null;
+  last_tested_at: string | null;
+}
+
+export interface PtProxySubscriptionRecord {
+  configured: boolean;
+  source_host: string | null;
+  total_in_feed: number;
+  skipped_unsupported: number;
+  last_synced_at: string | null;
+  last_error: string | null;
+  nodes: PtProxyNodeRecord[];
+}
+
 export interface PtSiteView {
   id: string;
   name: string;
@@ -439,6 +461,9 @@ export interface PtSiteView {
   expected_account_id: string | null;
   user_agent: string | null;
   proxy_url: string | null;
+  proxy_node_id: string | null;
+  proxy_node_name: string | null;
+  proxy_node_latency_ms: number | null;
   rules: PtSiteRules;
   enabled: boolean;
   allow_export: boolean;
@@ -455,6 +480,7 @@ export interface PtSitesConfigView {
   site_count: number;
   connected_count: number;
   sites: PtSiteView[];
+  subscription: PtProxySubscriptionRecord;
 }
 
 export interface AppCenterOverview {
