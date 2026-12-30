@@ -576,7 +576,27 @@ async fn pt_sites_mcp_full_flow() {
     assert_eq!(v["info_hash"].as_str().unwrap().len(), 40);
     assert_eq!(v["tracker_hosts"][0], "tracker.pthome.mock");
     assert_eq!(v["files"][0]["path"], "Oppenheimer.2023.4K.MKV.ts");
+    let torrent_ref = v["torrent_ref"].as_str().expect("should return torrent_ref");
+    assert!(torrent_ref.starts_with("pt-export://"));
+    // PT sites MCP must NOT touch Transmission
     assert!(received_metainfo.lock().unwrap().is_none());
+
+    // Independent Transmission MCP tool consumes torrent_ref cleanly without passkey exposure
+    let tr_out = state
+        .tools
+        .get("transmission_add")
+        .unwrap()
+        .execute(
+            &ctx,
+            json!({
+                "torrent_ref": torrent_ref,
+                "paused": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!tr_out.content.contains(MOCK_PASSKEY_IN_TORRENT));
+    assert!(received_metainfo.lock().unwrap().is_some());
 
     // 5. Delete PT site and verify cleanup
     let (st, del_val) = send_json(

@@ -6,7 +6,8 @@ use dashmap::DashMap;
 use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::header::{
-    ACCEPT, AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, LOCATION, RETRY_AFTER, USER_AGENT,
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, LOCATION, RETRY_AFTER,
+    USER_AGENT,
 };
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ use url::Url;
 
 pub const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TORRENT_BYTES: usize = 5 * 1024 * 1024;
+const STAGED_TORRENT_TTL_SECS: u64 = 30 * 60;
+const STAGED_TORRENT_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MIN_REQUEST_INTERVAL_MS: u64 = 800;
 
@@ -595,13 +598,104 @@ pub fn safe_site_text(input: &str, cookie: &str, max_chars: usize) -> (String, b
 }
 
 // ---------------------------------------------------------------------------
+// In-memory staged torrent cache (zero passkey leak across Bot handoff)
+// ---------------------------------------------------------------------------
+
+struct StagedTorrentEntry {
+    bytes: Vec<u8>,
+    created_at: Instant,
+    expires_at: Instant,
+}
+
+fn staged_torrents_map() -> &'static DashMap<String, StagedTorrentEntry> {
+    static MAP: OnceLock<DashMap<String, StagedTorrentEntry>> = OnceLock::new();
+    MAP.get_or_init(DashMap::new)
+}
+
+fn prune_staged_torrents(needed_bytes: usize) {
+    let map = staged_torrents_map();
+    let now = Instant::now();
+    map.retain(|_, v| v.expires_at > now);
+
+    let mut total: usize = map.iter().map(|e| e.value().bytes.len()).sum();
+    if total + needed_bytes <= STAGED_TORRENT_MAX_TOTAL_BYTES {
+        return;
+    }
+    let mut keys_by_age: Vec<(String, Instant, usize)> = map
+        .iter()
+        .map(|e| (e.key().clone(), e.value().created_at, e.value().bytes.len()))
+        .collect();
+    keys_by_age.sort_by_key(|(_, created, _)| *created);
+    for (k, _, sz) in keys_by_age {
+        if total + needed_bytes <= STAGED_TORRENT_MAX_TOTAL_BYTES {
+            break;
+        }
+        if map.remove(&k).is_some() {
+            total = total.saturating_sub(sz);
+        }
+    }
+}
+
+/// Stages validated `.torrent` bytes in memory and returns `(torrent_ref, expires_at_rfc3339)`.
+pub fn store_staged_torrent(bytes: Vec<u8>) -> (String, String) {
+    prune_staged_torrents(bytes.len());
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Instant::now();
+    let expires_instant = now + Duration::from_secs(STAGED_TORRENT_TTL_SECS);
+    let expires_at = (Utc::now() + chrono::Duration::seconds(STAGED_TORRENT_TTL_SECS as i64)).to_rfc3339();
+    staged_torrents_map().insert(
+        id.clone(),
+        StagedTorrentEntry {
+            bytes,
+            created_at: now,
+            expires_at: expires_instant,
+        },
+    );
+    (format!("pt-export://{id}"), expires_at)
+}
+
+/// Reads staged `.torrent` bytes by `pt-export://<id>` reference for trusted backend consumers.
+pub fn read_staged_torrent(torrent_ref: &str) -> Result<Vec<u8>> {
+    let trimmed = torrent_ref.trim();
+    let id = trimmed
+        .strip_prefix("pt-export://")
+        .ok_or_else(|| anyhow!("无效的 torrent_ref 格式，应以 pt-export:// 开头"))?;
+    let map = staged_torrents_map();
+    let now = Instant::now();
+    if let Some(entry) = map.get(id) {
+        if entry.expires_at > now {
+            return Ok(entry.bytes.clone());
+        }
+        drop(entry);
+        map.remove(id);
+        bail!("种子暂存引用 {trimmed} 已过期（有效期 30 分钟），请重新获取种子信息");
+    }
+    bail!("未找到种子暂存引用 {trimmed}（可能已过期或服务已重启），请重新调用 pt_sites_torrent_info 获取")
+}
+
+// ---------------------------------------------------------------------------
 // HTTP fetching with origin pinning and byte-cap protection
 // ---------------------------------------------------------------------------
+
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut chain = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    for _ in 0..8 {
+        let Some(e) = cur else { break };
+        let s = e.to_string();
+        if chain.last().is_none_or(|prev| prev != &s) {
+            chain.push(s);
+        }
+        cur = e.source();
+    }
+    chain.join(" -> ")
+}
 
 fn build_http_client(timeout_secs: u64, proxy_url: Option<&str>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(timeout_secs))
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none());
     if let Some(proxy_str) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         crate::updater::validate_proxy_url(proxy_str)?;
@@ -619,6 +713,27 @@ async fn fetch_site_bytes(
     max_bytes: usize,
     max_redirects: usize,
     timeout_secs: u64,
+) -> Result<Vec<u8>> {
+    fetch_site_bytes_inner(
+        site,
+        cookie,
+        path_and_query,
+        max_bytes,
+        max_redirects,
+        timeout_secs,
+        false,
+    )
+    .await
+}
+
+async fn fetch_site_bytes_inner(
+    site: &PtSiteRecord,
+    cookie: &str,
+    path_and_query: &str,
+    max_bytes: usize,
+    max_redirects: usize,
+    timeout_secs: u64,
+    force_identity: bool,
 ) -> Result<Vec<u8>> {
     let origin = normalize_origin(&site.origin)?;
     let origin_url = Url::parse(&origin)?;
@@ -638,6 +753,9 @@ async fn fetch_site_bytes(
         .unwrap_or(DEFAULT_USER_AGENT);
 
     wait_rate_limit(&origin).await;
+
+    let mut use_identity = force_identity;
+    let mut retried_stream = false;
 
     for hop in 0..=max_redirects {
         let mut headers = HeaderMap::new();
@@ -665,6 +783,9 @@ async fn fetch_site_bytes(
             USER_AGENT,
             HeaderValue::from_str(ua).unwrap_or_else(|_| HeaderValue::from_static(DEFAULT_USER_AGENT)),
         );
+        if use_identity {
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        }
 
         let resp = client
             .get(current.clone())
@@ -672,16 +793,6 @@ async fn fetch_site_bytes(
             .send()
             .await
             .map_err(|err| {
-                let mut chain = Vec::new();
-                let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&err);
-                for _ in 0..8 {
-                    let Some(e) = cur else { break };
-                    let s = e.to_string();
-                    if chain.last().is_none_or(|prev| prev != &s) {
-                        chain.push(s);
-                    }
-                    cur = e.source();
-                }
                 let mode = if site
                     .proxy_url
                     .as_deref()
@@ -691,7 +802,7 @@ async fn fetch_site_bytes(
                 } else {
                     "直连"
                 };
-                anyhow!("连接 PT 站点失败 ({} / {mode}): {}", site.id, chain.join(" -> "))
+                anyhow!("连接 PT 站点失败 ({} / {mode}): {}", site.id, format_error_chain(&err))
             })?;
 
         let status = resp.status().as_u16();
@@ -760,12 +871,29 @@ async fn fetch_site_bytes(
 
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<reqwest::Error> = None;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("读取站点响应流失败")?;
-            if buf.len() + chunk.len() > max_bytes {
-                bail!("站点响应体积超过安全上限（{} bytes）", max_bytes);
+            match chunk {
+                Ok(c) => {
+                    if buf.len() + c.len() > max_bytes {
+                        bail!("站点响应体积超过安全上限（{} bytes）", max_bytes);
+                    }
+                    buf.extend_from_slice(&c);
+                }
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
             }
-            buf.extend_from_slice(&chunk);
+        }
+        if let Some(err) = stream_err {
+            if !retried_stream && !use_identity {
+                // Retry once with uncompressed identity encoding (fixes Cloudflare/proxy chunked gzip/brotli EOF)
+                retried_stream = true;
+                use_identity = true;
+                continue;
+            }
+            bail!("读取站点响应流失败 ({}): {}", site.id, format_error_chain(&err));
         }
         return Ok(buf);
     }
@@ -2543,7 +2671,7 @@ pub async fn download_torrent_bytes(
         } else {
             format!("/torrents/download/{torrent_id}")
         };
-        let bytes = fetch_site_bytes(site, cookie, &download_path, MAX_TORRENT_BYTES, 2, 25).await?;
+        let bytes = fetch_site_bytes_inner(site, cookie, &download_path, MAX_TORRENT_BYTES, 2, 25, true).await?;
         let meta = parse_torrent_metainfo(&bytes)
             .context("UNIT3D 站点返回的响应不是有效的 BitTorrent v1 种子文件")?;
         return Ok((bytes, meta));
@@ -2554,7 +2682,7 @@ pub async fn download_torrent_bytes(
         bail!("站点 {} 的 Profile 不支持种子导出", site.id);
     }
     let path = format!("{}?id={}", profile.routes.download, torrent_id);
-    let bytes = fetch_site_bytes(site, cookie, &path, MAX_TORRENT_BYTES, 0, 25).await?;
+    let bytes = fetch_site_bytes_inner(site, cookie, &path, MAX_TORRENT_BYTES, 0, 25, true).await?;
     let meta = parse_torrent_metainfo(&bytes)
         .context("站点返回的响应不是有效的 BitTorrent v1 种子文件")?;
     Ok((bytes, meta))

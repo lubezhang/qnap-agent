@@ -861,11 +861,12 @@ impl Tool for TransmissionAddTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "transmission_add".into(),
-            description: "向 Transmission 添加新 PT/BT 种子：支持磁力链/HTTP 种子链接（magnet_or_url）、Base64 种子内容（metainfo_base64）或 NAS 白名单内的本地 .torrent 文件路径（torrent_file_path）。可指定下载目录、是否暂停添加、标签与优先级。".into(),
+            description: "向 Transmission 添加新 PT/BT 种子：支持 PT 站点工具产出的安全种子引用（torrent_ref，如 pt-export://...）、磁力链/HTTP 种子链接（magnet_or_url）、Base64 种子内容（metainfo_base64）或 NAS 白名单内的本地 .torrent 文件路径（torrent_file_path）。可指定下载目录、是否暂停添加、标签与优先级。".into(),
             risk: ToolRisk::ReversibleWrite,
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "torrent_ref": { "type": "string", "description": "由 PT 站点 MCP (pt_sites_torrent_info) 产出的安全暂存引用（pt-export://...），经后端可信通道读取，不暴露 passkey" },
                     "magnet_or_url": { "type": "string", "description": "磁力链接或 .torrent HTTP/HTTPS URL" },
                     "metainfo_base64": { "type": "string", "description": "Base64 编码的 .torrent 文件内容" },
                     "torrent_file_path": { "type": "string", "description": "NAS 本地 .torrent 绝对路径（须在白名单目录内）" },
@@ -891,7 +892,16 @@ impl Tool for TransmissionAddTool {
         let conn = load_connection(ctx)?;
         let mut rpc_args = Map::new();
 
-        if let Some(local_path) = args
+        if let Some(tref) = args
+            .get("torrent_ref")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let bytes = crate::integrations::pt_sites::read_staged_torrent(tref)?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            rpc_args.insert("metainfo".into(), Value::String(b64));
+        } else if let Some(local_path) = args
             .get("torrent_file_path")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -915,7 +925,7 @@ impl Tool for TransmissionAddTool {
         {
             rpc_args.insert("filename".into(), Value::String(link.to_string()));
         } else {
-            bail!("请提供 magnet_or_url、metainfo_base64 或 torrent_file_path 之一");
+            bail!("请提供 torrent_ref、magnet_or_url、metainfo_base64 或 torrent_file_path 之一");
         }
 
         if let Some(dir) = args

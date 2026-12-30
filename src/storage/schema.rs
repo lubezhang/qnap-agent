@@ -319,6 +319,45 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 6 {
+        // Schema v6: Migrate legacy pt_sites_export_to_transmission -> pt_sites_torrent_info
+        // and grant pt_sites_torrent_info to any bot already authorized for pt_sites_search.
+        let now = Utc::now().to_rfc3339();
+        let mut stmt = conn.prepare("SELECT id, allowed_tools_json FROM bots")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (bot_id, tools_json) in rows {
+            if let Ok(mut tools) = serde_json::from_str::<Vec<String>>(&tools_json) {
+                let had_legacy = tools.iter().any(|t| t == "pt_sites_export_to_transmission");
+                let has_pt_search = tools.iter().any(|t| t == "pt_sites_search");
+                let mut changed = false;
+                if had_legacy {
+                    tools.retain(|t| t != "pt_sites_export_to_transmission");
+                    changed = true;
+                }
+                if (had_legacy || has_pt_search)
+                    && !tools.iter().any(|t| t == "pt_sites_torrent_info")
+                {
+                    tools.push("pt_sites_torrent_info".into());
+                    changed = true;
+                }
+                if changed {
+                    let updated = serde_json::to_string(&tools)?;
+                    conn.execute(
+                        "UPDATE bots SET allowed_tools_json = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![updated, now, bot_id],
+                    )?;
+                }
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
+            params![now],
+        )?;
+    }
+
     seed_defaults(conn)?;
 
     Ok(())

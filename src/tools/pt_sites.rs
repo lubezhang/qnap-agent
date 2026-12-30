@@ -544,7 +544,7 @@ impl Tool for PtSitesTorrentInfoTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "pt_sites_torrent_info".into(),
-            description: "从已开启种子元数据权限的 PT 站点只读拉取并校验 .torrent 文件，提取安全的种子元数据（名称、info_hash、SHA256、体积、分块大小、private 标记、Tracker 域名及可选文件列表）；绝不触发下载，也绝不暴露 passkey 或种子二进制。".into(),
+            description: "从已开启种子元数据权限的 PT 站点只读拉取并校验 .torrent 文件，提取安全的种子元数据（名称、info_hash、SHA256、体积、分块大小、private 标记、Tracker 域名及可选文件列表），并将种子安全暂存于后端内存返回不透明句柄 torrent_ref（pt-export://...，有效期 30 分钟，可供下载器 Bot 消费）；本工具绝不触发下载，也绝不暴露 passkey 或种子二进制。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -575,11 +575,14 @@ impl Tool for PtSitesTorrentInfoTool {
         let include_files = args["include_files"].as_bool().unwrap_or(false);
 
         let (site, cookie) = require_enabled_site(ctx, site_id)?;
-        let (_bytes, meta) = pt_sites::download_torrent_bytes(&site, &cookie, &torrent_id).await?;
+        let (bytes, meta) = pt_sites::download_torrent_bytes(&site, &cookie, &torrent_id).await?;
+        let (torrent_ref, expires_at) = pt_sites::store_staged_torrent(bytes);
 
         let mut payload = json!({
             "site_id": site.id,
             "torrent_id": torrent_id,
+            "torrent_ref": torrent_ref,
+            "expires_at": expires_at,
             "name": meta.name,
             "info_hash": meta.info_hash,
             "content_sha256": meta.content_sha256,
