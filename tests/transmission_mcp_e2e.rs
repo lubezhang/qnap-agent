@@ -401,6 +401,8 @@ async fn transmission_mcp_end_to_end() {
         thread_id: "t-tr".into(),
         assignment_id: "a-tr".into(),
         authority: Authority::Owner,
+        delegation_chain: vec!["xiaozhi".into()],
+        coordinator: None,
     };
 
     // (1) transmission_overview

@@ -23,6 +23,7 @@ pub const DEFAULT_BOT_TOOLS: &[&str] = &[
     "session_search",
     "ask_user",
     "list_bots",
+    "coordinate_bots",
 ];
 
 #[derive(Debug, Error)]

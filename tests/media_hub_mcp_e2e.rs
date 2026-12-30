@@ -386,6 +386,8 @@ async fn media_hub_mcp_connect_tools_and_disconnect() {
         thread_id: "thread-main-xiaozhi".into(),
         assignment_id: "assign-1".into(),
         authority: Authority::Owner,
+        delegation_chain: vec!["xiaozhi".into()],
+        coordinator: None,
     };
 
     let out = state

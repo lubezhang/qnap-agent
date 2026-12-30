@@ -358,6 +358,39 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 7 {
+        // Schema v7: Grant `coordinate_bots` (and `list_bots`) to all existing visible bots
+        // so cross-bot delegation works out of the box after upgrade.
+        let now = Utc::now().to_rfc3339();
+        let mut stmt = conn.prepare("SELECT id, allowed_tools_json FROM bots WHERE hidden = 0")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (bot_id, tools_json) in rows {
+            if let Ok(mut tools) = serde_json::from_str::<Vec<String>>(&tools_json) {
+                let mut changed = false;
+                for needed in ["list_bots", "coordinate_bots"] {
+                    if !tools.iter().any(|t| t == needed) {
+                        tools.push(needed.into());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let updated = serde_json::to_string(&tools)?;
+                    conn.execute(
+                        "UPDATE bots SET allowed_tools_json = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![updated, now, bot_id],
+                    )?;
+                }
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+            params![now],
+        )?;
+    }
+
     seed_defaults(conn)?;
 
     Ok(())
@@ -393,7 +426,7 @@ fn seed_defaults(conn: &Connection) -> Result<()> {
             "🤖",
             "#14B89A",
             "通用主助手与协作协调官，擅长日常问答、任务规划、创建自定义机器人与长期记忆管理。",
-            r#"["list_bots","create_bot","memory_update","session_search","ask_user","nas_health","qpkg_inspect","fs_list_search","fs_read_preview","fs_organize_move","fs_dedup_scan","fs_delete"]"#,
+            r#"["list_bots","coordinate_bots","create_bot","memory_update","session_search","ask_user","nas_health","qpkg_inspect","fs_list_search","fs_read_preview","fs_organize_move","fs_dedup_scan","fs_delete"]"#,
             r#"[]"#,
             r#"[]"#,
             now,

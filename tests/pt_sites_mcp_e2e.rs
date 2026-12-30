@@ -439,6 +439,8 @@ async fn pt_sites_mcp_full_flow() {
         thread_id: "t-pt".into(),
         assignment_id: "a-pt".into(),
         authority: Authority::Owner,
+        delegation_chain: vec!["xiaozhi".into()],
+        coordinator: None,
     };
 
     // pt_sites_list
@@ -929,6 +931,8 @@ async fn pt_sites_unit3d_and_tbdev_profiles_e2e() {
         thread_id: "t-pt2".into(),
         assignment_id: "a-pt2".into(),
         authority: Authority::Owner,
+        delegation_chain: vec!["xiaozhi".into()],
+        coordinator: None,
     };
 
     // Parallel search across UNIT3D + TBDev

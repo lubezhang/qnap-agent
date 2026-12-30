@@ -552,6 +552,8 @@ mod tests {
             thread_id: "t1".into(),
             assignment_id: "a1".into(),
             authority: Authority::Owner,
+            delegation_chain: vec!["b1".into()],
+            coordinator: None,
         };
         (dir, ctx)
     }

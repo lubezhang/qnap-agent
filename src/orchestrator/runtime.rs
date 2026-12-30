@@ -25,20 +25,43 @@ use crate::orchestrator::router::{
 };
 use crate::orchestrator::undo::UndoManager;
 use crate::storage::{Storage, core_repo, messages_repo};
-use crate::tools::{ToolContext, ToolRegistry};
+use crate::tools::{
+    BotCoordinator, CoordinateBotOutcome, CoordinateRequest, CoordinateResult, ToolContext,
+    ToolRegistry,
+};
 use anyhow::{Result, bail};
+use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
 pub const MAX_CONCURRENT_TURNS: usize = 3;
+pub const MAX_DELEGATION_DEPTH: usize = 2;
 pub const MAX_STEPS: usize = 15;
 pub const NO_PROGRESS_STRIKES: usize = 2;
 pub const SAME_ERROR_STRIKES: usize = 3;
+
+#[derive(Debug, Clone)]
+struct BotTurnOutcome {
+    assignment_id: String,
+    status: AssignmentStatus,
+    reply_text: String,
+    error: Option<String>,
+}
+
+struct RuntimeBotCoordinator(Arc<RuntimeEngine>);
+
+#[async_trait]
+impl BotCoordinator for RuntimeBotCoordinator {
+    async fn coordinate(&self, req: CoordinateRequest) -> Result<CoordinateResult> {
+        self.0.coordinate_bots_internal(req).await
+    }
+}
 
 #[derive(Debug)]
 pub enum SubmitError {
@@ -865,8 +888,31 @@ impl RuntimeEngine {
         authority: Authority,
         active: Arc<ActiveThreadHandle>,
     ) {
+        let chain = vec![bot_id.clone()];
+        let _ = self
+            .execute_bot_turn_inner(thread, bot_id, prompt, authority, active, chain, true, None)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_bot_turn_inner(
+        self: &Arc<Self>,
+        thread: Thread,
+        bot_id: String,
+        prompt: String,
+        authority: Authority,
+        active: Arc<ActiveThreadHandle>,
+        delegation_chain: Vec<String>,
+        acquire_slot: bool,
+        delegation_envelope: Option<String>,
+    ) -> BotTurnOutcome {
         let Ok(Some(bot)) = self.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) else {
-            return;
+            return BotTurnOutcome {
+                assignment_id: String::new(),
+                status: AssignmentStatus::Failed,
+                reply_text: String::new(),
+                error: Some(format!("未找到目标角色: {bot_id}")),
+            };
         };
         let approval_mode = thread.approval_override.unwrap_or(bot.approval_mode);
         let assignment_id = Uuid::now_v7().to_string();
@@ -884,23 +930,39 @@ impl RuntimeEngine {
             updated_at: now,
         };
 
-        let _permit = match self.slots.try_acquire() {
-            Ok(permit) => permit,
-            Err(_) => {
-                // Concurrency slots are full: publish explicit `queued` status while waiting
-                self.save_and_emit_assignment(&assignment);
-                match self.slots.acquire().await {
-                    Ok(permit) => permit,
-                    Err(_) => return,
+        let _permit = if acquire_slot {
+            match self.slots.try_acquire() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    // Concurrency slots are full: publish explicit `queued` status while waiting
+                    self.save_and_emit_assignment(&assignment);
+                    match self.slots.acquire().await {
+                        Ok(permit) => Some(permit),
+                        Err(_) => {
+                            return BotTurnOutcome {
+                                assignment_id,
+                                status: AssignmentStatus::Cancelled,
+                                reply_text: String::new(),
+                                error: Some("运行时槽位已关闭".into()),
+                            };
+                        }
+                    }
                 }
             }
+        } else {
+            None
         };
 
         if active.cancelled.load(Ordering::Acquire) {
             assignment.status = AssignmentStatus::Cancelled;
             assignment.updated_at = Utc::now();
             self.save_and_emit_assignment(&assignment);
-            return;
+            return BotTurnOutcome {
+                assignment_id,
+                status: AssignmentStatus::Cancelled,
+                reply_text: String::new(),
+                error: Some("本轮已被中断取消".into()),
+            };
         }
 
         assignment.status = AssignmentStatus::Running;
@@ -921,7 +983,12 @@ impl RuntimeEngine {
             Err(e) => {
                 let err_msg = e.to_string();
                 self.finish_with_error(&thread, &bot, &mut assignment, &err_msg);
-                return;
+                return BotTurnOutcome {
+                    assignment_id,
+                    status: AssignmentStatus::Failed,
+                    reply_text: String::new(),
+                    error: Some(err_msg),
+                };
             }
         };
 
@@ -976,7 +1043,16 @@ impl RuntimeEngine {
                 _ => {}
             }
         }
-        if llm_messages.is_empty() {
+        if let Some(envelope) = delegation_envelope {
+            llm_messages.push(LlmMessage {
+                role: LlmRole::User,
+                content: envelope,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            });
+        } else if llm_messages.is_empty() {
             llm_messages.push(LlmMessage {
                 role: LlmRole::User,
                 content: prompt.clone(),
@@ -1006,7 +1082,12 @@ impl RuntimeEngine {
                     Some(bot.id.clone()),
                     json!({ "assignment_id": assignment.id, "cancelled": true }),
                 );
-                return;
+                return BotTurnOutcome {
+                    assignment_id: assignment.id,
+                    status: AssignmentStatus::Cancelled,
+                    reply_text: final_assistant_text,
+                    error: Some("本轮已被中断取消".into()),
+                };
             }
 
             assignment.evidence.steps = step + 1;
@@ -1077,18 +1158,35 @@ impl RuntimeEngine {
             match stream_task.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    self.finish_with_error(&thread, &bot, &mut assignment, &e.to_string());
-                    return;
+                    let err_str = e.to_string();
+                    self.finish_with_error(&thread, &bot, &mut assignment, &err_str);
+                    return BotTurnOutcome {
+                        assignment_id: assignment.id,
+                        status: AssignmentStatus::Failed,
+                        reply_text: final_assistant_text,
+                        error: Some(err_str),
+                    };
                 }
                 Err(_) => {
                     if active.cancelled.load(Ordering::Acquire) {
                         assignment.status = AssignmentStatus::Cancelled;
                         assignment.updated_at = Utc::now();
                         self.save_and_emit_assignment(&assignment);
-                        return;
+                        return BotTurnOutcome {
+                            assignment_id: assignment.id,
+                            status: AssignmentStatus::Cancelled,
+                            reply_text: final_assistant_text,
+                            error: Some("本轮已被中断取消".into()),
+                        };
                     }
-                    self.finish_with_error(&thread, &bot, &mut assignment, "模型流式任务异常中止");
-                    return;
+                    let err_str = "模型流式任务异常中止".to_string();
+                    self.finish_with_error(&thread, &bot, &mut assignment, &err_str);
+                    return BotTurnOutcome {
+                        assignment_id: assignment.id,
+                        status: AssignmentStatus::Failed,
+                        reply_text: final_assistant_text,
+                        error: Some(err_str),
+                    };
                 }
             }
 
@@ -1132,6 +1230,8 @@ impl RuntimeEngine {
                     thread_id: thread.id.clone(),
                     assignment_id: assignment.id.clone(),
                     authority,
+                    delegation_chain: delegation_chain.clone(),
+                    coordinator: Some(Arc::new(RuntimeBotCoordinator(Arc::clone(self)))),
                 };
 
                 match self
@@ -1243,6 +1343,321 @@ impl RuntimeEngine {
                 "message": msg,
             }),
         );
+
+        BotTurnOutcome {
+            assignment_id: assignment.id,
+            status: AssignmentStatus::Completed,
+            reply_text: redacted_content,
+            error: None,
+        }
+    }
+
+    async fn coordinate_bots_internal(
+        self: &Arc<Self>,
+        req: CoordinateRequest,
+    ) -> Result<CoordinateResult> {
+        // 1. Depth guard (prevent unbounded delegation chains)
+        let current_depth = req.delegation_chain.len().saturating_sub(1);
+        if current_depth >= MAX_DELEGATION_DEPTH {
+            bail!(
+                "已达到跨 Bot 委派最大深度（{MAX_DELEGATION_DEPTH} 层），请直接完成当前职责并向发起方汇报结果"
+            );
+        }
+
+        // 2. Resolve target bot references (exact id -> case-insensitive name -> unique id prefix >= 6 chars)
+        let all_bots = self.storage.with_core_read(core_repo::list_bots)?;
+        let visible_bots: Vec<BotProfile> = all_bots.into_iter().filter(|b| !b.hidden).collect();
+        let mut resolved_targets: Vec<BotProfile> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        for raw in &req.target_refs {
+            let needle = raw.trim().trim_start_matches('@').trim();
+            if needle.is_empty() {
+                continue;
+            }
+            let needle_lower = needle.to_lowercase();
+            let exact_id = visible_bots.iter().find(|b| b.id.eq_ignore_ascii_case(needle));
+            let exact_name = visible_bots
+                .iter()
+                .find(|b| b.name.to_lowercase() == needle_lower);
+            let prefix_matches: Vec<&BotProfile> = if needle.len() >= 6 {
+                visible_bots
+                    .iter()
+                    .filter(|b| b.id.to_lowercase().starts_with(&needle_lower))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let target = if let Some(b) = exact_id.or(exact_name) {
+                b.clone()
+            } else if prefix_matches.len() == 1 {
+                prefix_matches[0].clone()
+            } else if prefix_matches.len() > 1 {
+                bail!("目标 Bot `{raw}` 匹配到多个候选，请先调用 list_bots 确认准确名称或完整 ID");
+            } else {
+                let avail: Vec<String> = visible_bots
+                    .iter()
+                    .filter(|b| b.id != req.caller_bot_id)
+                    .map(|b| format!("{} (`{}`)", b.name, b.id))
+                    .collect();
+                bail!(
+                    "未找到目标队友 Bot `{raw}`。当前可用队友：{}",
+                    if avail.is_empty() {
+                        "无".to_string()
+                    } else {
+                        avail.join("、")
+                    }
+                );
+            };
+
+            // 3. Anti-cycle / ancestor guard (never assign back to self, requester, or ancestors)
+            if target.id == req.caller_bot_id {
+                bail!("禁止将任务委派给自己（{}），请直接执行或委派给其他队友", target.name);
+            }
+            if req.delegation_chain.iter().any(|anc| anc == &target.id) {
+                bail!(
+                    "禁止反向委派给发起方或祖先 Bot `{}`（防循环死锁）；请直接结束本轮向其汇报结果",
+                    target.name
+                );
+            }
+
+            if seen_ids.insert(target.id.clone()) {
+                resolved_targets.push(target);
+            }
+        }
+
+        if resolved_targets.is_empty() {
+            bail!("未解析到任何有效的目标队友 Bot");
+        }
+
+        let thread = self
+            .storage
+            .with_core_read(|c| core_repo::get_thread(c, &req.thread_id))?
+            .ok_or_else(|| anyhow::anyhow!("未找到当前会话线程: {}", req.thread_id))?;
+
+        // 4. Effective authority: consult or InfoOnly caller MUST downgrade target to InfoOnly
+        let effective_authority = if req.consult || !req.caller_authority.allows_mutation() {
+            Authority::InfoOnly
+        } else {
+            Authority::Owner
+        };
+
+        // 5. Persist & broadcast visible handoff activity chip (OpenMausBot "Sent to @Bot" UX)
+        let target_names: Vec<String> = resolved_targets
+            .iter()
+            .map(|b| format!("@{}", b.name))
+            .collect();
+        let chip_text = match req.reason.as_deref() {
+            Some(r) => format!(
+                "已委派给 {}：{}",
+                target_names.join("、"),
+                self.vault.redact_text(r)
+            ),
+            None => format!("已委派给 {}", target_names.join("、")),
+        };
+        let handoff_activity = MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            thread_id: thread.id.clone(),
+            role: MessageRole::Activity,
+            bot_id: Some(req.caller_bot_id.clone()),
+            content: chip_text,
+            reasoning: None,
+            metadata: json!({
+                "tool": "coordinate_bots",
+                "ok": true,
+                "handoff": {
+                    "from_bot_id": req.caller_bot_id,
+                    "from_bot_name": req.caller_bot_name,
+                    "targets": resolved_targets.iter().map(|b| json!({ "id": b.id, "name": b.name, "emoji": b.emoji })).collect::<Vec<_>>(),
+                    "reason": req.reason,
+                    "done_when": req.done_when,
+                    "consult": req.consult,
+                    "mode": if req.wait_for_reply { "wait" } else { "none" },
+                }
+            }),
+            pending_req_id: None,
+            created_at: Utc::now(),
+        };
+        let _ = self
+            .storage
+            .with_messages_write(|c| messages_repo::insert_message(c, &handoff_activity));
+        self.bus.flush_deltas();
+        self.bus.emit(
+            "item.completed",
+            Some(thread.id.clone()),
+            Some(req.caller_bot_id.clone()),
+            json!({
+                "tool": "coordinate_bots",
+                "ok": true,
+                "message": handoff_activity,
+            }),
+        );
+
+        // 6. Build provenance-tagged delegation envelope for target bot(s)
+        let mut raw_task = String::new();
+        raw_task.push_str(&format!(
+            "队友 Bot「{}」(`{}`) 在当前主人的会话中向你委派了以下任务：\n\n",
+            req.caller_bot_name, req.caller_bot_id
+        ));
+        if let Some(ref r) = req.reason {
+            raw_task.push_str(&format!("【委派原因】{r}\n"));
+        }
+        raw_task.push_str(&format!("【任务内容】\n{}\n", req.message));
+        if let Some(ref dw) = req.done_when {
+            raw_task.push_str(&format!("\n【完成标准】{dw}\n"));
+        }
+        if req.consult {
+            raw_task.push_str("\n【模式限制】本次为只读咨询（consult=true），请仅结合已有信息或只读查询回答，禁止执行任何写/删操作。\n");
+        }
+        raw_task.push_str("\n【协作约束】请以你自己的职责、工具与安全审批规则直接完成任务并清晰汇报结果；禁止使用 coordinate_bots 反向委派回发起方或祖先 Bot。");
+
+        let envelope = tag_provenance(
+            &format!("bot:{}", req.caller_bot_name),
+            if req.consult {
+                "delegated_consult"
+            } else {
+                "delegated_task"
+            },
+            Authority::PeerReport,
+            &raw_task,
+        );
+
+        // Reuse parent active handle so user's Stop button cancels delegated children too
+        let parent_active = self
+            .active_threads
+            .get(&thread.id)
+            .map(|r| Arc::clone(r.value()))
+            .unwrap_or_else(|| {
+                Arc::new(ActiveThreadHandle {
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    asides: std::sync::Mutex::new(Vec::new()),
+                })
+            });
+
+        // 7. Dispatch 1 tokio task per target bot (1 Bot = 1 tokio coroutine)
+        if !req.wait_for_reply {
+            let mut dispatched = Vec::with_capacity(resolved_targets.len());
+            for target in resolved_targets {
+                let rt = Arc::clone(self);
+                let t = thread.clone();
+                let target_id = target.id.clone();
+                let target_name = target.name.clone();
+                let p = req.message.clone();
+                let env = envelope.clone();
+                let ah = Arc::clone(&parent_active);
+                let mut next_chain = req.delegation_chain.clone();
+                next_chain.push(target_id.clone());
+                tokio::spawn(async move {
+                    let _ = rt
+                        .execute_bot_turn_inner(
+                            t,
+                            target_id,
+                            p,
+                            effective_authority,
+                            ah,
+                            next_chain,
+                            true,
+                            Some(env),
+                        )
+                        .await;
+                });
+                dispatched.push(CoordinateBotOutcome {
+                    bot_id: target.id,
+                    bot_name: target_name,
+                    status: "dispatched".into(),
+                    assignment_id: None,
+                    reply: None,
+                    error: None,
+                });
+            }
+            return Ok(CoordinateResult {
+                mode: "none".into(),
+                consult: req.consult,
+                results: dispatched,
+            });
+        }
+
+        // Wait mode: spawn concurrent child turns without re-acquiring root slot (deadlock-free)
+        let mut handles = Vec::with_capacity(resolved_targets.len());
+        for target in resolved_targets {
+            let rt = Arc::clone(self);
+            let t = thread.clone();
+            let target_id = target.id.clone();
+            let target_name = target.name.clone();
+            let p = req.message.clone();
+            let env = envelope.clone();
+            let ah = Arc::clone(&parent_active);
+            let mut next_chain = req.delegation_chain.clone();
+            next_chain.push(target_id.clone());
+            handles.push(tokio::spawn(async move {
+                let outcome = rt
+                    .execute_bot_turn_inner(
+                        t,
+                        target_id.clone(),
+                        p,
+                        effective_authority,
+                        ah,
+                        next_chain,
+                        false,
+                        Some(env),
+                    )
+                    .await;
+                (target_id, target_name, outcome)
+            }));
+        }
+
+        let mut results = Vec::with_capacity(handles.len());
+        for h in handles {
+            match h.await {
+                Ok((bid, bname, out)) => {
+                    let status_str = match out.status {
+                        AssignmentStatus::Completed => "done",
+                        AssignmentStatus::Cancelled => "cancelled",
+                        AssignmentStatus::Failed => "failed",
+                        _ => "unknown",
+                    };
+                    let preview: Option<String> = if out.reply_text.trim().is_empty() {
+                        None
+                    } else {
+                        let chars: Vec<char> = out.reply_text.chars().collect();
+                        if chars.len() > 2400 {
+                            Some(format!("{}…", chars[..2400].iter().collect::<String>()))
+                        } else {
+                            Some(out.reply_text)
+                        }
+                    };
+                    results.push(CoordinateBotOutcome {
+                        bot_id: bid,
+                        bot_name: bname,
+                        status: status_str.into(),
+                        assignment_id: if out.assignment_id.is_empty() {
+                            None
+                        } else {
+                            Some(out.assignment_id)
+                        },
+                        reply: preview,
+                        error: out.error,
+                    });
+                }
+                Err(join_err) => {
+                    results.push(CoordinateBotOutcome {
+                        bot_id: "unknown".into(),
+                        bot_name: "unknown".into(),
+                        status: "failed".into(),
+                        assignment_id: None,
+                        reply: None,
+                        error: Some(format!("委派协程异常终止: {join_err}")),
+                    });
+                }
+            }
+        }
+
+        Ok(CoordinateResult {
+            mode: "wait".into(),
+            consult: req.consult,
+            results,
+        })
     }
 
     fn resolve_provider_and_model(

@@ -3,7 +3,7 @@ use crate::contracts::{
 };
 use crate::orchestrator::bot_ops::{self, CreateBotActor, CreateBotParams};
 use crate::storage::{core_repo, messages_repo};
-use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
+use crate::tools::{CoordinateRequest, Tool, ToolContext, ToolOutput, ToolRegistry};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -246,7 +246,7 @@ impl Tool for ListBotsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list_bots".into(),
-            description: "列出当前所有已启用的机器人角色、所属分组及其职责。".into(),
+            description: "列出当前所有已启用的机器人角色、ID、所属分组、职责及可用工具；在使用 coordinate_bots 委派任务前，可先调用此工具确认队友的准确名称或 ID。".into(),
             risk: ToolRisk::ReadOnly,
             parameters: json!({ "type": "object", "properties": {} }),
         }
@@ -423,6 +423,128 @@ impl Tool for CreateBotTool {
             content: serde_json::to_string_pretty(&summary)?,
             outward_tag: None,
             undo_id: Some(outcome.undo_id),
+        })
+    }
+}
+
+pub struct CoordinateBotsTool;
+
+#[async_trait]
+impl Tool for CoordinateBotsTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "coordinate_bots".into(),
+            description: "跨 Bot 任务委派与协作（参考 OpenMausBot）：将专职工作委派给 1~4 个来自 list_bots 的队友 Bot，在当前会话中由对方以自身权限与工具执行。对方重点依据你传入的 message、done_when 与必要引用（如 torrent_ref）开展工作。默认等待所有被委派 Bot 执行完毕并返回其结果摘要，便于核对完成标准后继续汇总；设 reply=\"none\" 可单向移交不阻塞等待；设 consult=true 仅向对方只读咨询（禁止对方写操作）。严禁委派给自己、发起方或祖先 Bot（否则将被拒绝）；切勿只在文本里写 @Bot 代替调用本工具。".into(),
+            risk: ToolRisk::ReadOnly,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "bot_ids": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "string",
+                            "description": "队友 Bot 的准确名称（推荐，如 \"PT下载管家\"）或来自 list_bots 的 ID（支持 >=6 位前缀）"
+                        },
+                        "description": "要委派的 1~4 个队友 Bot 名称或 ID 列表"
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "给队友 Bot 的明确任务指令或咨询问题（最多 12000 字），务必包含必要参数、约束与交接引用（如 torrent_ref）"
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "可选：一行简短委派原因（最多 200 字），用于聊天记录中展示委派芯片"
+                    },
+                    "done_when": {
+                        "type": "string",
+                        "description": "可选：明确完成标准（最多 1000 字），例如：种子已添加到 Transmission 并返回任务 ID"
+                    },
+                    "reply": {
+                        "type": "string",
+                        "enum": ["wait", "none"],
+                        "description": "可选：wait（默认，等待队友执行完成并返回结果汇总）或 none（单向移交，后台执行不阻塞等待）"
+                    },
+                    "consult": {
+                        "type": "boolean",
+                        "description": "可选：设为 true 时仅以只读权限咨询对方意见，禁止对方执行任何写/删操作（默认 false）"
+                    }
+                },
+                "required": ["bot_ids", "message"]
+            }),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let Some(coordinator) = ctx.coordinator.as_ref() else {
+            bail!("当前运行上下文未挂载跨 Bot 委派协调器");
+        };
+
+        let target_refs: Vec<String> = args
+            .get("bot_ids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("缺少参数 bot_ids（须为 1~4 个队友 Bot 名称或 ID 数组）"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if target_refs.is_empty() || target_refs.len() > 4 {
+            bail!("bot_ids 必须包含 1 到 4 个有效的队友 Bot 名称或 ID");
+        }
+
+        let message = args
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("缺少参数 message（委派任务内容不能为空）"))?
+            .to_string();
+        if message.chars().count() > 12_000 {
+            bail!("message 长度不能超过 12000 字符");
+        }
+
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(200).collect::<String>());
+        let done_when = args
+            .get("done_when")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(1_000).collect::<String>());
+        let wait_for_reply = !matches!(args.get("reply").and_then(Value::as_str), Some("none"));
+        let consult = args.get("consult").and_then(Value::as_bool).unwrap_or(false);
+
+        let result = coordinator
+            .coordinate(CoordinateRequest {
+                thread_id: ctx.thread_id.clone(),
+                caller_bot_id: ctx.bot.id.clone(),
+                caller_bot_name: ctx.bot.name.clone(),
+                caller_authority: ctx.authority,
+                delegation_chain: ctx.delegation_chain.clone(),
+                target_refs,
+                message,
+                reason,
+                done_when,
+                wait_for_reply,
+                consult,
+            })
+            .await?;
+
+        let target_names: Vec<&str> = result
+            .results
+            .iter()
+            .map(|r| r.bot_name.as_str())
+            .collect();
+        Ok(ToolOutput {
+            content: serde_json::to_string(&result)?,
+            outward_tag: Some(format!("coordinate_bots:{}", target_names.join(","))),
+            undo_id: None,
         })
     }
 }

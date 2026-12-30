@@ -15,9 +15,50 @@ use crate::orchestrator::undo::UndoManager;
 use crate::storage::Storage;
 use anyhow::Result;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordinateRequest {
+    pub thread_id: String,
+    pub caller_bot_id: String,
+    pub caller_bot_name: String,
+    pub caller_authority: Authority,
+    pub delegation_chain: Vec<String>,
+    pub target_refs: Vec<String>,
+    pub message: String,
+    pub reason: Option<String>,
+    pub done_when: Option<String>,
+    pub wait_for_reply: bool,
+    pub consult: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordinateBotOutcome {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoordinateResult {
+    pub mode: String,
+    pub consult: bool,
+    pub results: Vec<CoordinateBotOutcome>,
+}
+
+#[async_trait]
+pub trait BotCoordinator: Send + Sync {
+    async fn coordinate(&self, req: CoordinateRequest) -> Result<CoordinateResult>;
+}
 
 pub struct ToolContext {
     pub cfg: AppConfig,
@@ -31,6 +72,8 @@ pub struct ToolContext {
     pub thread_id: String,
     pub assignment_id: String,
     pub authority: Authority,
+    pub delegation_chain: Vec<String>,
+    pub coordinator: Option<Arc<dyn BotCoordinator>>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +111,7 @@ impl ToolRegistry {
             Arc::new(builtin::SessionSearchTool),
             Arc::new(builtin::AskUserTool),
             Arc::new(builtin::ListBotsTool),
+            Arc::new(builtin::CoordinateBotsTool),
             Arc::new(builtin::CreateBotTool),
             Arc::new(nas_sys::NasHealthTool),
             Arc::new(nas_sys::QpkgInspectTool),

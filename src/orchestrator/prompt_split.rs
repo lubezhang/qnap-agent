@@ -47,6 +47,7 @@ pub fn build_prompt_split(
     }
 
     // 2. Roster segment
+    let has_coordinate = tools.iter().any(|t| t.name == "coordinate_bots");
     let mut roster_text = String::from("<system-reminder>\n[家庭团队花名册]\n");
     for member in roster.iter().filter(|b| !b.hidden) {
         let mark = if member.id == bot.id { "（当前角色）" } else { "" };
@@ -54,6 +55,11 @@ pub fn build_prompt_split(
             "- {} {}{} (`{}`): {}\n",
             member.emoji, member.name, mark, member.id, member.role_summary
         ));
+    }
+    if has_coordinate {
+        roster_text.push_str(
+            "\n[跨 Bot 协作规范] 当某项子任务属于团队中其他专职 Bot 的职责（例如把已获取的 PT 种子引用 `torrent_ref` 交给下载管家执行下载）时，切勿只在回复正文中写 `@Bot`——那只是普通文本不会唤醒对方；请直接调用 `coordinate_bots(bot_ids=[...], message=..., reason=..., done_when=...)` 真正委派任务（可先调 `list_bots` 确认准确名称与工具能力）。收到委派任务时，直接完成并汇报结果，禁止反向委派给发起方或祖先 Bot。\n",
+        );
     }
     roster_text.push_str("</system-reminder>");
 
