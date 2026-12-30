@@ -75,7 +75,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots", get(handlers::list_bots).post(handlers::create_bot))
         .route("/api/bots/{bot_id}", patch(handlers::patch_bot).delete(handlers::delete_bot))
         .route("/api/bots/{bot_id}/duplicate", post(handlers::duplicate_bot))
-        .route("/api/bots/{bot_id}/threads", post(handlers::create_bot_thread))
+        .route(
+            "/api/bots/{bot_id}/threads",
+            get(handlers::list_bot_threads).post(handlers::create_bot_thread),
+        )
         .route(
             "/api/bots/{bot_id}/quick-tags/refresh",
             post(handlers::refresh_bot_quick_tags),

@@ -552,6 +552,16 @@ fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct ThreadPage {
+    pub threads: Vec<Thread>,
+    pub total: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub total_pages: usize,
+    pub has_more: bool,
+}
+
 pub fn list_threads(conn: &Connection) -> Result<Vec<Thread>> {
     let mut stmt = conn.prepare(
         "SELECT id, kind, bot_id, room_id, title, is_main, pinned, archived,
@@ -565,6 +575,88 @@ pub fn list_threads(conn: &Connection) -> Result<Vec<Thread>> {
         out.push(r?);
     }
     Ok(out)
+}
+
+pub fn list_bot_threads_page(
+    conn: &Connection,
+    bot_id: &str,
+    query: Option<&str>,
+    include_archived: bool,
+    page: usize,
+    page_size: usize,
+) -> Result<ThreadPage> {
+    let page_size = page_size.clamp(1, 100);
+    let requested_page = page.max(1);
+    let q_trimmed = query.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut where_parts = vec!["kind = 'direct'".to_string(), "bot_id = ?1".to_string()];
+    let mut filter_params: Vec<rusqlite::types::Value> =
+        vec![rusqlite::types::Value::Text(bot_id.to_string())];
+
+    if !include_archived {
+        where_parts.push("archived = 0".to_string());
+    }
+    if let Some(q) = q_trimmed {
+        let idx = filter_params.len() + 1;
+        let like_pattern = format!("%{}%", q.to_lowercase());
+        let matches_main_label = "主线程".contains(q);
+        if matches_main_label {
+            where_parts.push(format!("(LOWER(title) LIKE ?{idx} OR is_main = 1)"));
+        } else {
+            where_parts.push(format!("LOWER(title) LIKE ?{idx}"));
+        }
+        filter_params.push(rusqlite::types::Value::Text(like_pattern));
+    }
+
+    let where_sql = where_parts.join(" AND ");
+    let count_sql = format!("SELECT COUNT(*) FROM threads WHERE {where_sql}");
+    let total: usize = conn
+        .query_row(
+            &count_sql,
+            rusqlite::params_from_iter(filter_params.iter().cloned()),
+            |r| r.get::<_, i64>(0),
+        )?
+        .max(0) as usize;
+
+    let total_pages = if total == 0 {
+        1
+    } else {
+        total.div_ceil(page_size)
+    };
+    let effective_page = requested_page.min(total_pages);
+    let offset = (effective_page - 1) * page_size;
+
+    let limit_idx = filter_params.len() + 1;
+    let offset_idx = filter_params.len() + 2;
+    let mut list_params = filter_params;
+    list_params.push(rusqlite::types::Value::Integer(page_size as i64));
+    list_params.push(rusqlite::types::Value::Integer(offset as i64));
+
+    let list_sql = format!(
+        "SELECT id, kind, bot_id, room_id, title, is_main, pinned, archived,
+                provider_override, model_override, approval_override, created_at, updated_at,
+                thinking_override, context_reset_at
+         FROM threads
+         WHERE {where_sql}
+         ORDER BY is_main DESC, pinned DESC, updated_at DESC, id DESC
+         LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+    );
+    let mut stmt = conn.prepare(&list_sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(list_params), map_thread_row)?;
+    let mut threads = Vec::new();
+    for r in rows {
+        threads.push(r?);
+    }
+
+    let has_more = effective_page * page_size < total;
+    Ok(ThreadPage {
+        threads,
+        total,
+        page: effective_page,
+        page_size,
+        total_pages,
+        has_more,
+    })
 }
 
 pub fn get_thread(conn: &Connection, id: &str) -> Result<Option<Thread>> {

@@ -1198,6 +1198,55 @@ pub struct CreateThreadInput {
     pub title: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct ListBotThreadsQuery {
+    pub page: Option<usize>,
+    pub page_size: Option<usize>,
+    pub q: Option<String>,
+    pub include_archived: Option<bool>,
+}
+
+pub async fn list_bot_threads(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+    Query(q): Query<ListBotThreadsQuery>,
+) -> Response {
+    let exists = match state.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if !exists {
+        return json_err(StatusCode::NOT_FOUND, "未找到该机器人");
+    }
+
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
+    let include_archived = q.include_archived.unwrap_or(false);
+
+    match state.storage.with_core_read(|c| {
+        core_repo::list_bot_threads_page(
+            c,
+            &bot_id,
+            q.q.as_deref(),
+            include_archived,
+            page,
+            page_size,
+        )
+    }) {
+        Ok(res) => Json(json!({
+            "threads": res.threads,
+            "total": res.total,
+            "page": res.page,
+            "page_size": res.page_size,
+            "total_pages": res.total_pages,
+            "has_more": res.has_more,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 pub async fn create_bot_thread(
     State(state): State<AppState>,
     AxumPath(bot_id): AxumPath<String>,
@@ -1318,25 +1367,40 @@ pub async fn delete_thread(
     }
 }
 
+#[derive(Deserialize)]
+pub struct ListMessagesQuery {
+    pub limit: Option<usize>,
+    pub before: Option<String>,
+    pub visible_only: Option<bool>,
+}
+
 pub async fn list_messages(
     State(state): State<AppState>,
     AxumPath(thread_id): AxumPath<String>,
-    Query(q): Query<LimitQuery>,
+    Query(q): Query<ListMessagesQuery>,
 ) -> Response {
-    let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let context = state
-        .storage
-        .with_core_read(|c| core_repo::get_thread(c, &thread_id))
-        .ok()
-        .flatten()
-        .map(|t| state.runtime.compute_thread_context_stats(&t));
-    match state
-        .storage
-        .with_messages_read(|c| messages_repo::list_messages(c, &thread_id, limit))
-    {
-        Ok(msgs) => Json(json!({
-            "messages": msgs,
+    let limit = q.limit.unwrap_or(30).clamp(1, 500);
+    let visible_only = q.visible_only.unwrap_or(false);
+    let context = if q.before.is_none() {
+        state
+            .storage
+            .with_core_read(|c| core_repo::get_thread(c, &thread_id))
+            .ok()
+            .flatten()
+            .map(|t| state.runtime.compute_thread_context_stats(&t))
+    } else {
+        None
+    };
+    match state.storage.with_messages_read(|c| {
+        messages_repo::list_messages_page(c, &thread_id, q.before.as_deref(), limit, visible_only)
+    }) {
+        Ok(page) => Json(json!({
+            "messages": page.messages,
             "context": context,
+            "has_more": page.has_more,
+            "next_cursor": page.next_cursor,
+            "total_count": page.total_count,
+            "remaining_count": page.remaining_count,
         }))
         .into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

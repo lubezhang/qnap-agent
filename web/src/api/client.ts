@@ -9,6 +9,7 @@ import type {
   JournalEntry,
   McpServerRecord,
   MemoryFileView,
+  MessagePageResponse,
   MessageRecord,
   NasOverview,
   ProviderKind,
@@ -25,6 +26,7 @@ import type {
   TelegramChannelView,
   Thread,
   ThreadContextStats,
+  ThreadPageResponse,
   UndoEntry,
   UpdateConfigInput,
   UpdateStatus,
@@ -227,6 +229,20 @@ export const api = {
       body: JSON.stringify({ order }),
     }),
 
+  listBotThreads: (
+    botId: string,
+    opts?: { page?: number; pageSize?: number; q?: string; includeArchived?: boolean },
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.page != null) qs.set('page', String(opts.page));
+    if (opts?.pageSize != null) qs.set('page_size', String(opts.pageSize));
+    if (opts?.q && opts.q.trim()) qs.set('q', opts.q.trim());
+    if (opts?.includeArchived) qs.set('include_archived', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<ThreadPageResponse>(
+      `/api/bots/${encodeURIComponent(botId)}/threads${suffix}`,
+    );
+  },
   createThread: (botId: string, title?: string) =>
     request<Thread>(`/api/bots/${encodeURIComponent(botId)}/threads`, {
       method: 'POST',
@@ -241,10 +257,19 @@ export const api = {
     request<{ deleted: boolean }>(`/api/threads/${encodeURIComponent(threadId)}`, {
       method: 'DELETE',
     }),
-  listMessages: (threadId: string) =>
-    request<{ messages: MessageRecord[]; context?: ThreadContextStats | null }>(
-      `/api/threads/${encodeURIComponent(threadId)}/messages`,
-    ),
+  listMessages: (
+    threadId: string,
+    opts?: { limit?: number; before?: string | null; visibleOnly?: boolean },
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.limit != null) qs.set('limit', String(opts.limit));
+    if (opts?.before) qs.set('before', opts.before);
+    if (opts?.visibleOnly !== false) qs.set('visible_only', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<MessagePageResponse>(
+      `/api/threads/${encodeURIComponent(threadId)}/messages${suffix}`,
+    );
+  },
   getThreadContext: (threadId: string) =>
     request<ThreadContextStats>(`/api/threads/${encodeURIComponent(threadId)}/context`),
   resetThreadContext: (threadId: string) =>

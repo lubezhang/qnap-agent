@@ -781,3 +781,21 @@ export interface GlobalSearchResult {
   query: string;
   messages: SearchMessageHit[];
 }
+
+export interface MessagePageResponse {
+  messages: MessageRecord[];
+  context?: ThreadContextStats | null;
+  has_more: boolean;
+  next_cursor: string | null;
+  total_count: number;
+  remaining_count: number;
+}
+
+export interface ThreadPageResponse {
+  threads: Thread[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  has_more: boolean;
+}

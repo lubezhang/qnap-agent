@@ -59,8 +59,21 @@ export interface BotTurnProgress {
   startedAt: number;
 }
 
+export interface ThreadMessagePagination {
+  hasMore: boolean;
+  nextCursor: string | null;
+  totalCount: number;
+  remainingCount: number;
+  loadingInitial: boolean;
+  loadingOlder: boolean;
+}
+
+export const DEFAULT_MESSAGE_PAGE_SIZE = 30;
+
 export const activeThreadId = signal<string | null>(null);
 export const messagesByThread = signal<Record<string, MessageRecord[]>>({});
+export const messagePaginationByThread = signal<Record<string, ThreadMessagePagination>>({});
+export const threadsRevision = signal<number>(0);
 export const contextByThread = signal<Record<string, ThreadContextStats>>({});
 export const steeredQueueByThread = signal<Record<string, number>>({});
 export const runningThreads = signal<Record<string, boolean>>({});
@@ -416,8 +429,9 @@ export async function loadBootstrap() {
       await selectThread(defaultThread.id);
     }
   } else {
-    await loadThreadMessages(activeThreadId.value);
+    await loadThreadMessages(activeThreadId.value, { preserveOlder: true });
   }
+  threadsRevision.value = threadsRevision.value + 1;
 
   try {
     const undo = await api.listUndo();
@@ -427,28 +441,195 @@ export async function loadBootstrap() {
   }
 }
 
+function isVisibleChatMessage(msg: MessageRecord): boolean {
+  return (
+    (msg.role !== 'activity' && msg.role !== 'undo') ||
+    (msg.role === 'activity' && Boolean(msg.metadata?.context_boundary))
+  );
+}
+
+function mergeMessagesChronological(
+  existing: MessageRecord[],
+  incoming: MessageRecord[],
+): MessageRecord[] {
+  const map = new Map<string, MessageRecord>();
+  for (const m of existing) {
+    map.set(m.id, m);
+  }
+  for (const m of incoming) {
+    map.set(m.id, m);
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    if (a.created_at !== b.created_at) {
+      const ta = Date.parse(a.created_at);
+      const tb = Date.parse(b.created_at);
+      if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) {
+        return ta - tb;
+      }
+      return a.created_at.localeCompare(b.created_at);
+    }
+    return a.id.localeCompare(b.id);
+  });
+}
+
 export async function selectThread(threadId: string) {
   activeThreadId.value = threadId;
   mobileLeftOpen.value = false;
   await loadThreadMessages(threadId);
 }
 
-export async function loadThreadMessages(threadId: string) {
-  const res = await api.listMessages(threadId);
-  messagesByThread.value = {
-    ...messagesByThread.value,
-    [threadId]: res.messages,
-  };
-  if (res.context) {
-    contextByThread.value = {
-      ...contextByThread.value,
-      [threadId]: res.context,
+export async function loadThreadMessages(
+  threadId: string,
+  opts?: { preserveOlder?: boolean; limit?: number },
+) {
+  const limit = opts?.limit ?? DEFAULT_MESSAGE_PAGE_SIZE;
+  const prevPage = messagePaginationByThread.value[threadId];
+  const existing = messagesByThread.value[threadId] || [];
+  const shouldPreserve = Boolean(opts?.preserveOlder && existing.length > 0 && prevPage);
+
+  if (!shouldPreserve) {
+    messagePaginationByThread.value = {
+      ...messagePaginationByThread.value,
+      [threadId]: {
+        hasMore: prevPage?.hasMore ?? false,
+        nextCursor: prevPage?.nextCursor ?? null,
+        totalCount: prevPage?.totalCount ?? existing.length,
+        remainingCount: prevPage?.remainingCount ?? 0,
+        loadingInitial: true,
+        loadingOlder: false,
+      },
     };
+  }
+
+  try {
+    const res = await api.listMessages(threadId, { limit, visibleOnly: true });
+    if (shouldPreserve && prevPage) {
+      const merged = mergeMessagesChronological(existing, res.messages);
+      const keptOlder = existing.length > res.messages.length;
+      messagePaginationByThread.value = {
+        ...messagePaginationByThread.value,
+        [threadId]: keptOlder
+          ? {
+              ...prevPage,
+              totalCount: Math.max(res.total_count, merged.length),
+              loadingInitial: false,
+            }
+          : {
+              hasMore: res.has_more,
+              nextCursor: res.next_cursor,
+              totalCount: res.total_count,
+              remainingCount: res.remaining_count,
+              loadingInitial: false,
+              loadingOlder: false,
+            },
+      };
+      messagesByThread.value = {
+        ...messagesByThread.value,
+        [threadId]: merged,
+      };
+    } else {
+      messagesByThread.value = {
+        ...messagesByThread.value,
+        [threadId]: res.messages,
+      };
+      messagePaginationByThread.value = {
+        ...messagePaginationByThread.value,
+        [threadId]: {
+          hasMore: res.has_more,
+          nextCursor: res.next_cursor,
+          totalCount: res.total_count,
+          remainingCount: res.remaining_count,
+          loadingInitial: false,
+          loadingOlder: false,
+        },
+      };
+    }
+    if (res.context) {
+      contextByThread.value = {
+        ...contextByThread.value,
+        [threadId]: res.context,
+      };
+    }
+  } catch (err) {
+    const cur = messagePaginationByThread.value[threadId];
+    if (cur) {
+      messagePaginationByThread.value = {
+        ...messagePaginationByThread.value,
+        [threadId]: { ...cur, loadingInitial: false },
+      };
+    }
+    throw err;
+  }
+}
+
+export async function loadOlderThreadMessages(
+  threadId: string,
+  limit = DEFAULT_MESSAGE_PAGE_SIZE,
+): Promise<boolean> {
+  const cur = messagePaginationByThread.value[threadId];
+  if (!cur || !cur.hasMore || !cur.nextCursor || cur.loadingOlder || cur.loadingInitial) {
+    return false;
+  }
+
+  messagePaginationByThread.value = {
+    ...messagePaginationByThread.value,
+    [threadId]: { ...cur, loadingOlder: true },
+  };
+
+  try {
+    const res = await api.listMessages(threadId, {
+      limit,
+      before: cur.nextCursor,
+      visibleOnly: true,
+    });
+    const existing = messagesByThread.value[threadId] || [];
+    const merged = mergeMessagesChronological(res.messages, existing);
+    messagesByThread.value = {
+      ...messagesByThread.value,
+      [threadId]: merged,
+    };
+    messagePaginationByThread.value = {
+      ...messagePaginationByThread.value,
+      [threadId]: {
+        hasMore: res.has_more,
+        nextCursor: res.next_cursor,
+        totalCount: res.total_count,
+        remainingCount: res.remaining_count,
+        loadingInitial: false,
+        loadingOlder: false,
+      },
+    };
+    return res.messages.length > 0;
+  } catch (err: any) {
+    const latest = messagePaginationByThread.value[threadId];
+    if (latest) {
+      messagePaginationByThread.value = {
+        ...messagePaginationByThread.value,
+        [threadId]: { ...latest, loadingOlder: false },
+      };
+    }
+    showToast(err?.message || '加载更早历史消息失败', 'error');
+    return false;
   }
 }
 
 export async function jumpToMessageHit(threadId: string, msgId: string) {
   await selectThread(threadId);
+  const maxPages = 15;
+  for (let i = 0; i < maxPages; i += 1) {
+    const loaded = messagesByThread.value[threadId] || [];
+    if (loaded.some((m) => m.id === msgId)) {
+      break;
+    }
+    const page = messagePaginationByThread.value[threadId];
+    if (!page?.hasMore) break;
+    const progressed = await loadOlderThreadMessages(threadId, 40);
+    if (!progressed) break;
+  }
+  const loadedAfter = messagesByThread.value[threadId] || [];
+  if (!loadedAfter.some((m) => m.id === msgId)) {
+    showToast('目标消息距今较远，请点击顶部「加载更早的历史消息」继续向上查找', 'info');
+  }
   jumpTargetMessage.value = { threadId, msgId, nonce: Date.now() };
 }
 
@@ -480,6 +661,18 @@ export function appendLocalMessage(threadId: string, msg: MessageRecord) {
     ...messagesByThread.value,
     [threadId]: [...current, msg],
   };
+  if (isVisibleChatMessage(msg)) {
+    const page = messagePaginationByThread.value[threadId];
+    if (page) {
+      messagePaginationByThread.value = {
+        ...messagePaginationByThread.value,
+        [threadId]: {
+          ...page,
+          totalCount: page.totalCount + 1,
+        },
+      };
+    }
+  }
 }
 
 export function disconnectSse() {
@@ -745,6 +938,7 @@ function reduceRuntimeEvent(type: string, ev: any) {
             [threadId]: payload.context as ThreadContextStats,
           };
         }
+        threadsRevision.value = threadsRevision.value + 1;
       }
       break;
     }
@@ -801,7 +995,7 @@ function reduceRuntimeEvent(type: string, ev: any) {
         }));
       }
       if (threadId) {
-        void loadThreadMessages(threadId);
+        void loadThreadMessages(threadId, { preserveOlder: true });
       }
       break;
     }
@@ -822,7 +1016,7 @@ function reduceRuntimeEvent(type: string, ev: any) {
         }));
       }
       if (threadId) {
-        void loadThreadMessages(threadId);
+        void loadThreadMessages(threadId, { preserveOlder: true });
       }
       break;
     }
@@ -877,7 +1071,7 @@ function reduceRuntimeEvent(type: string, ev: any) {
         undoEntries.value = [entry, ...rest];
       }
       if (threadId) {
-        void loadThreadMessages(threadId);
+        void loadThreadMessages(threadId, { preserveOlder: true });
       }
       break;
     }
@@ -962,6 +1156,7 @@ function reduceRuntimeEvent(type: string, ev: any) {
       if (th?.id && !threads.value.some((t) => t.id === th.id)) {
         threads.value = [th, ...threads.value];
       }
+      threadsRevision.value = threadsRevision.value + 1;
       break;
     }
     case 'routine.created':

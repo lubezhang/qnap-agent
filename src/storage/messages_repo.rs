@@ -71,8 +71,168 @@ pub fn clear_pending_req(conn: &Connection, req_id: &str, resolution_meta: &Valu
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct MessagePage {
+    pub messages: Vec<MessageRecord>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+    pub total_count: usize,
+    pub remaining_count: usize,
+}
+
+fn decode_message_cursor(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ts, id)) = trimmed.split_once('|') {
+        let ts = ts.trim();
+        let id = id.trim();
+        if ts.is_empty() {
+            return None;
+        }
+        return Some((
+            ts.to_string(),
+            if id.is_empty() {
+                None
+            } else {
+                Some(id.to_string())
+            },
+        ));
+    }
+    Some((trimmed.to_string(), None))
+}
+
 pub fn list_messages(conn: &Connection, thread_id: &str, limit: usize) -> Result<Vec<MessageRecord>> {
     list_messages_since(conn, thread_id, None, limit)
+}
+
+/// Cursor-paginated history query returning messages in ascending chronological order.
+/// Uses a composite `(created_at, id)` cursor from the raw DB timestamp string so
+/// same-millisecond messages never duplicate or skip across pages.
+pub fn list_messages_page(
+    conn: &Connection,
+    thread_id: &str,
+    before_cursor: Option<&str>,
+    limit: usize,
+    visible_only: bool,
+) -> Result<MessagePage> {
+    let page_limit = limit.clamp(1, 500);
+    let fetch_limit = (page_limit + 1) as i64;
+    let vis_clause = if visible_only {
+        " AND (role NOT IN ('activity', 'undo') OR (role = 'activity' AND metadata_json LIKE '%\"context_boundary\":true%'))"
+    } else {
+        ""
+    };
+
+    let total_sql = format!(
+        "SELECT COUNT(*) FROM messages WHERE thread_id = ?1{vis_clause}"
+    );
+    let total_count: usize = conn
+        .query_row(&total_sql, params![thread_id], |r| r.get::<_, i64>(0))?
+        .max(0) as usize;
+
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(MessageRecord, String)> {
+        let meta_str: String = r.get(6)?;
+        let raw_created: String = r.get(8)?;
+        let rec = MessageRecord {
+            thread_id: r.get(0)?,
+            id: r.get(1)?,
+            role: MessageRole::from_str_lossy(&r.get::<_, String>(2)?),
+            bot_id: r.get(3)?,
+            content: r.get(4)?,
+            reasoning: r.get(5)?,
+            metadata: serde_json::from_str(&meta_str).unwrap_or(Value::Null),
+            pending_req_id: r.get(7)?,
+            created_at: parse_dt(&raw_created),
+        };
+        Ok((rec, raw_created))
+    };
+
+    let mut desc_rows: Vec<(MessageRecord, String)> = Vec::new();
+    match before_cursor.and_then(decode_message_cursor) {
+        Some((before_ts, Some(before_id))) => {
+            let sql = format!(
+                "SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
+                 FROM messages
+                 WHERE thread_id = ?1{vis_clause}
+                   AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?4"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![thread_id, before_ts, before_id, fetch_limit], map_row)?;
+            for r in rows {
+                desc_rows.push(r?);
+            }
+        }
+        Some((before_ts, None)) => {
+            let sql = format!(
+                "SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
+                 FROM messages
+                 WHERE thread_id = ?1{vis_clause}
+                   AND created_at < ?2
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![thread_id, before_ts, fetch_limit], map_row)?;
+            for r in rows {
+                desc_rows.push(r?);
+            }
+        }
+        None => {
+            let sql = format!(
+                "SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
+                 FROM messages
+                 WHERE thread_id = ?1{vis_clause}
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?2"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![thread_id, fetch_limit], map_row)?;
+            for r in rows {
+                desc_rows.push(r?);
+            }
+        }
+    }
+
+    let has_more = desc_rows.len() > page_limit;
+    if has_more {
+        desc_rows.truncate(page_limit);
+    }
+
+    let (next_cursor, remaining_count) = if has_more {
+        if let Some((oldest_msg, oldest_raw_ts)) = desc_rows.last() {
+            let cursor = format!("{oldest_raw_ts}|{}", oldest_msg.id);
+            let rem_sql = format!(
+                "SELECT COUNT(*) FROM messages
+                 WHERE thread_id = ?1{vis_clause}
+                   AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))"
+            );
+            let rem: usize = conn
+                .query_row(&rem_sql, params![thread_id, oldest_raw_ts, &oldest_msg.id], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                .max(0) as usize;
+            (Some(cursor), rem)
+        } else {
+            (None, 0)
+        }
+    } else {
+        (None, 0)
+    };
+
+    desc_rows.reverse();
+    let messages = desc_rows.into_iter().map(|(m, _)| m).collect();
+
+    Ok(MessagePage {
+        messages,
+        has_more,
+        next_cursor,
+        total_count,
+        remaining_count,
+    })
 }
 
 pub fn list_messages_since(

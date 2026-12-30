@@ -24,6 +24,7 @@ import {
   sendQuickPrompt,
   showToast,
   threads,
+  threadsRevision,
 } from '../state/store';
 import type { ApprovalMode, JournalEntry, MemoryFileView, RoutingMode, Thread } from '../types';
 import { BotAvatar } from './BotAvatar';
@@ -110,14 +111,22 @@ export function BotPanel() {
   const [editSummary, setEditSummary] = useState('');
   const [editModel, setEditModel] = useState('');
 
-  // Threads in Activity tab (+ OpenMausBot ThreadContextMenu & inline rename)
+  // Threads in Activity tab (server-paginated + OpenMausBot ThreadContextMenu & inline rename)
+  const THREAD_PAGE_SIZE = 8;
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
   const [threadQuery, setThreadQuery] = useState('');
-  const [showAllThreads, setShowAllThreads] = useState(false);
+  const [debouncedThreadQuery, setDebouncedThreadQuery] = useState('');
+  const [threadPage, setThreadPage] = useState(1);
+  const [pagedThreads, setPagedThreads] = useState<Thread[]>([]);
+  const [pagedThreadsBotId, setPagedThreadsBotId] = useState<string | null>(null);
+  const [threadTotal, setThreadTotal] = useState(0);
+  const [threadTotalPages, setThreadTotalPages] = useState(1);
+  const [threadPageLoading, setThreadPageLoading] = useState(false);
   const [threadMenu, setThreadMenu] = useState<{ threadId: string; x: number; y: number } | null>(null);
   const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
   const [renameThreadDraft, setRenameThreadDraft] = useState('');
   const threadMenuRef = useRef<HTMLDivElement>(null);
+  const tRev = threadsRevision.value;
 
   // Knowledge (4-layer memory) state
   const [tab, setTab] = useState<MemTab>('MEMORY.md');
@@ -163,6 +172,72 @@ export function BotPanel() {
     setRoomDescDraft(null);
     setConfirmDeleteRoom(false);
   }, [room?.id]);
+
+  // Reset thread pagination when switching bot
+  useEffect(() => {
+    setThreadPage(1);
+    setThreadQuery('');
+    setDebouncedThreadQuery('');
+    setThreadSearchOpen(false);
+    setPagedThreads([]);
+    setPagedThreadsBotId(null);
+  }, [bot?.id]);
+
+  // Debounce thread title filter & reset to page 1
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedThreadQuery(threadQuery.trim());
+      setThreadPage(1);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [threadQuery]);
+
+  // Fetch paginated bot thread list from server
+  useEffect(() => {
+    if (!bot?.id) return;
+    let cancelled = false;
+    setThreadPageLoading(true);
+    void api
+      .listBotThreads(bot.id, {
+        page: threadPage,
+        pageSize: THREAD_PAGE_SIZE,
+        q: debouncedThreadQuery || undefined,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setPagedThreads(res.threads);
+        setPagedThreadsBotId(bot.id);
+        setThreadTotal(res.total);
+        setThreadTotalPages(Math.max(1, res.total_pages));
+        if (res.page !== threadPage) {
+          setThreadPage(res.page);
+        }
+        // Keep global threads store hydrated for any thread on this page
+        if (res.threads.length > 0) {
+          const byId = new Map(threads.value.map((t) => [t.id, t]));
+          let changed = false;
+          for (const t of res.threads) {
+            const cur = byId.get(t.id);
+            if (!cur || cur.updated_at !== t.updated_at || cur.title !== t.title || cur.pinned !== t.pinned) {
+              byId.set(t.id, t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            threads.value = Array.from(byId.values());
+          }
+        }
+      })
+      .catch(() => {
+        // Fallback to local threads cache if request fails transiently
+      })
+      .finally(() => {
+        if (!cancelled) setThreadPageLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bot?.id, threadPage, debouncedThreadQuery, tRev]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -582,21 +657,31 @@ export function BotPanel() {
 
   if (!bot) return null;
 
-  const botThreads = threads.value
+  const localFallbackThreads = threads.value
     .filter((t) => !t.archived && t.kind === 'direct' && t.bot_id === bot.id)
     .filter((t) =>
       !threadQuery.trim()
         ? true
-        : t.title.toLowerCase().includes(threadQuery.trim().toLowerCase()),
+        : t.title.toLowerCase().includes(threadQuery.trim().toLowerCase()) ||
+          ('主线程'.includes(threadQuery.trim()) && t.is_main),
     )
     .sort((a, b) => {
       if (a.is_main !== b.is_main) return a.is_main ? -1 : 1;
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
     });
-  const visibleThreads = showAllThreads ? botThreads : botThreads.slice(0, 4);
+  const hasServerPage = pagedThreadsBotId === bot.id;
+  const visibleThreads = hasServerPage
+    ? pagedThreads
+    : localFallbackThreads.slice((threadPage - 1) * THREAD_PAGE_SIZE, threadPage * THREAD_PAGE_SIZE);
+  const displayThreadTotal = hasServerPage ? threadTotal : localFallbackThreads.length;
+  const displayTotalPages = hasServerPage
+    ? threadTotalPages
+    : Math.max(1, Math.ceil(localFallbackThreads.length / THREAD_PAGE_SIZE));
   const contextThread = threadMenu
-    ? botThreads.find((t) => t.id === threadMenu.threadId) || null
+    ? visibleThreads.find((t) => t.id === threadMenu.threadId) ||
+      localFallbackThreads.find((t) => t.id === threadMenu.threadId) ||
+      null
     : null;
 
   const boundProvider = bot.provider_id
@@ -2040,7 +2125,7 @@ export function BotPanel() {
           <section class="space-y-1.5">
             <div class="flex items-center justify-between px-1">
               <span class="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                对话
+                对话 {displayThreadTotal > 0 ? `(${displayThreadTotal})` : ''}
               </span>
               <div class="flex items-center gap-1">
                 <button
@@ -2186,18 +2271,53 @@ export function BotPanel() {
                 );
               })}
 
-              {botThreads.length > 4 && (
-                <button
-                  type="button"
-                  onClick={() => setShowAllThreads(!showAllThreads)}
-                  class="w-full py-2 text-[11px] text-center cursor-pointer transition border-t"
+              {visibleThreads.length === 0 && (
+                <div
+                  class="px-3 py-4 text-center text-[11px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {threadPageLoading ? '加载中…' : debouncedThreadQuery ? '未找到匹配的对话' : '暂无历史对话'}
+                </div>
+              )}
+
+              {displayTotalPages > 1 && (
+                <div
+                  class="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] border-t"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     color: 'var(--text-secondary)',
                   }}
                 >
-                  {showAllThreads ? '收起 ▴' : `显示更多 (${botThreads.length - 4}) ›`}
-                </button>
+                  <button
+                    type="button"
+                    disabled={threadPage <= 1 || threadPageLoading}
+                    onClick={() => setThreadPage((p) => Math.max(1, p - 1))}
+                    class="px-2 py-0.5 rounded-md border cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    上一页
+                  </button>
+                  <span style={{ color: 'var(--text-muted)' }}>
+                    {threadPageLoading ? '加载中…' : `${threadPage} / ${displayTotalPages}`}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={threadPage >= displayTotalPages || threadPageLoading}
+                    onClick={() => setThreadPage((p) => Math.min(displayTotalPages, p + 1))}
+                    class="px-2 py-0.5 rounded-md border cursor-pointer transition disabled:opacity-40 disabled:cursor-not-allowed"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    下一页
+                  </button>
+                </div>
               )}
             </div>
           </section>

@@ -1,6 +1,6 @@
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../api/client';
 import {
   activeBot,
@@ -19,7 +19,9 @@ import {
   inThreadFindNonce,
   jumpTargetMessage,
   loadBootstrap,
+  loadOlderThreadMessages,
   memoryRevision,
+  messagePaginationByThread,
   messagesByThread,
   mobileRightOpen,
   openBotInspector,
@@ -328,6 +330,7 @@ export function ChatStream() {
       (m.role === 'activity' && Boolean(m.metadata?.context_boundary)),
   );
   const isRunning = tid ? Boolean(runningThreads.value[tid]) : false;
+  const msgPagination = tid ? messagePaginationByThread.value[tid] || null : null;
   const ctxStats = tid ? contextByThread.value[tid] || null : null;
   const steeredQueuedCount = tid ? steeredQueueByThread.value[tid] || 0 : 0;
 
@@ -355,6 +358,17 @@ export function ChatStream() {
   const [progressNow, setProgressNow] = useState(() => Date.now());
   const [applyingStarter, setApplyingStarter] = useState<string | null>(null);
   const [appliedStarterLabel, setAppliedStarterLabel] = useState<string | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const prependAnchorRef = useRef<{
+    threadId: string;
+    prevScrollHeight: number;
+    prevScrollTop: number;
+  } | null>(null);
+  const prevThreadIdRef = useRef<string | null>(null);
+  const prevFirstMsgIdRef = useRef<string | null>(null);
+  const prevLastMsgIdRef = useRef<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -410,10 +424,114 @@ export function ChatStream() {
     return () => window.clearInterval(timer);
   }, [activeProgressList.length, tid]);
 
+  const firstVisibleMsgId = visibleMessages.length > 0 ? visibleMessages[0].id : null;
+  const lastVisibleMsg =
+    visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1] : null;
+  const lastVisibleMsgId = lastVisibleMsg?.id ?? null;
+
+  async function triggerLoadOlder() {
+    if (
+      !tid ||
+      !msgPagination?.hasMore ||
+      msgPagination.loadingOlder ||
+      msgPagination.loadingInitial
+    ) {
+      return;
+    }
+    const el = scrollContainerRef.current;
+    if (el) {
+      prependAnchorRef.current = {
+        threadId: tid,
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+      };
+    }
+    const loaded = await loadOlderThreadMessages(tid);
+    if (!loaded && prependAnchorRef.current?.threadId === tid) {
+      prependAnchorRef.current = null;
+    }
+  }
+
+  function scrollToLatest(behavior: ScrollBehavior = 'smooth') {
+    stickToBottomRef.current = true;
+    setShowScrollToBottom(false);
+    endRef.current?.scrollIntoView({ behavior });
+  }
+
+  function onStreamScroll() {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distanceFromBottom < 140;
+    setShowScrollToBottom(distanceFromBottom > 420);
+    if (
+      el.scrollTop < 120 &&
+      tid &&
+      msgPagination?.hasMore &&
+      !msgPagination.loadingOlder &&
+      !msgPagination.loadingInitial
+    ) {
+      void triggerLoadOlder();
+    }
+  }
+
+  // Preserve viewport scroll anchor when older history page is prepended at the top
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    const anchor = prependAnchorRef.current;
+    if (el && anchor && anchor.threadId === tid && firstVisibleMsgId !== prevFirstMsgIdRef.current) {
+      const delta = el.scrollHeight - anchor.prevScrollHeight;
+      el.scrollTop = Math.max(0, anchor.prevScrollTop + delta);
+      prependAnchorRef.current = null;
+      prevFirstMsgIdRef.current = firstVisibleMsgId;
+      prevLastMsgIdRef.current = lastVisibleMsgId;
+      return;
+    }
+    prevFirstMsgIdRef.current = firstVisibleMsgId;
+  }, [tid, firstVisibleMsgId, visibleMessages.length]);
+
+  // Smart auto-scroll: jump to bottom on thread switch, follow new tail messages / streaming
+  // only when user hasn't scrolled up to read older history
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = scrollContainerRef.current;
+    const threadChanged = prevThreadIdRef.current !== tid;
+    if (threadChanged) {
+      prevThreadIdRef.current = tid;
+      prevLastMsgIdRef.current = lastVisibleMsgId;
+      prependAnchorRef.current = null;
+      stickToBottomRef.current = true;
+      setShowScrollToBottom(false);
+      if (el) {
+        requestAnimationFrame(() => {
+          el.scrollTop = el.scrollHeight;
+        });
+      }
+      return;
+    }
+
+    if (prependAnchorRef.current?.threadId === tid) {
+      return;
+    }
+
+    const tailChanged = lastVisibleMsgId !== prevLastMsgIdRef.current;
+    prevLastMsgIdRef.current = lastVisibleMsgId;
+
+    if (tailChanged) {
+      const isFreshUserMessage = lastVisibleMsg?.role === 'user';
+      if (stickToBottomRef.current || isFreshUserMessage) {
+        stickToBottomRef.current = true;
+        setShowScrollToBottom(false);
+        endRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }
+      return;
+    }
+
+    if (stickToBottomRef.current && (activeDrafts.length > 0 || activeProgressList.length > 0)) {
+      endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
   }, [
-    messages.length,
+    tid,
+    lastVisibleMsgId,
     activeDrafts.length,
     activeDrafts.map((d) => d.text.length).join(','),
     activeProgressList.map((p) => `${p.bot_id}:${p.phase}:${p.currentTool || ''}:${p.completedTools.length}`).join(','),
@@ -1746,11 +1864,76 @@ export function ChatStream() {
 
       {/* Airy Message Stream */}
       <div
+        ref={scrollContainerRef}
+        onScroll={onStreamScroll}
         class="flex-1 overflow-y-auto px-3 sm:px-6 py-3"
         onClick={handleMessageStreamClick}
       >
         <div class="max-w-[760px] mx-auto space-y-2.5">
-          {visibleMessages.length === 0 && activeDrafts.length === 0 && (
+          {msgPagination?.loadingInitial && visibleMessages.length === 0 && (
+            <div
+              class="flex items-center justify-center gap-2 py-12 text-xs select-none"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <span
+                class="w-3.5 h-3.5 rounded-full border-2 border-t-transparent animate-spin"
+                style={{ borderColor: 'var(--text-muted)', borderTopColor: 'transparent' }}
+              />
+              <span>正在加载对话历史…</span>
+            </div>
+          )}
+
+          {visibleMessages.length > 0 && msgPagination?.hasMore && (
+            <div class="flex justify-center pt-1 pb-2">
+              <button
+                type="button"
+                disabled={msgPagination.loadingOlder}
+                onClick={() => void triggerLoadOlder()}
+                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border text-[11px] font-medium cursor-pointer transition hover:opacity-100 opacity-90 disabled:opacity-60 disabled:cursor-wait"
+                style={{
+                  background: 'var(--bg-card)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                {msgPagination.loadingOlder ? (
+                  <>
+                    <span
+                      class="w-3 h-3 rounded-full border-2 border-t-transparent animate-spin"
+                      style={{ borderColor: 'var(--accent)', borderTopColor: 'transparent' }}
+                    />
+                    <span>正在加载更早的对话历史…</span>
+                  </>
+                ) : (
+                  <>
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M12 19V5M5 12l7-7 7 7" />
+                    </svg>
+                    <span>
+                      加载更早的历史消息
+                      {msgPagination.remainingCount > 0
+                        ? `（还有 ${msgPagination.remainingCount} 条）`
+                        : ''}
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
+          {visibleMessages.length > 0 &&
+            msgPagination &&
+            !msgPagination.hasMore &&
+            msgPagination.totalCount > 30 && (
+              <div
+                class="text-center text-[11px] py-1.5 select-none"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                — 已显示全部 {msgPagination.totalCount} 条对话历史 —
+              </div>
+            )}
+
+          {!msgPagination?.loadingInitial && visibleMessages.length === 0 && activeDrafts.length === 0 && (
             <div class="flex flex-col items-center justify-center text-center py-20 px-4">
               {room ? (
                 <BotAvatar isRoom size="xl" />
@@ -2290,6 +2473,24 @@ export function ChatStream() {
       {/* Floating Pill Composer (OpenMausBot Signature) */}
       <div class="px-3 sm:px-6 pb-4 pt-2 shrink-0">
         <form onSubmit={onSend} class="max-w-[760px] mx-auto relative">
+          {showScrollToBottom && !mentionOpen && (
+            <button
+              type="button"
+              onClick={() => scrollToLatest('smooth')}
+              class="absolute bottom-full right-0 mb-2.5 z-20 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium shadow-lg cursor-pointer transition hover:opacity-100 opacity-95"
+              style={{
+                background: 'var(--bg-modal)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-primary)',
+              }}
+              title="回到最新消息"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 5v14M19 12l-7 7-7-7" />
+              </svg>
+              <span>回到最新</span>
+            </button>
+          )}
           {mentionOpen && (
             <div
               ref={mentionBoxRef}
