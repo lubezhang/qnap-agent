@@ -1171,6 +1171,17 @@ async fn pt_sites_clash_subscription_sync_test_and_binding() {
     assert_eq!(site_view["proxy_node_name"], "香港测试节点");
     assert!(site_view["proxy_node_latency_ms"].as_u64().is_some());
 
+    // 3b. Verify empty body with Content-Type: application/json does not trigger HTTP 400
+    let empty_sync_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/app-center/pt-sites/subscription/sync")
+        .header(header::COOKIE, &session_cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::empty())
+        .unwrap();
+    let empty_sync_resp = app.clone().oneshot(empty_sync_req).await.unwrap();
+    assert_eq!(empty_sync_resp.status(), StatusCode::OK);
+
     // 4. Delete subscription and verify vault secrets & bindings cleaned up
     let (st, del_val) = send_json(
         &app,

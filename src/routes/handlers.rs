@@ -3293,7 +3293,7 @@ pub async fn put_pt_subscription(
 
 pub async fn sync_pt_subscription(
     State(state): State<AppState>,
-    body: Option<Json<TestPtSubscriptionInput>>,
+    body: axum::body::Bytes,
 ) -> Response {
     let Some(sub_url) = state
         .vault
@@ -3305,7 +3305,12 @@ pub async fn sync_pt_subscription(
     else {
         return json_err(StatusCode::BAD_REQUEST, "尚未保存 Clash 订阅链接");
     };
-    let test_url = body.as_ref().and_then(|b| b.test_url.as_deref());
+    let parsed_body = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<TestPtSubscriptionInput>(&body).ok()
+    };
+    let test_url = parsed_body.as_ref().and_then(|b| b.test_url.as_deref());
     match sync_subscription_inner(&state, &sub_url, true, test_url).await {
         Ok((overview, sync_error)) => Json(json!({
             "overview": overview,
@@ -3318,7 +3323,7 @@ pub async fn sync_pt_subscription(
 
 pub async fn test_pt_subscription(
     State(state): State<AppState>,
-    body: Option<Json<TestPtSubscriptionInput>>,
+    body: axum::body::Bytes,
 ) -> Response {
     let mut cfg = state
         .storage
@@ -3328,7 +3333,12 @@ pub async fn test_pt_subscription(
         return json_err(StatusCode::BAD_REQUEST, "当前没有可测速的订阅代理节点，请先同步订阅");
     }
     let secrets = crate::integrations::pt_sites::load_proxy_node_secrets(state.vault.as_ref());
-    let test_url = body.as_ref().and_then(|b| b.test_url.as_deref());
+    let parsed_body = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<TestPtSubscriptionInput>(&body).ok()
+    };
+    let test_url = parsed_body.as_ref().and_then(|b| b.test_url.as_deref());
     crate::integrations::pt_sites::test_proxy_nodes_latency(
         &mut cfg.subscription.nodes,
         &secrets,

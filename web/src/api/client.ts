@@ -537,6 +537,7 @@ export const api = {
       '/api/app-center/pt-sites/subscription/sync',
       {
         method: 'POST',
+        body: JSON.stringify({}),
       },
     ),
   testPtSubscription: () =>
@@ -544,6 +545,7 @@ export const api = {
       '/api/app-center/pt-sites/subscription/test',
       {
         method: 'POST',
+        body: JSON.stringify({}),
       },
     ),
   deletePtSubscription: () =>
