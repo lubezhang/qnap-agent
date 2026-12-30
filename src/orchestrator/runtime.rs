@@ -7,14 +7,15 @@
 
 use crate::adapters::llm::{
     LlmGateway, LlmImage, LlmMessage, LlmRequest, LlmRole, LlmStreamDelta, LlmToolCall, LlmUsage,
-    estimate_llm_usage,
+    estimate_llm_usage, estimate_text_tokens,
 };
 use crate::adapters::security::SandboxVault;
 use crate::config::AppConfig;
 use crate::contracts::{
     ApprovalMode, Assignment, AssignmentStatus, Authority, BotProfile, ImageAttachment,
     MessageRecord, MessageRole, PendingRequest, ProviderRecord, QuestionOption, RequestKind,
-    RoutineRecord, Thread, ThreadKind, ToolRisk, ToolSpec, TurnEvidence, UsageSource,
+    RoutineRecord, Thread, ThreadContextStats, ThreadKind, ToolRisk, ToolSpec, TurnEvidence,
+    UsageSource,
 };
 use crate::integrations::{composio, mcp_client};
 use crate::orchestrator::broker::ApprovalBroker;
@@ -229,15 +230,25 @@ impl RuntimeEngine {
         // 2. If thread is currently running, treat as `steer` (aside injection)
         if let Some(handle) = self.active_threads.get(thread_id) {
             let user_msg = self.persist_user_message(thread_id, trimmed, true, &attachments)?;
-            handle
-                .asides
-                .lock()
-                .expect("asides lock poisoned")
-                .push(effective_prompt);
+            let queued_count = {
+                let mut g = handle.asides.lock().expect("asides lock poisoned");
+                g.push(effective_prompt);
+                g.len()
+            };
+            self.bus.emit(
+                "steer.queued",
+                Some(thread_id.to_string()),
+                thread.bot_id.clone(),
+                json!({
+                    "message": user_msg,
+                    "queued_count": queued_count,
+                }),
+            );
             let resp = json!({
                 "mode": "steered",
                 "thread_id": thread_id,
                 "message": user_msg,
+                "queued_count": queued_count,
             });
             self.record_receipt(send_id, thread_id, &resp);
             return Ok(resp);
@@ -1231,10 +1242,12 @@ impl RuntimeEngine {
             &mem_ctx,
         );
 
-        // Load recent thread history
+        // Load recent thread history strictly after `context_reset_at` (Start Fresh boundary)
         let history = self
             .storage
-            .with_messages_read(|c| messages_repo::list_messages(c, &thread.id, 30))
+            .with_messages_read(|c| {
+                messages_repo::list_messages_since(c, &thread.id, thread.context_reset_at, 30)
+            })
             .unwrap_or_default();
 
         let mut llm_messages: Vec<LlmMessage> = Vec::new();
@@ -1353,15 +1366,28 @@ impl RuntimeEngine {
                 let mut g = active.asides.lock().expect("asides lock poisoned");
                 std::mem::take(&mut *g)
             };
-            for aside in pending_asides {
-                llm_messages.push(LlmMessage {
-                    role: LlmRole::User,
-                    content: format!("[主人插话补充] {aside}"),
-                    images: Vec::new(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                    name: None,
-                });
+            if !pending_asides.is_empty() {
+                let applied_count = pending_asides.len();
+                for aside in pending_asides {
+                    llm_messages.push(LlmMessage {
+                        role: LlmRole::User,
+                        content: format!("[主人插话补充] {aside}"),
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        name: None,
+                    });
+                }
+                self.bus.emit(
+                    "steer.applied",
+                    Some(thread.id.clone()),
+                    Some(bot.id.clone()),
+                    json!({
+                        "assignment_id": assignment.id,
+                        "applied_count": applied_count,
+                        "step": step + 1,
+                    }),
+                );
             }
 
             let effective_thinking = thread
@@ -1509,10 +1535,31 @@ impl RuntimeEngine {
                 final_reasoning_text.push_str(&step_reasoning);
             }
             if !step_text.is_empty() {
+                if !final_assistant_text.is_empty() && !final_assistant_text.ends_with('\n') {
+                    final_assistant_text.push_str("\n\n");
+                }
                 final_assistant_text.push_str(&step_text);
             }
 
             if step_calls.is_empty() {
+                // If the owner sent a mid-turn `steer` while the model was streaming text,
+                // do NOT drop it: append the partial assistant turn and run one more step to honor the steer.
+                let has_pending_steer = active
+                    .asides
+                    .lock()
+                    .map(|g| !g.is_empty())
+                    .unwrap_or(false);
+                if has_pending_steer && step + 1 < MAX_STEPS {
+                    llm_messages.push(LlmMessage {
+                        role: LlmRole::Assistant,
+                        content: step_text,
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        name: Some(bot.id.clone()),
+                    });
+                    continue;
+                }
                 break;
             }
 
@@ -1693,6 +1740,7 @@ impl RuntimeEngine {
                 .with_core_write(|c| core_repo::touch_thread(c, &thread.id));
 
             self.bus.flush_deltas();
+            let ctx_stats = self.compute_thread_context_stats(&thread);
             self.bus.emit(
                 "turn.completed",
                 Some(thread.id.clone()),
@@ -1700,6 +1748,7 @@ impl RuntimeEngine {
                 json!({
                     "assignment_id": assignment.id,
                     "message": msg,
+                    "context": ctx_stats,
                 }),
             );
         }
@@ -2191,5 +2240,245 @@ impl RuntimeEngine {
                 .storage
                 .with_messages_write(|c| messages_repo::insert_command_receipt(c, sid, thread_id, resp));
         }
+    }
+
+    /// Computes live context-window usage stats for a thread (respecting `context_reset_at`).
+    pub fn compute_thread_context_stats(&self, thread: &Thread) -> ThreadContextStats {
+        let model = self.resolve_effective_model_name(thread);
+        let context_limit = model_context_window_limit(&model);
+
+        let active_msgs = self
+            .storage
+            .with_messages_read(|c| {
+                messages_repo::list_messages_since(c, &thread.id, thread.context_reset_at, 30)
+            })
+            .unwrap_or_default();
+        let total_messages = self
+            .storage
+            .with_messages_read(|c| messages_repo::count_thread_messages_total(c, &thread.id))
+            .unwrap_or(0);
+
+        let conv_msgs: Vec<&MessageRecord> = active_msgs
+            .iter()
+            .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+            .collect();
+        let active_messages = conv_msgs.len();
+
+        if active_messages == 0 {
+            return ThreadContextStats {
+                thread_id: thread.id.clone(),
+                model,
+                used_tokens: 0,
+                context_limit,
+                ratio: 0.0,
+                active_messages: 0,
+                total_messages,
+                context_reset_at: thread.context_reset_at,
+                estimated: false,
+            };
+        }
+
+        let latest_usage = self
+            .storage
+            .with_core_read(|c| {
+                core_repo::latest_thread_usage_since(c, &thread.id, thread.context_reset_at)
+            })
+            .ok()
+            .flatten();
+
+        let (used_tokens, estimated) = if let Some((in_tok, out_tok, usage_at, was_est)) = latest_usage {
+            // Anchor on last observed turn input+output (which already accounts for the
+            // assistant reply persisted right after usage logging), plus any newer user messages.
+            let mut extra = 0u64;
+            for m in &conv_msgs {
+                if m.role == MessageRole::User && m.created_at > usage_at {
+                    extra = extra
+                        .saturating_add(6)
+                        .saturating_add(estimate_text_tokens(&m.content));
+                }
+            }
+            (in_tok.saturating_add(out_tok).saturating_add(extra), was_est || extra > 0)
+        } else {
+            // Estimate from base system prompt overhead (~900 tokens) + active conversation messages
+            let mut est = 900u64;
+            for m in &conv_msgs {
+                est = est
+                    .saturating_add(6)
+                    .saturating_add(estimate_text_tokens(&m.content));
+                if let Some(arr) = m.metadata.get("attachments").and_then(|v| v.as_array()) {
+                    est = est.saturating_add((arr.len() as u64) * 768);
+                }
+            }
+            (est, true)
+        };
+
+        let ratio = if context_limit > 0 {
+            (used_tokens as f64) / (context_limit as f64)
+        } else {
+            0.0
+        };
+
+        ThreadContextStats {
+            thread_id: thread.id.clone(),
+            model,
+            used_tokens,
+            context_limit,
+            ratio,
+            active_messages,
+            total_messages,
+            context_reset_at: thread.context_reset_at,
+            estimated,
+        }
+    }
+
+    /// Start Fresh: keeps all on-screen messages visible, inserts a clean visual divider,
+    /// and sets `context_reset_at` so future LLM turns only read messages sent after this point.
+    pub fn reset_thread_context(
+        &self,
+        thread_id: &str,
+    ) -> Result<(Thread, MessageRecord, ThreadContextStats)> {
+        if self.active_threads.contains_key(thread_id) {
+            bail!("当前会话正在运行中，请先中止当前轮次后再新起上下文");
+        }
+        let Some(mut thread) = self
+            .storage
+            .with_core_read(|c| core_repo::get_thread(c, thread_id))?
+        else {
+            bail!("未找到会话线程: {thread_id}");
+        };
+
+        let now = Utc::now();
+        let boundary_msg = MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            thread_id: thread.id.clone(),
+            role: MessageRole::Activity,
+            bot_id: thread.bot_id.clone(),
+            content: "新起上下文 · 以上消息仍保留在屏幕中，但不再发送给模型".into(),
+            reasoning: None,
+            metadata: json!({
+                "context_boundary": true,
+                "reset_at": now.to_rfc3339(),
+            }),
+            pending_req_id: None,
+            created_at: now,
+        };
+        self.storage
+            .with_messages_write(|c| messages_repo::insert_message(c, &boundary_msg))?;
+        self.storage
+            .with_core_write(|c| core_repo::set_thread_context_reset(c, &thread.id, Some(now)))?;
+        thread.context_reset_at = Some(now);
+        thread.updated_at = now;
+
+        let stats = self.compute_thread_context_stats(&thread);
+        self.bus.emit(
+            "thread.context_reset",
+            Some(thread.id.clone()),
+            thread.bot_id.clone(),
+            json!({
+                "thread": thread,
+                "message": boundary_msg,
+                "context": stats,
+            }),
+        );
+        Ok((thread, boundary_msg, stats))
+    }
+
+    /// Restores full history back into the model's context window by clearing `context_reset_at`.
+    pub fn restore_thread_context(
+        &self,
+        thread_id: &str,
+    ) -> Result<(Thread, ThreadContextStats)> {
+        if self.active_threads.contains_key(thread_id) {
+            bail!("当前会话正在运行中，请先中止当前轮次后再恢复上下文");
+        }
+        let Some(mut thread) = self
+            .storage
+            .with_core_read(|c| core_repo::get_thread(c, thread_id))?
+        else {
+            bail!("未找到会话线程: {thread_id}");
+        };
+        self.storage
+            .with_core_write(|c| core_repo::set_thread_context_reset(c, &thread.id, None))?;
+        thread.context_reset_at = None;
+        thread.updated_at = Utc::now();
+
+        let stats = self.compute_thread_context_stats(&thread);
+        self.bus.emit(
+            "thread.context_reset",
+            Some(thread.id.clone()),
+            thread.bot_id.clone(),
+            json!({
+                "thread": thread,
+                "restored": true,
+                "context": stats,
+            }),
+        );
+        Ok((thread, stats))
+    }
+
+    fn resolve_effective_model_name(&self, thread: &Thread) -> String {
+        if let Some(m) = thread
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return m.to_string();
+        }
+        let bot = thread
+            .bot_id
+            .as_deref()
+            .and_then(|bid| self.storage.with_core_read(|c| core_repo::get_bot(c, bid)).ok().flatten());
+        if let Some(ref b) = bot
+            && let Some(m) = b.model.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            return m.to_string();
+        }
+        let providers = self
+            .storage
+            .with_core_read(core_repo::list_providers)
+            .unwrap_or_default();
+        let prov_id = thread
+            .provider_override
+            .as_deref()
+            .or_else(|| bot.as_ref().and_then(|b| b.provider_id.as_deref()));
+        if let Some(pid) = prov_id
+            && let Some(p) = providers.iter().find(|p| p.id == pid)
+            && !p.default_model.trim().is_empty()
+        {
+            return p.default_model.clone();
+        }
+        providers
+            .iter()
+            .find(|p| p.enabled && !p.default_model.trim().is_empty())
+            .map(|p| p.default_model.clone())
+            .unwrap_or_else(|| "default".into())
+    }
+}
+
+pub fn model_context_window_limit(model: &str) -> u64 {
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("gemini-2.5")
+        || m.contains("gemini-2.0")
+        || m.contains("gemini-1.5")
+        || m.contains("gpt-4.1")
+    {
+        1_000_000
+    } else if m.contains("gpt-5") {
+        400_000
+    } else if m.contains("claude") || m.contains("o3") || m.contains("o4") || m.contains("o1") {
+        200_000
+    } else if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
+        64_000
+    } else if m.contains("deepseek")
+        || m.contains("gpt-4o")
+        || m.contains("qwen")
+        || m.contains("grok")
+        || m.contains("kimi")
+        || m.contains("glm-4")
+    {
+        128_000
+    } else {
+        128_000
     }
 }

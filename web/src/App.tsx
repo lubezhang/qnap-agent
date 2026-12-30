@@ -5,6 +5,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { BotPanel } from './components/BotPanel';
 import { BrandIcon } from './components/BrandIcon';
 import { ChatStream } from './components/ChatStream';
+import { CommandPalette } from './components/CommandPalette';
 import { CreateBotModal } from './components/CreateBotModal';
 import { InboxPanel } from './components/InboxPanel';
 import { RoutinesModal } from './components/RoutinesModal';
@@ -22,6 +23,7 @@ import {
   openSettings,
   pressure,
   rightPanelMode,
+  showCommandPalette,
   showSettings,
   showUndoDrawer,
   theme,
@@ -37,8 +39,13 @@ export function App() {
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (!authState.value.initialized || !authState.value.authenticated) return;
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        showCommandPalette.value = !showCommandPalette.value;
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ',') {
-        if (!authState.value.initialized || !authState.value.authenticated) return;
         e.preventDefault();
         if (showSettings.value) {
           showSettings.value = false;
@@ -143,6 +150,25 @@ export function App() {
         <div class="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
+            onClick={() => (showCommandPalette.value = true)}
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] cursor-pointer transition hover:opacity-100"
+            style={{
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+            title="全局搜索与命令面板 (⌘K / Ctrl+K)"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            <span class="hidden sm:inline">搜索</span>
+            <kbd class="font-mono text-[10px] opacity-75">⌘K</kbd>
+          </button>
+
+          <button
+            type="button"
             onClick={() => (showUndoDrawer.value = true)}
             class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] cursor-pointer transition"
             style={{
@@ -236,6 +262,7 @@ export function App() {
       <RoutinesModal />
       <CreateBotModal />
       <SettingsModal />
+      <CommandPalette />
 
       {/* Toast (with optional Undo action) */}
       {toastMessage.value && (

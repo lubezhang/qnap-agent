@@ -75,6 +75,7 @@ export interface Thread {
   model_override: string | null;
   thinking_override?: ThinkingLevel | null;
   approval_override: ApprovalMode | null;
+  context_reset_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -750,4 +751,33 @@ export interface UsageSummary {
   recent_events: LlmUsageEvent[];
   budget: UsageBudgetConfig;
   status: UsageBudgetStatus;
+}
+
+export interface ThreadContextStats {
+  thread_id: string;
+  model: string;
+  used_tokens: number;
+  context_limit: number;
+  ratio: number;
+  active_messages: number;
+  total_messages: number;
+  context_reset_at?: string | null;
+  estimated: boolean;
+}
+
+export interface SearchMessageHit {
+  thread_id: string;
+  thread_title: string;
+  msg_id: string;
+  role: MessageRole;
+  bot_id?: string | null;
+  bot_name?: string | null;
+  bot_emoji?: string | null;
+  snippet: string;
+  created_at: string;
+}
+
+export interface GlobalSearchResult {
+  query: string;
+  messages: SearchMessageHit[];
 }

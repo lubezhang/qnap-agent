@@ -706,6 +706,7 @@ impl TelegramBridgeService {
                 model_override: None,
                 thinking_override: None,
                 approval_override: None,
+                context_reset_at: None,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
             };
@@ -864,6 +865,7 @@ impl TelegramBridgeService {
             model_override: None,
             thinking_override: None,
             approval_override: None,
+            context_reset_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

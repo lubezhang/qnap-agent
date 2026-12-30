@@ -12,9 +12,12 @@ import {
   appendLocalMessage,
   botProgressByThread,
   bots,
+  contextByThread,
   desktopRightOpen,
   dismissedStarterThreads,
   groups,
+  inThreadFindNonce,
+  jumpTargetMessage,
   loadBootstrap,
   memoryRevision,
   messagesByThread,
@@ -23,6 +26,8 @@ import {
   openSettings,
   providers,
   quickTagsByBot,
+  resetActiveThreadContext,
+  restoreActiveThreadContext,
   rightPanelMode,
   rooms,
   runningThreads,
@@ -30,6 +35,7 @@ import {
   sendQuickPrompt,
   showCreateBot,
   showToast,
+  steeredQueueByThread,
   streamingDrafts,
   threads,
 } from '../state/store';
@@ -316,8 +322,14 @@ export function ChatStream() {
   const bot = activeBot.value;
   const tid = activeThreadId.value;
   const messages = tid ? messagesByThread.value[tid] || [] : [];
-  const visibleMessages = messages.filter((m) => m.role !== 'activity' && m.role !== 'undo');
+  const visibleMessages = messages.filter(
+    (m) =>
+      (m.role !== 'activity' && m.role !== 'undo') ||
+      (m.role === 'activity' && Boolean(m.metadata?.context_boundary)),
+  );
   const isRunning = tid ? Boolean(runningThreads.value[tid]) : false;
+  const ctxStats = tid ? contextByThread.value[tid] || null : null;
+  const steeredQueuedCount = tid ? steeredQueueByThread.value[tid] || 0 : 0;
 
   const [input, setInput] = useState('');
   const [caretPos, setCaretPos] = useState(0);
@@ -328,6 +340,9 @@ export function ChatStream() {
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
   const [findIdx, setFindIdx] = useState(0);
+  const [jumpHighlightMsgId, setJumpHighlightMsgId] = useState<string | null>(null);
+  const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const [contextBusy, setContextBusy] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [composerMultiline, setComposerMultiline] = useState(false);
   const [sending, setSending] = useState(false);
@@ -345,6 +360,7 @@ export function ChatStream() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const modelMenuRef = useRef<HTMLDivElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const mentionBoxRef = useRef<HTMLDivElement>(null);
   const mentionItemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -468,6 +484,48 @@ export function ChatStream() {
       document.removeEventListener('keydown', onDocKeyDown);
     };
   }, [modelMenuOpen]);
+
+  useEffect(() => {
+    if (!contextMenuOpen) return;
+    function onDocPointerDown(e: MouseEvent) {
+      const target = e.target as Node | null;
+      if (contextMenuRef.current && target && !contextMenuRef.current.contains(target)) {
+        setContextMenuOpen(false);
+      }
+    }
+    function onDocKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setContextMenuOpen(false);
+    }
+    document.addEventListener('mousedown', onDocPointerDown);
+    document.addEventListener('keydown', onDocKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocPointerDown);
+      document.removeEventListener('keydown', onDocKeyDown);
+    };
+  }, [contextMenuOpen]);
+
+  // Allow Command Palette (Cmd+K) to open in-thread Cmd+F search bar
+  const externalFindNonce = inThreadFindNonce.value;
+  useEffect(() => {
+    if (externalFindNonce > 0) {
+      setFindOpen(true);
+      window.setTimeout(() => findInputRef.current?.focus(), 10);
+    }
+  }, [externalFindNonce]);
+
+  // Allow Command Palette (Cmd+K) FTS5 message clicks to scroll & briefly highlight target message
+  const jumpTarget = jumpTargetMessage.value;
+  useEffect(() => {
+    if (!jumpTarget || jumpTarget.threadId !== tid) return;
+    const node = msgNodesRef.current[jumpTarget.msgId];
+    if (!node) return;
+    node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setJumpHighlightMsgId(jumpTarget.msgId);
+    const timer = window.setTimeout(() => {
+      setJumpHighlightMsgId((prev) => (prev === jumpTarget.msgId ? null : prev));
+    }, 2600);
+    return () => window.clearTimeout(timer);
+  }, [jumpTarget?.nonce, tid, visibleMessages.length]);
 
   useEffect(() => {
     if (!activeHitId) return;
@@ -1732,6 +1790,51 @@ export function ChatStream() {
               </div>
             ) : null;
 
+            if (m.role === 'activity' && m.metadata?.context_boundary) {
+              const isLatestReset =
+                Boolean(thread?.context_reset_at) &&
+                String(m.metadata?.reset_at || '') === String(thread?.context_reset_at || '');
+              return (
+                <div key={m.id}>
+                  {dividerNode}
+                  <div class="my-3 flex items-center gap-3 select-none">
+                    <div class="flex-1 h-px" style={{ background: 'var(--border-strong)' }} />
+                    <div
+                      class="inline-flex items-center gap-2 px-3 py-1 rounded-full border text-[11px]"
+                      style={{
+                        background: 'var(--bg-card)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      <span>✨ 新起上下文 · 以上消息不再发给模型</span>
+                      {isLatestReset && tid && !isRunning && (
+                        <button
+                          type="button"
+                          disabled={contextBusy}
+                          onClick={async () => {
+                            if (contextBusy) return;
+                            setContextBusy(true);
+                            try {
+                              await restoreActiveThreadContext(tid);
+                            } catch (err: any) {
+                              showToast(err?.message || '恢复上下文失败', 'error');
+                            } finally {
+                              setContextBusy(false);
+                            }
+                          }}
+                          class="underline cursor-pointer disabled:opacity-50"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          恢复以上上下文
+                        </button>
+                      )}
+                    </div>
+                    <div class="flex-1 h-px" style={{ background: 'var(--border-strong)' }} />
+                  </div>
+                </div>
+              );
+            }
             if (m.role === 'approval' || m.role === 'question') {
               return (
                 <div key={m.id}>
@@ -1760,7 +1863,7 @@ export function ChatStream() {
 
             const isUser = m.role === 'user';
             const senderBot = m.bot_id ? bots.value.find((b) => b.id === m.bot_id) : null;
-            const isFindMatch = activeHitId === m.id;
+            const isFindMatch = activeHitId === m.id || jumpHighlightMsgId === m.id;
 
             return (
               <div
@@ -1895,7 +1998,10 @@ export function ChatStream() {
                       ))}
 
                       {m.metadata?.steered && (
-                        <div class="text-[10px] mt-1 opacity-75">已作为运行中插话注入</div>
+                        <div class="inline-flex items-center gap-1 text-[10px] mt-1 px-1.5 py-0.5 rounded-full bg-black/15 opacity-90">
+                          <span>↪</span>
+                          <span>运行中插话纠偏</span>
+                        </div>
                       )}
                     </div>
 
@@ -2489,6 +2595,33 @@ export function ChatStream() {
             </div>
           )}
 
+          {/* Live Mid-Turn Steer Banner when Bot is actively running */}
+          {isRunning && (
+            <div
+              class="mb-2 px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-[11px]"
+              style={{
+                background: 'var(--accent-soft)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <span
+                  class="inline-block w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
+                  style={{ background: 'var(--accent)' }}
+                />
+                <span class="truncate">
+                  {steeredQueuedCount > 0
+                    ? `已排队 ${steeredQueuedCount} 条插话纠偏，当前步骤结束后将自动融入模型上下文`
+                    : '处理中 · 直接输入并发送即可实时插话纠偏（Steer），无需打断'}
+                </span>
+              </div>
+              <span class="font-mono text-[10px] shrink-0" style={{ color: 'var(--accent)' }}>
+                STEER
+              </span>
+            </div>
+          )}
+
           {/* Adaptive Per-Bot Quick Tags Bar above composer (hidden when empty) */}
           {showQuickTagsBar && (
             <div class="group/qtags mb-2 flex items-center gap-1.5 px-1">
@@ -2734,52 +2867,222 @@ export function ChatStream() {
               }
             />
 
-            {(isRunning || input.trim().length > 0 || readyAttachments.length > 0) && (
-              <div class="flex items-center gap-1.5 shrink-0">
-                {isRunning && (
-                  <button
-                    type="button"
-                    onClick={onInterrupt}
-                    class="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer transition hover:opacity-90 active:scale-95"
-                    style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
-                    title="中止当前轮次"
-                    aria-label="中止当前轮次"
-                  >
-                    <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor">
-                      <rect width="10" height="10" x="1" y="1" rx="2" />
-                    </svg>
-                  </button>
-                )}
+            <div class="flex items-center gap-1.5 shrink-0">
+              {/* Context Window Gauge + Start Fresh Popover */}
+              {tid && (
+                <div class="relative" ref={contextMenuRef}>
+                  {(() => {
+                    const ratio = Math.min(1, Math.max(0, ctxStats?.ratio || 0));
+                    const pct = Math.round(ratio * 100);
+                    const radius = 7.5;
+                    const circumference = 2 * Math.PI * radius;
+                    const strokeOffset = circumference * (1 - ratio);
+                    const gaugeColor =
+                      ratio >= 0.85
+                        ? '#ef4444'
+                        : ratio >= 0.6
+                          ? 'var(--warn)'
+                          : ratio > 0
+                            ? 'var(--accent)'
+                            : 'var(--text-muted)';
+                    const fmtTok = (n: number) =>
+                      n >= 1_000_000
+                        ? `${(n / 1_000_000).toFixed(1)}M`
+                        : n >= 1_000
+                          ? `${(n / 1_000).toFixed(1)}K`
+                          : String(n);
+                    return (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setContextMenuOpen((v) => !v)}
+                          class="w-8 h-8 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:bg-[var(--bg-hover)]"
+                          title={
+                            ctxStats
+                              ? `上下文占用 ${pct}%（${fmtTok(ctxStats.used_tokens)} / ${fmtTok(ctxStats.context_limit)} tokens）· 点击管理或新起上下文`
+                              : '上下文窗口管理（点击新起上下文 Start Fresh）'
+                          }
+                          aria-label="上下文窗口管理"
+                        >
+                          <svg width="20" height="20" viewBox="0 0 20 20" class="-rotate-90">
+                            <circle
+                              cx="10"
+                              cy="10"
+                              r={radius}
+                              fill="none"
+                              stroke="var(--border-strong)"
+                              strokeWidth="2.2"
+                            />
+                            <circle
+                              cx="10"
+                              cy="10"
+                              r={radius}
+                              fill="none"
+                              stroke={gaugeColor}
+                              strokeWidth="2.2"
+                              strokeLinecap="round"
+                              strokeDasharray={circumference}
+                              strokeDashoffset={strokeOffset}
+                            />
+                          </svg>
+                        </button>
 
-                {(input.trim().length > 0 || readyAttachments.length > 0) && (
-                  <button
-                    type="submit"
-                    disabled={!canSend}
-                    class="om-composer-send-btn disabled:opacity-45"
-                    style={{
-                      background: 'var(--composer-send-default)',
-                      color: '#ffffff',
-                    }}
-                    title={isRunning ? '发送插话' : '发送消息'}
-                    aria-label={isRunning ? '发送插话' : '发送消息'}
+                        {contextMenuOpen && (
+                          <div
+                            class="om-popover-up absolute right-0 bottom-full mb-2.5 z-40 w-72 rounded-2xl border p-3.5 shadow-2xl text-xs space-y-2.5"
+                            style={{
+                              background: 'var(--bg-modal)',
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            <div class="flex items-center justify-between gap-2">
+                              <span class="font-semibold">上下文窗口占用</span>
+                              <span class="font-mono text-[11px]" style={{ color: gaugeColor }}>
+                                {pct}%
+                              </span>
+                            </div>
+
+                            <div
+                              class="h-1.5 rounded-full overflow-hidden"
+                              style={{ background: 'var(--bg-elevated)' }}
+                            >
+                              <div
+                                class="h-full rounded-full transition-all"
+                                style={{ width: `${Math.max(ratio > 0 ? 3 : 0, pct)}%`, background: gaugeColor }}
+                              />
+                            </div>
+
+                            <div class="space-y-1 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                              <div class="flex items-center justify-between gap-2">
+                                <span>当前模型</span>
+                                <span class="font-mono truncate max-w-[160px]">
+                                  {ctxStats?.model || resolvedProvider || '默认'}
+                                </span>
+                              </div>
+                              <div class="flex items-center justify-between gap-2">
+                                <span>已用 / 窗口上限</span>
+                                <span class="font-mono">
+                                  {fmtTok(ctxStats?.used_tokens || 0)} / {fmtTok(ctxStats?.context_limit || 128000)}
+                                  {ctxStats?.estimated ? ' (估)' : ''}
+                                </span>
+                              </div>
+                              <div class="flex items-center justify-between gap-2">
+                                <span>生效消息 / 历史总数</span>
+                                <span class="font-mono">
+                                  {ctxStats?.active_messages ?? 0} / {ctxStats?.total_messages ?? messages.length} 条
+                                </span>
+                              </div>
+                            </div>
+
+                            <div
+                              class="pt-2 border-t space-y-1.5"
+                              style={{ borderColor: 'var(--border-subtle)' }}
+                            >
+                              <button
+                                type="button"
+                                disabled={isRunning || contextBusy}
+                                onClick={async () => {
+                                  if (!tid || isRunning || contextBusy) return;
+                                  setContextBusy(true);
+                                  try {
+                                    await resetActiveThreadContext(tid);
+                                    setContextMenuOpen(false);
+                                  } catch (err: any) {
+                                    showToast(err?.message || '新起上下文失败', 'error');
+                                  } finally {
+                                    setContextBusy(false);
+                                  }
+                                }}
+                                class="w-full px-3 py-2 rounded-xl text-xs font-medium cursor-pointer disabled:opacity-45 transition"
+                                style={{
+                                  background: 'var(--accent)',
+                                  color: '#061512',
+                                }}
+                              >
+                                {contextBusy ? '处理中…' : '✨ 新起上下文（Start Fresh）'}
+                              </button>
+                              <div class="text-[10.5px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                                保留屏幕上所有历史聊天记录，但清空模型记忆窗口，大幅节省 Token 并避免长对话跑偏。
+                              </div>
+
+                              {thread?.context_reset_at && (
+                                <button
+                                  type="button"
+                                  disabled={isRunning || contextBusy}
+                                  onClick={async () => {
+                                    if (!tid || isRunning || contextBusy) return;
+                                    setContextBusy(true);
+                                    try {
+                                      await restoreActiveThreadContext(tid);
+                                      setContextMenuOpen(false);
+                                    } catch (err: any) {
+                                      showToast(err?.message || '恢复上下文失败', 'error');
+                                    } finally {
+                                      setContextBusy(false);
+                                    }
+                                  }}
+                                  class="w-full px-3 py-1.5 rounded-xl border text-[11px] cursor-pointer disabled:opacity-45 hover:bg-[var(--bg-hover)]"
+                                  style={{
+                                    borderColor: 'var(--border-subtle)',
+                                    color: 'var(--text-secondary)',
+                                  }}
+                                >
+                                  恢复完整历史上下文
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+              )}
+
+              {isRunning && (
+                <button
+                  type="button"
+                  onClick={onInterrupt}
+                  class="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer transition hover:opacity-90 active:scale-95"
+                  style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
+                  title="中止当前轮次"
+                  aria-label="中止当前轮次"
+                >
+                  <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor">
+                    <rect width="10" height="10" x="1" y="1" rx="2" />
+                  </svg>
+                </button>
+              )}
+
+              {(input.trim().length > 0 || readyAttachments.length > 0) && (
+                <button
+                  type="submit"
+                  disabled={!canSend}
+                  class="om-composer-send-btn disabled:opacity-45"
+                  style={{
+                    background: isRunning ? 'var(--accent)' : 'var(--composer-send-default)',
+                    color: isRunning ? '#061512' : '#ffffff',
+                  }}
+                  title={isRunning ? '发送插话纠偏 (Steer)' : '发送消息'}
+                  aria-label={isRunning ? '发送插话纠偏' : '发送消息'}
+                >
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
                   >
-                    <svg
-                      width="16"
-                      height="16"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M12 19V5" />
-                      <path d="m5 12 7-7 7 7" />
-                    </svg>
-                  </button>
-                )}
-              </div>
-            )}
+                    <path d="M12 19V5" />
+                    <path d="m5 12 7-7 7 7" />
+                  </svg>
+                </button>
+              )}
+            </div>
           </div>
         </form>
       </div>

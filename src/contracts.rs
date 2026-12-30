@@ -167,6 +167,8 @@ pub struct Thread {
     #[serde(default)]
     pub thinking_override: Option<String>,
     pub approval_override: Option<ApprovalMode>,
+    #[serde(default)]
+    pub context_reset_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1401,4 +1403,42 @@ pub struct UsageSummary {
     pub recent_events: Vec<LlmUsageEvent>,
     pub budget: UsageBudgetConfig,
     pub status: UsageBudgetStatus,
+}
+
+// --- Thread Context Window Stats & Global Command Palette Search ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadContextStats {
+    pub thread_id: String,
+    pub model: String,
+    pub used_tokens: u64,
+    pub context_limit: u64,
+    pub ratio: f64,
+    pub active_messages: usize,
+    pub total_messages: usize,
+    #[serde(default)]
+    pub context_reset_at: Option<DateTime<Utc>>,
+    pub estimated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchMessageHit {
+    pub thread_id: String,
+    pub thread_title: String,
+    pub msg_id: String,
+    pub role: MessageRole,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub bot_name: Option<String>,
+    #[serde(default)]
+    pub bot_emoji: Option<String>,
+    pub snippet: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalSearchResult {
+    pub query: String,
+    pub messages: Vec<SearchMessageHit>,
 }

@@ -72,14 +72,16 @@ pub fn clear_pending_req(conn: &Connection, req_id: &str, resolution_meta: &Valu
 }
 
 pub fn list_messages(conn: &Connection, thread_id: &str, limit: usize) -> Result<Vec<MessageRecord>> {
-    let mut stmt = conn.prepare(
-        "SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
-         FROM (
-            SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
-            FROM messages WHERE thread_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2
-         ) ORDER BY created_at ASC, id ASC",
-    )?;
-    let rows = stmt.query_map(params![thread_id, limit as i64], |r| {
+    list_messages_since(conn, thread_id, None, limit)
+}
+
+pub fn list_messages_since(
+    conn: &Connection,
+    thread_id: &str,
+    after: Option<DateTime<Utc>>,
+    limit: usize,
+) -> Result<Vec<MessageRecord>> {
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<MessageRecord> {
         let meta_str: String = r.get(6)?;
         Ok(MessageRecord {
             thread_id: r.get(0)?,
@@ -92,12 +94,121 @@ pub fn list_messages(conn: &Connection, thread_id: &str, limit: usize) -> Result
             pending_req_id: r.get(7)?,
             created_at: parse_dt(&r.get::<_, String>(8)?),
         })
-    })?;
+    };
+
     let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+    if let Some(since) = after {
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
+             FROM (
+                SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
+                FROM messages
+                WHERE thread_id = ?1 AND created_at > ?2
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?3
+             ) ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id, since.to_rfc3339(), limit as i64], map_row)?;
+        for r in rows {
+            out.push(r?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
+             FROM (
+                SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
+                FROM messages WHERE thread_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2
+             ) ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id, limit as i64], map_row)?;
+        for r in rows {
+            out.push(r?);
+        }
     }
     Ok(out)
+}
+
+pub fn count_thread_messages_total(conn: &Connection, thread_id: &str) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND role IN ('user', 'assistant')",
+        params![thread_id],
+        |r| r.get(0),
+    )?;
+    Ok(n.max(0) as usize)
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalFtsHit {
+    pub thread_id: String,
+    pub msg_id: String,
+    pub role: MessageRole,
+    pub bot_id: Option<String>,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Global command-palette search over `messages_fts` (CJK Bigram FTS5) with automatic
+/// substring fallback for very short or symbolic queries that FTS5 skips.
+pub fn search_messages_global(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<GlobalFtsHit>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::new();
+    let fts_q = cjk_fts_query(trimmed);
+    if !fts_q.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT m.thread_id, m.id, m.role, m.bot_id, m.content, m.created_at
+             FROM messages_fts f
+             JOIN messages m ON m.thread_id = f.thread_id AND m.id = f.msg_id
+             WHERE messages_fts MATCH ?1
+             ORDER BY bm25(messages_fts), m.created_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fts_q, limit as i64], |r| {
+            Ok(GlobalFtsHit {
+                thread_id: r.get(0)?,
+                msg_id: r.get(1)?,
+                role: MessageRole::from_str_lossy(&r.get::<_, String>(2)?),
+                bot_id: r.get(3)?,
+                content: r.get(4)?,
+                created_at: parse_dt(&r.get::<_, String>(5)?),
+            })
+        })?;
+        for r in rows {
+            hits.push(r?);
+        }
+    }
+
+    if hits.is_empty() {
+        let like_pat = format!("%{}%", trimmed.replace('%', "\\%").replace('_', "\\_"));
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, id, role, bot_id, content, created_at
+             FROM messages
+             WHERE role IN ('user', 'assistant')
+               AND content LIKE ?1 ESCAPE '\\'
+             ORDER BY created_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![like_pat, limit as i64], |r| {
+            Ok(GlobalFtsHit {
+                thread_id: r.get(0)?,
+                msg_id: r.get(1)?,
+                role: MessageRole::from_str_lossy(&r.get::<_, String>(2)?),
+                bot_id: r.get(3)?,
+                content: r.get(4)?,
+                created_at: parse_dt(&r.get::<_, String>(5)?),
+            })
+        })?;
+        for r in rows {
+            hits.push(r?);
+        }
+    }
+    Ok(hits)
 }
 
 pub fn delete_thread_messages(conn: &Connection, thread_id: &str) -> Result<()> {

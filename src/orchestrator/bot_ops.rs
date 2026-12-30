@@ -268,6 +268,7 @@ pub fn create_bot_flow(
         model_override: None,
         thinking_override: None,
         approval_override: None,
+        context_reset_at: None,
         created_at: now,
         updated_at: now,
     };

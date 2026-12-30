@@ -14,6 +14,7 @@ import type {
   SystemPressure,
   TelegramChannelView,
   Thread,
+  ThreadContextStats,
   ToolSpec,
   UndoEntry,
   UpdateStatus,
@@ -60,6 +61,8 @@ export interface BotTurnProgress {
 
 export const activeThreadId = signal<string | null>(null);
 export const messagesByThread = signal<Record<string, MessageRecord[]>>({});
+export const contextByThread = signal<Record<string, ThreadContextStats>>({});
+export const steeredQueueByThread = signal<Record<string, number>>({});
 export const runningThreads = signal<Record<string, boolean>>({});
 export const botProgressByThread = signal<Record<string, Record<string, BotTurnProgress>>>({});
 export const streamingDrafts = signal<
@@ -85,6 +88,11 @@ export const routinesFilterBotId = signal<string>('');
 export const routinesOpenNew = signal<boolean>(false);
 export const showCreateBot = signal<boolean>(false);
 export const showUndoDrawer = signal<boolean>(false);
+export const showCommandPalette = signal<boolean>(false);
+export const jumpTargetMessage = signal<{ threadId: string; msgId: string; nonce: number } | null>(
+  null,
+);
+export const inThreadFindNonce = signal<number>(0);
 export const desktopRightOpen = signal<boolean>(true);
 export const mobileLeftOpen = signal<boolean>(false);
 export const mobileRightOpen = signal<boolean>(false);
@@ -431,6 +439,38 @@ export async function loadThreadMessages(threadId: string) {
     ...messagesByThread.value,
     [threadId]: res.messages,
   };
+  if (res.context) {
+    contextByThread.value = {
+      ...contextByThread.value,
+      [threadId]: res.context,
+    };
+  }
+}
+
+export async function jumpToMessageHit(threadId: string, msgId: string) {
+  await selectThread(threadId);
+  jumpTargetMessage.value = { threadId, msgId, nonce: Date.now() };
+}
+
+export async function resetActiveThreadContext(threadId: string) {
+  const res = await api.resetThreadContext(threadId);
+  threads.value = threads.value.map((t) => (t.id === res.thread.id ? res.thread : t));
+  appendLocalMessage(threadId, res.message);
+  contextByThread.value = {
+    ...contextByThread.value,
+    [threadId]: res.context,
+  };
+  showToast('已新起上下文：屏幕历史仍保留，模型将从此处重新开始理解');
+}
+
+export async function restoreActiveThreadContext(threadId: string) {
+  const res = await api.restoreThreadContext(threadId);
+  threads.value = threads.value.map((t) => (t.id === res.thread.id ? res.thread : t));
+  contextByThread.value = {
+    ...contextByThread.value,
+    [threadId]: res.context,
+  };
+  showToast('已恢复完整历史上下文');
 }
 
 export function appendLocalMessage(threadId: string, msg: MessageRecord) {
@@ -472,6 +512,9 @@ export function connectSse() {
     'bot.deleted',
     'groups.updated',
     'thread.created',
+    'thread.context_reset',
+    'steer.queued',
+    'steer.applied',
     'routine.created',
     'routine.updated',
     'routine.deleted',
@@ -687,10 +730,58 @@ function reduceRuntimeEvent(type: string, ev: any) {
         const remaining = Object.keys(botProgressByThread.value[threadId] || {}).length;
         if (remaining === 0) {
           runningThreads.value = { ...runningThreads.value, [threadId]: false };
+          if (steeredQueueByThread.value[threadId]) {
+            const nextSteer = { ...steeredQueueByThread.value };
+            delete nextSteer[threadId];
+            steeredQueueByThread.value = nextSteer;
+          }
         }
         if (payload.message) {
           appendLocalMessage(threadId, payload.message as MessageRecord);
         }
+        if (payload.context) {
+          contextByThread.value = {
+            ...contextByThread.value,
+            [threadId]: payload.context as ThreadContextStats,
+          };
+        }
+      }
+      break;
+    }
+    case 'thread.context_reset': {
+      const updated = payload?.thread as Thread | undefined;
+      if (updated?.id) {
+        threads.value = threads.value.map((t) => (t.id === updated.id ? updated : t));
+      }
+      if (threadId && payload?.message) {
+        appendLocalMessage(threadId, payload.message as MessageRecord);
+      }
+      if (threadId && payload?.context) {
+        contextByThread.value = {
+          ...contextByThread.value,
+          [threadId]: payload.context as ThreadContextStats,
+        };
+      }
+      break;
+    }
+    case 'steer.queued': {
+      if (threadId) {
+        if (payload?.message) {
+          appendLocalMessage(threadId, payload.message as MessageRecord);
+        }
+        const count = Number(payload?.queued_count || 1);
+        steeredQueueByThread.value = {
+          ...steeredQueueByThread.value,
+          [threadId]: Math.max(1, count),
+        };
+      }
+      break;
+    }
+    case 'steer.applied': {
+      if (threadId && steeredQueueByThread.value[threadId]) {
+        const nextSteer = { ...steeredQueueByThread.value };
+        delete nextSteer[threadId];
+        steeredQueueByThread.value = nextSteer;
       }
       break;
     }

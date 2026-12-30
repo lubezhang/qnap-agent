@@ -90,6 +90,16 @@ pub fn build_router(state: AppState) -> Router {
         // Threads & Turns
         .route("/api/threads/{thread_id}", patch(handlers::patch_thread).delete(handlers::delete_thread))
         .route("/api/threads/{thread_id}/messages", get(handlers::list_messages))
+        .route("/api/threads/{thread_id}/context", get(handlers::get_thread_context))
+        .route(
+            "/api/threads/{thread_id}/context/reset",
+            post(handlers::reset_thread_context),
+        )
+        .route(
+            "/api/threads/{thread_id}/context/restore",
+            post(handlers::restore_thread_context),
+        )
+        .route("/api/search", get(handlers::global_search))
         .route("/api/threads/{thread_id}/turns", post(handlers::submit_turn))
         .route("/api/threads/{thread_id}/interrupt", post(handlers::interrupt_turn))
         // Image Attachments (stored strictly under ${DATA_DIR}/uploads/)

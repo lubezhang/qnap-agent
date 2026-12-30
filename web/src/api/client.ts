@@ -4,6 +4,7 @@ import type {
   BotProfile,
   ComposioAppRecord,
   ComposioToolkitSearchResult,
+  GlobalSearchResult,
   ImageAttachment,
   JournalEntry,
   McpServerRecord,
@@ -23,6 +24,7 @@ import type {
   RoutingMode,
   TelegramChannelView,
   Thread,
+  ThreadContextStats,
   UndoEntry,
   UpdateConfigInput,
   UpdateStatus,
@@ -240,7 +242,25 @@ export const api = {
       method: 'DELETE',
     }),
   listMessages: (threadId: string) =>
-    request<{ messages: MessageRecord[] }>(`/api/threads/${encodeURIComponent(threadId)}/messages`),
+    request<{ messages: MessageRecord[]; context?: ThreadContextStats | null }>(
+      `/api/threads/${encodeURIComponent(threadId)}/messages`,
+    ),
+  getThreadContext: (threadId: string) =>
+    request<ThreadContextStats>(`/api/threads/${encodeURIComponent(threadId)}/context`),
+  resetThreadContext: (threadId: string) =>
+    request<{ thread: Thread; message: MessageRecord; context: ThreadContextStats }>(
+      `/api/threads/${encodeURIComponent(threadId)}/context/reset`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  restoreThreadContext: (threadId: string) =>
+    request<{ thread: Thread; context: ThreadContextStats }>(
+      `/api/threads/${encodeURIComponent(threadId)}/context/restore`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  globalSearch: (q: string, limit = 20) =>
+    request<GlobalSearchResult>(
+      `/api/search?q=${encodeURIComponent(q)}&limit=${encodeURIComponent(String(limit))}`,
+    ),
   uploadImage: async (file: File): Promise<ImageAttachment> => {
     const qs = new URLSearchParams();
     if (file.name) qs.set('filename', file.name);

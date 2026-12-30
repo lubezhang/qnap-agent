@@ -529,6 +529,7 @@ pub fn delete_room(conn: &Connection, id: &str) -> Result<bool> {
 fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
     let kind_str: String = r.get(1)?;
     let approval_opt: Option<String> = r.get(10)?;
+    let reset_opt: Option<String> = r.get(14)?;
     Ok(Thread {
         id: r.get(0)?,
         kind: match kind_str.as_str() {
@@ -544,6 +545,7 @@ fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         provider_override: r.get(8)?,
         model_override: r.get(9)?,
         approval_override: approval_opt.as_deref().map(ApprovalMode::from_str_lossy),
+        context_reset_at: reset_opt.as_deref().map(parse_dt),
         created_at: parse_dt(&r.get::<_, String>(11)?),
         updated_at: parse_dt(&r.get::<_, String>(12)?),
         thinking_override: r.get(13)?,
@@ -554,7 +556,7 @@ pub fn list_threads(conn: &Connection) -> Result<Vec<Thread>> {
     let mut stmt = conn.prepare(
         "SELECT id, kind, bot_id, room_id, title, is_main, pinned, archived,
                 provider_override, model_override, approval_override, created_at, updated_at,
-                thinking_override
+                thinking_override, context_reset_at
          FROM threads ORDER BY pinned DESC, updated_at DESC",
     )?;
     let rows = stmt.query_map([], map_thread_row)?;
@@ -569,7 +571,7 @@ pub fn get_thread(conn: &Connection, id: &str) -> Result<Option<Thread>> {
     conn.query_row(
         "SELECT id, kind, bot_id, room_id, title, is_main, pinned, archived,
                 provider_override, model_override, approval_override, created_at, updated_at,
-                thinking_override
+                thinking_override, context_reset_at
          FROM threads WHERE id = ?1",
         params![id],
         map_thread_row,
@@ -587,8 +589,8 @@ pub fn upsert_thread(conn: &Connection, thread: &Thread) -> Result<()> {
         "INSERT INTO threads
             (id, kind, bot_id, room_id, title, is_main, pinned, archived,
              provider_override, model_override, approval_override, created_at, updated_at,
-             thinking_override)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             thinking_override, context_reset_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             pinned = excluded.pinned,
@@ -597,6 +599,7 @@ pub fn upsert_thread(conn: &Connection, thread: &Thread) -> Result<()> {
             model_override = excluded.model_override,
             approval_override = excluded.approval_override,
             thinking_override = excluded.thinking_override,
+            context_reset_at = excluded.context_reset_at,
             updated_at = excluded.updated_at",
         params![
             thread.id,
@@ -613,6 +616,23 @@ pub fn upsert_thread(conn: &Connection, thread: &Thread) -> Result<()> {
             thread.created_at.to_rfc3339(),
             thread.updated_at.to_rfc3339(),
             thread.thinking_override,
+            thread.context_reset_at.map(|d| d.to_rfc3339()),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn set_thread_context_reset(
+    conn: &Connection,
+    thread_id: &str,
+    reset_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE threads SET context_reset_at = ?2, updated_at = ?3 WHERE id = ?1",
+        params![
+            thread_id,
+            reset_at.map(|d| d.to_rfc3339()),
+            Utc::now().to_rfc3339(),
         ],
     )?;
     Ok(())
@@ -1667,4 +1687,51 @@ pub fn prune_llm_usage_events_before(conn: &Connection, cutoff_rfc3339: &str) ->
 pub fn clear_llm_usage_events(conn: &Connection) -> Result<usize> {
     let n = conn.execute("DELETE FROM llm_usage_events", [])?;
     Ok(n)
+}
+
+/// Returns `(input_tokens, output_tokens, created_at)` from the most recent LLM call
+/// in `thread_id` after `since` (if any), used to anchor the Context Gauge accurately.
+pub fn latest_thread_usage_since(
+    conn: &Connection,
+    thread_id: &str,
+    since: Option<DateTime<Utc>>,
+) -> Result<Option<(u64, u64, DateTime<Utc>, bool)>> {
+    let row = if let Some(after) = since {
+        conn.query_row(
+            "SELECT input_tokens, output_tokens, created_at, estimated
+             FROM llm_usage_events
+             WHERE thread_id = ?1 AND created_at > ?2
+             ORDER BY created_at DESC
+             LIMIT 1",
+            params![thread_id, after.to_rfc3339()],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    parse_dt(&r.get::<_, String>(2)?),
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            },
+        )
+        .optional()?
+    } else {
+        conn.query_row(
+            "SELECT input_tokens, output_tokens, created_at, estimated
+             FROM llm_usage_events
+             WHERE thread_id = ?1
+             ORDER BY created_at DESC
+             LIMIT 1",
+            params![thread_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    parse_dt(&r.get::<_, String>(2)?),
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            },
+        )
+        .optional()?
+    };
+    Ok(row)
 }

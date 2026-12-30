@@ -517,6 +517,16 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 11 {
+        // Schema v11: Per-thread Start Fresh context reset boundary (`context_reset_at`)
+        let _ = conn.execute("ALTER TABLE threads ADD COLUMN context_reset_at TEXT", []);
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
+            params![now],
+        )?;
+    }
+
     seed_defaults(conn)?;
 
     Ok(())

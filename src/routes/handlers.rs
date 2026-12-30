@@ -1098,6 +1098,7 @@ pub async fn create_room(
         model_override: None,
         thinking_override: None,
         approval_override: None,
+        context_reset_at: None,
         created_at: now,
         updated_at: now,
     };
@@ -1224,6 +1225,7 @@ pub async fn create_bot_thread(
         model_override: None,
         thinking_override: None,
         approval_override: None,
+        context_reset_at: None,
         created_at: now,
         updated_at: now,
     };
@@ -1322,13 +1324,183 @@ pub async fn list_messages(
     Query(q): Query<LimitQuery>,
 ) -> Response {
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let context = state
+        .storage
+        .with_core_read(|c| core_repo::get_thread(c, &thread_id))
+        .ok()
+        .flatten()
+        .map(|t| state.runtime.compute_thread_context_stats(&t));
     match state
         .storage
         .with_messages_read(|c| messages_repo::list_messages(c, &thread_id, limit))
     {
-        Ok(msgs) => Json(json!({ "messages": msgs })).into_response(),
+        Ok(msgs) => Json(json!({
+            "messages": msgs,
+            "context": context,
+        }))
+        .into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+pub async fn get_thread_context(
+    State(state): State<AppState>,
+    AxumPath(thread_id): AxumPath<String>,
+) -> Response {
+    let Ok(Some(thread)) = state
+        .storage
+        .with_core_read(|c| core_repo::get_thread(c, &thread_id))
+    else {
+        return json_err(StatusCode::NOT_FOUND, format!("未找到会话线程: {thread_id}"));
+    };
+    Json(state.runtime.compute_thread_context_stats(&thread)).into_response()
+}
+
+pub async fn reset_thread_context(
+    State(state): State<AppState>,
+    AxumPath(thread_id): AxumPath<String>,
+) -> Response {
+    match state.runtime.reset_thread_context(&thread_id) {
+        Ok((thread, message, context)) => Json(json!({
+            "thread": thread,
+            "message": message,
+            "context": context,
+        }))
+        .into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("未找到") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::CONFLICT
+            };
+            json_err(status, msg)
+        }
+    }
+}
+
+pub async fn restore_thread_context(
+    State(state): State<AppState>,
+    AxumPath(thread_id): AxumPath<String>,
+) -> Response {
+    match state.runtime.restore_thread_context(&thread_id) {
+        Ok((thread, context)) => Json(json!({
+            "thread": thread,
+            "context": context,
+        }))
+        .into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("未找到") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::CONFLICT
+            };
+            json_err(status, msg)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GlobalSearchQuery {
+    pub q: Option<String>,
+    pub limit: Option<usize>,
+}
+
+pub async fn global_search(
+    State(state): State<AppState>,
+    Query(params): Query<GlobalSearchQuery>,
+) -> Response {
+    let query = params.q.unwrap_or_default();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Json(crate::contracts::GlobalSearchResult {
+            query: String::new(),
+            messages: Vec::new(),
+        })
+        .into_response();
+    }
+    let limit = params.limit.unwrap_or(20).clamp(1, 50);
+
+    let hits = match state
+        .storage
+        .with_messages_read(|c| messages_repo::search_messages_global(c, trimmed, limit))
+    {
+        Ok(h) => h,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let (threads, bots) = match state.storage.with_core_read(|c| {
+        Ok((core_repo::list_threads(c)?, core_repo::list_bots(c)?))
+    }) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let thread_map: std::collections::HashMap<String, crate::contracts::Thread> =
+        threads.into_iter().map(|t| (t.id.clone(), t)).collect();
+    let bot_map: std::collections::HashMap<String, crate::contracts::BotProfile> =
+        bots.into_iter().map(|b| (b.id.clone(), b)).collect();
+
+    let messages = hits
+        .into_iter()
+        .map(|h| {
+            let t = thread_map.get(&h.thread_id);
+            let effective_bot_id = h
+                .bot_id
+                .clone()
+                .or_else(|| t.and_then(|tr| tr.bot_id.clone()));
+            let b = effective_bot_id.as_deref().and_then(|id| bot_map.get(id));
+            let thread_title = t
+                .map(|tr| tr.title.clone())
+                .unwrap_or_else(|| h.thread_id.clone());
+            crate::contracts::SearchMessageHit {
+                thread_id: h.thread_id,
+                thread_title,
+                msg_id: h.msg_id,
+                role: h.role,
+                bot_id: effective_bot_id,
+                bot_name: b.map(|x| x.name.clone()),
+                bot_emoji: b.map(|x| x.emoji.clone()),
+                snippet: make_search_snippet(&h.content, trimmed, 110),
+                created_at: h.created_at,
+            }
+        })
+        .collect();
+
+    Json(crate::contracts::GlobalSearchResult {
+        query: trimmed.to_string(),
+        messages,
+    })
+    .into_response()
+}
+
+fn make_search_snippet(content: &str, query: &str, max_chars: usize) -> String {
+    let flat: String = content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let chars: Vec<char> = flat.chars().collect();
+    if chars.len() <= max_chars {
+        return flat;
+    }
+    let lower_flat = flat.to_lowercase();
+    let lower_q = query.to_lowercase();
+    let char_pos = lower_flat
+        .find(&lower_q)
+        .map(|byte_idx| flat[..byte_idx].chars().count())
+        .unwrap_or(0);
+    let start = char_pos.saturating_sub(max_chars / 3);
+    let end = (start + max_chars).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
 }
 
 #[derive(Deserialize)]
