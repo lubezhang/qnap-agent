@@ -101,7 +101,7 @@ impl ToolRegistry {
             Arc::new(pt_sites::PtSitesSearchTool),
             Arc::new(pt_sites::PtSitesDetailTool),
             Arc::new(pt_sites::PtSitesFilesTool),
-            Arc::new(pt_sites::PtSitesExportToTransmissionTool),
+            Arc::new(pt_sites::PtSitesTorrentInfoTool),
         ];
         for t in all {
             tools.insert(t.spec().name.clone(), t);

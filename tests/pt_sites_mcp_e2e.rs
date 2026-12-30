@@ -452,7 +452,7 @@ async fn pt_sites_mcp_full_flow() {
     let v: Value = serde_json::from_str(&out.content).unwrap();
     assert_eq!(v["count"], 1);
     assert_eq!(v["sites"][0]["site_id"], "pthome");
-    assert_eq!(v["sites"][0]["allow_export"], true);
+    assert_eq!(v["sites"][0]["allow_torrent_info"], true);
 
     // pt_sites_describe
     let out = state
@@ -552,17 +552,17 @@ async fn pt_sites_mcp_full_flow() {
     assert_eq!(v["has_more"], true);
     assert_eq!(v["files"][0]["path"], "Oppenheimer.2023.2160p.mkv");
 
-    // pt_sites_export_to_transmission (zero passkey leak!)
+    // pt_sites_torrent_info (read-only metadata, zero passkey leak, never calls Transmission)
     let out = state
         .tools
-        .get("pt_sites_export_to_transmission")
+        .get("pt_sites_torrent_info")
         .unwrap()
         .execute(
             &ctx,
             json!({
                 "site_id": "pthome",
                 "torrent_id": "1002",
-                "paused": true
+                "include_files": true
             }),
         )
         .await
@@ -572,10 +572,11 @@ async fn pt_sites_mcp_full_flow() {
         "Torrent passkey must never leak to LLM tool output"
     );
     let v: Value = serde_json::from_str(&out.content).unwrap();
-    assert_eq!(v["ok"], true);
-    assert_eq!(v["transmission_id"], 77);
     assert_eq!(v["name"], "Oppenheimer.2023.4K.MKV.ts");
-    assert!(received_metainfo.lock().unwrap().is_some());
+    assert_eq!(v["info_hash"].as_str().unwrap().len(), 40);
+    assert_eq!(v["tracker_hosts"][0], "tracker.pthome.mock");
+    assert_eq!(v["files"][0]["path"], "Oppenheimer.2023.4K.MKV.ts");
+    assert!(received_metainfo.lock().unwrap().is_none());
 
     // 5. Delete PT site and verify cleanup
     let (st, del_val) = send_json(
@@ -968,12 +969,14 @@ async fn pt_sites_unit3d_and_tbdev_profiles_e2e() {
 
     let out = state
         .tools
-        .get("pt_sites_export_to_transmission")
+        .get("pt_sites_torrent_info")
         .unwrap()
         .execute(&ctx, json!({ "site_id": "darkpeers", "torrent_id": "9001" }))
         .await
         .unwrap();
+    assert!(!out.content.contains(MOCK_PASSKEY_IN_TORRENT));
     let v: Value = serde_json::from_str(&out.content).unwrap();
-    assert_eq!(v["ok"], true);
-    assert!(received_metainfo.lock().unwrap().is_some());
+    assert_eq!(v["name"], "Oppenheimer.2023.4K.MKV.ts");
+    assert_eq!(v["tracker_hosts"][0], "tracker.pthome.mock");
+    assert!(received_metainfo.lock().unwrap().is_none());
 }

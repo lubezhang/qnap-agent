@@ -849,8 +849,14 @@ pub struct TorrentMetainfo {
     pub name: String,
     pub info_hash: String,
     pub content_sha256: String,
+    pub private: bool,
+    pub piece_length: u64,
     pub file_count: usize,
     pub total_size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracker_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<TorrentFileEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2008,46 +2014,68 @@ pub fn parse_torrent_metainfo(bytes: &[u8]) -> Result<TorrentMetainfo> {
         _ => bail!("种子 pieces 长度无效"),
     };
 
-    let (file_count, total_size_bytes) = if let Some(BVal::List(files)) = info.get(b"files".as_slice()) {
-        if files.is_empty() || files.len() > 10_000 {
-            bail!("多文件种子文件数量异常");
-        }
-        let mut total = 0u64;
-        for f in files {
-            let BVal::Dict(fd) = f else {
-                bail!("种子 files 条目无效");
-            };
-            if fd.contains_key(b"symlink path".as_slice()) {
-                bail!("拒绝包含符号链接的种子文件");
+    let (file_count, total_size_bytes, files_preview) =
+        if let Some(BVal::List(files)) = info.get(b"files".as_slice()) {
+            if files.is_empty() || files.len() > 10_000 {
+                bail!("多文件种子文件数量异常");
             }
-            let Some(BVal::List(parts)) = fd.get(b"path".as_slice()) else {
-                bail!("种子文件缺少 path 字段");
-            };
-            if parts.is_empty() || parts.len() > 32 {
-                bail!("种子文件路径层级异常");
-            }
-            for p in parts {
-                let BVal::Bytes(pb) = p else {
-                    bail!("种子路径组件类型无效");
+            let mut total = 0u64;
+            let mut preview = Vec::new();
+            for f in files {
+                let BVal::Dict(fd) = f else {
+                    bail!("种子 files 条目无效");
                 };
-                check_component(pb)?;
-            }
-            match fd.get(b"length".as_slice()) {
-                Some(BVal::Int(v)) if *v >= 0 => {
-                    total = total
-                        .checked_add(*v as u64)
-                        .ok_or_else(|| anyhow!("种子总大小溢出"))?;
+                if fd.contains_key(b"symlink path".as_slice()) {
+                    bail!("拒绝包含符号链接的种子文件");
                 }
-                _ => bail!("种子文件缺少有效的 length"),
+                let Some(BVal::List(parts)) = fd.get(b"path".as_slice()) else {
+                    bail!("种子文件缺少 path 字段");
+                };
+                if parts.is_empty() || parts.len() > 32 {
+                    bail!("种子文件路径层级异常");
+                }
+                let mut rel_parts = Vec::with_capacity(parts.len());
+                for p in parts {
+                    let BVal::Bytes(pb) = p else {
+                        bail!("种子路径组件类型无效");
+                    };
+                    rel_parts.push(check_component(pb)?);
+                }
+                let len_u64 = match fd.get(b"length".as_slice()) {
+                    Some(BVal::Int(v)) if *v >= 0 => {
+                        let u = *v as u64;
+                        total = total
+                            .checked_add(u)
+                            .ok_or_else(|| anyhow!("种子总大小溢出"))?;
+                        u
+                    }
+                    _ => bail!("种子文件缺少有效的 length"),
+                };
+                if preview.len() < 50 {
+                    preview.push(TorrentFileEntry {
+                        index: preview.len(),
+                        path: rel_parts.join("/"),
+                        size_bytes: Some(len_u64),
+                        size_human: Some(format_bytes(len_u64)),
+                    });
+                }
             }
-        }
-        (files.len(), total)
-    } else {
-        match info.get(b"length".as_slice()) {
-            Some(BVal::Int(v)) if *v >= 0 => (1usize, *v as u64),
-            _ => bail!("单文件种子缺少有效的 length"),
-        }
-    };
+            (files.len(), total, preview)
+        } else {
+            match info.get(b"length".as_slice()) {
+                Some(BVal::Int(v)) if *v >= 0 => {
+                    let u = *v as u64;
+                    let preview = vec![TorrentFileEntry {
+                        index: 0,
+                        path: name.clone(),
+                        size_bytes: Some(u),
+                        size_human: Some(format_bytes(u)),
+                    }];
+                    (1usize, u, preview)
+                }
+                _ => bail!("单文件种子缺少有效的 length"),
+            }
+        };
 
     let expected_pieces = if total_size_bytes == 0 {
         0
@@ -2058,6 +2086,35 @@ pub fn parse_torrent_metainfo(bytes: &[u8]) -> Result<TorrentMetainfo> {
         bail!("种子 pieces 数量与文件总大小不匹配");
     }
 
+    let private = matches!(info.get(b"private".as_slice()), Some(BVal::Int(1)));
+
+    // Extract tracker hostnames only (never expose announce path/passkey)
+    let mut tracker_hosts = Vec::new();
+    let mut host_seen = HashSet::new();
+    let mut push_tracker = |raw_bytes: &[u8]| {
+        if let Ok(s) = std::str::from_utf8(raw_bytes)
+            && let Ok(u) = Url::parse(s.trim())
+            && let Some(h) = u.host_str()
+            && host_seen.insert(h.to_ascii_lowercase())
+        {
+            tracker_hosts.push(h.to_string());
+        }
+    };
+    if let Some(BVal::Bytes(b)) = root_dict.get(b"announce".as_slice()) {
+        push_tracker(b);
+    }
+    if let Some(BVal::List(tiers)) = root_dict.get(b"announce-list".as_slice()) {
+        for tier in tiers {
+            if let BVal::List(urls) = tier {
+                for u in urls {
+                    if let BVal::Bytes(b) = u {
+                        push_tracker(b);
+                    }
+                }
+            }
+        }
+    }
+
     let info_hash = hex::encode(Sha1::digest(&bytes[info_start..info_end]));
     let content_sha256 = hex::encode(Sha256::digest(bytes));
 
@@ -2065,8 +2122,12 @@ pub fn parse_torrent_metainfo(bytes: &[u8]) -> Result<TorrentMetainfo> {
         name,
         info_hash,
         content_sha256,
+        private,
+        piece_length,
         file_count,
         total_size_bytes,
+        tracker_hosts,
+        files: files_preview,
     })
 }
 
@@ -2455,7 +2516,7 @@ pub async fn download_torrent_bytes(
     torrent_id: &str,
 ) -> Result<(Vec<u8>, TorrentMetainfo)> {
     if !site.allow_export {
-        bail!("站点 {} 未开启种子导出权限，请在应用中心开启后再操作", site.id);
+        bail!("站点 {} 未开启种子元数据拉取权限，请在应用中心开启后再查询", site.id);
     }
     if profile_uses_api_token(&site.profile) {
         let detail_path = format!("/api/torrents/{torrent_id}");

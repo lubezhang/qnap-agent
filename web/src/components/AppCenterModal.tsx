@@ -1989,7 +1989,7 @@ export function AppCenterModal() {
                                         color: 'var(--accent)',
                                       }}
                                     >
-                                      可推种
+                                      可解析种子
                                     </span>
                                   )}
                                   {site.last_username && (
@@ -2233,7 +2233,7 @@ export function AppCenterModal() {
                                 }
                               />
                               <span style={{ color: 'var(--text-secondary)' }}>
-                                允许下载种子并直推 Transmission
+                                允许拉取并解析种子元数据（只读，不自动下载）
                               </span>
                             </label>
                             <label class="inline-flex items-center gap-1.5 cursor-pointer">
