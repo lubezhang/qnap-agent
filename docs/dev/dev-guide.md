@@ -54,10 +54,13 @@
       4. **本地编译**：未设置 `QNAP_AGENT_BUILD_VERSION` 时自动回退为 `Cargo.toml` 的 `version`。
   - CI 自动打包：使用 GitHub Actions 原生 **`ubuntu-24.04-arm`** Runner：`node:22-alpine` 构建前端 → `rust:1.96-alpine` 静态编译 `aarch64-unknown-linux-musl` 并用 `file` 断言静态链接 → `alpine:3.20` + 官方 QNAP **QDK2 (`qbuild`)** 打包校验并生成 `SHA256SUMS.txt`（细节见[系统架构第 11 节](../architecture/system-architecture.md#11-qpkg-部署规格cicd-流水线与资源预算)）。
 - **排错原则**：修改前先核实真实数据源、调用链与归属层，在根因层修复问题，严禁通过硬编码或兜底展示掩盖上游缺陷。
+- **跨平台测试与 Linux CI 防坑规范**：
+  - **集成测试禁止直接调用 `tempfile::tempdir()`**：Rust 编译 `tests/*.rs` 时，主库 `qnap_agent` **不启用** `cfg(test)`，因此 `AppConfig::new` 会执行生产级 `validate_data_dir_strict`（硬拦截 `/tmp` 与 `/private/tmp`）。macOS 下 `tempfile::tempdir()` 默认落在 `/var/folders/...` 会掩盖该问题，但 Linux CI（`ubuntu-24.04-arm`）默认落在 `/tmp/.tmp*` 必然失败。所有 `tests/*.rs` 以及涉及目录白名单/安全校验的测试，必须统一使用 `target/test-tmp`（先 `create_dir_all` 再 `tempfile::tempdir_in(&base)`）。
+  - **本地模拟 Linux CI 门禁**：提交前优先使用 `TMPDIR=/tmp TZ=UTC cargo test --locked`，可一次性在 macOS 本地提前暴露 `/tmp` 路径误用、UTC 时区假设与 `Cargo.lock` 未同步问题。
 - 代码落地后，提交前必须通过对应质量门禁：
-  - Rust：`cargo test`、`cargo build --release`（CI 须通过 `aarch64-unknown-linux-musl` 静态链接断言）；
-  - 前端：`pnpm build` 与 TypeScript 类型检查；
-  - QPKG 脚本：`sh -n` 语法校验。
+  - Rust：`TMPDIR=/tmp TZ=UTC cargo test --locked`、`cargo build --release`（CI 须通过 `aarch64-unknown-linux-musl` 静态链接与零 `openssl-sys` 断言）；
+  - 前端：`pnpm --dir web typecheck && pnpm --dir web build`；
+  - QPKG 脚本：`sh -n` 语法校验（覆盖 `.github/qpkg/shared/QnapAgent.sh`、`package_routines`、`pack-qpkg.sh` 及 `.github/scripts/resolve-version.sh`）。
 - 所有 Git 提交信息统一使用**英文 Conventional Commits**（如 `feat: ...`、`fix: ...`、`docs: ...`、`refactor: ...`、`chore: ...`）。
 
 ## 5. 文档管理与命名规范
