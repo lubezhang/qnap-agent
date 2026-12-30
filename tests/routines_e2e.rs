@@ -18,9 +18,16 @@ use qnap_agent::routes::build_router;
 use qnap_agent::storage::{core_repo, messages_repo};
 use qnap_agent::tools::{ToolContext, ToolRegistry};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tower::ServiceExt;
+
+fn test_tempdir() -> tempfile::TempDir {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    tempfile::tempdir_in(&base).unwrap()
+}
 
 struct RoutineMockLlm {
     seen_prompts: Arc<Mutex<Vec<String>>>,
@@ -109,7 +116,7 @@ async fn json_request(
 
 #[tokio::test]
 async fn routines_rest_crud_preview_run_continuity_and_undo_work_end_to_end() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let cfg = AppConfig::new(dir.path().to_path_buf(), "127.0.0.1".into(), 0).unwrap();
     let mock_llm = Arc::new(RoutineMockLlm::new());
     let handles = compose_app(cfg, Some(Arc::clone(&mock_llm) as Arc<dyn LlmGateway>)).unwrap();
@@ -301,7 +308,7 @@ async fn routines_rest_crud_preview_run_continuity_and_undo_work_end_to_end() {
 
 #[tokio::test]
 async fn scheduler_fires_once_routine_automatically_and_disables_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let cfg = AppConfig::new(dir.path().to_path_buf(), "127.0.0.1".into(), 0).unwrap();
     let mock_llm = Arc::new(RoutineMockLlm::new());
     let handles = compose_app(cfg, Some(Arc::clone(&mock_llm) as Arc<dyn LlmGateway>)).unwrap();
@@ -373,7 +380,7 @@ async fn scheduler_fires_once_routine_automatically_and_disables_it() {
 
 #[tokio::test]
 async fn manage_routines_tool_enforces_authority_and_cascades_on_bot_delete() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let cfg = AppConfig::new(dir.path().to_path_buf(), "127.0.0.1".into(), 0).unwrap();
     let mock_llm = Arc::new(RoutineMockLlm::new());
     let handles = compose_app(cfg.clone(), Some(Arc::clone(&mock_llm) as Arc<dyn LlmGateway>)).unwrap();
