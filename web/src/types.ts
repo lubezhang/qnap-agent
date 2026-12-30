@@ -81,13 +81,15 @@ export interface Thread {
   updated_at: string;
 }
 
-export interface ImageAttachment {
+export interface ChatAttachment {
   id: string;
   filename: string;
   mime_type: string;
   size: number;
   url: string;
 }
+
+export type ImageAttachment = ChatAttachment;
 
 export interface MessageRecord {
   id: string;

@@ -1620,6 +1620,101 @@ pub struct UploadImageQuery {
     pub filename: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+pub struct DownloadAttachmentQuery {
+    pub download: Option<String>,
+    pub name: Option<String>,
+}
+
+fn sanitize_upload_filename(raw: &str, fallback_ext: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let trimmed = base.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        format!("file.{fallback_ext}")
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+fn extract_safe_ext(filename: Option<&str>) -> Option<String> {
+    let name = filename?.rsplit(['/', '\\']).next()?;
+    let dot = name.rfind('.')?;
+    if dot == 0 || dot + 1 >= name.len() {
+        return None;
+    }
+    let ext = &name[dot + 1..];
+    if ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Some(ext.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn detect_file_mime_and_ext(
+    bytes: &[u8],
+    filename_hint: Option<&str>,
+    content_type_hint: Option<&str>,
+) -> (String, String) {
+    if let Some((img_mime, img_ext)) = detect_image_mime_and_ext(bytes, None) {
+        return (img_mime.to_string(), img_ext.to_string());
+    }
+
+    let safe_ext = extract_safe_ext(filename_hint);
+    let mime_from_ext = safe_ext.as_deref().map(|ext| match ext {
+        "pdf" => "application/pdf".to_string(),
+        "xls" => "application/vnd.ms-excel".to_string(),
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string(),
+        "doc" => "application/msword".to_string(),
+        "docx" => {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_string()
+        }
+        "ppt" => "application/vnd.ms-powerpoint".to_string(),
+        "pptx" => {
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation".to_string()
+        }
+        "zip" => "application/zip".to_string(),
+        "gz" | "tgz" => "application/gzip".to_string(),
+        "tar" => "application/x-tar".to_string(),
+        "7z" => "application/x-7z-compressed".to_string(),
+        "rar" => "application/vnd.rar".to_string(),
+        "html" | "htm" => "text/html".to_string(),
+        "csv" => "text/csv".to_string(),
+        "md" | "markdown" => "text/markdown".to_string(),
+        "json" => "application/json".to_string(),
+        "yaml" | "yml" => "application/yaml".to_string(),
+        "toml" => "application/toml".to_string(),
+        "xml" => "application/xml".to_string(),
+        "txt" | "log" | "ini" | "conf" | "env" => "text/plain".to_string(),
+        "svg" => "image/svg+xml".to_string(),
+        _ => mime_guess::from_ext(ext)
+            .first_raw()
+            .unwrap_or("application/octet-stream")
+            .to_string(),
+    });
+
+    let ct_clean = content_type_hint
+        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "application/octet-stream");
+
+    let mime = mime_from_ext
+        .or(ct_clean)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let ext = safe_ext.unwrap_or_else(|| {
+        mime_guess::get_mime_extensions_str(&mime)
+            .and_then(|exts| exts.first().copied())
+            .filter(|e| e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("bin")
+            .to_ascii_lowercase()
+    });
+    (mime, ext)
+}
+
 fn detect_image_mime_and_ext(bytes: &[u8], content_type_hint: Option<&str>) -> Option<(&'static str, &'static str)> {
     if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return Some(("image/png", "png"));
@@ -1700,9 +1795,62 @@ pub async fn upload_image(
     (StatusCode::CREATED, Json(att)).into_response()
 }
 
+pub async fn upload_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UploadImageQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
+    if body.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "上传的文件为空");
+    }
+    if body.len() > MAX_FILE_BYTES {
+        return json_err(StatusCode::PAYLOAD_TOO_LARGE, "单个附件不能超过 25 MB");
+    }
+
+    let raw_filename = q
+        .filename
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("x-file-name")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let ct_hint = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let (mime_type, ext) = detect_file_mime_and_ext(&body, raw_filename.as_deref(), ct_hint);
+
+    let filename = raw_filename
+        .as_deref()
+        .map(|s| sanitize_upload_filename(s, &ext))
+        .unwrap_or_else(|| format!("file.{ext}"));
+
+    let id = format!("{}.{ext}", Uuid::now_v7().simple());
+    let uploads_dir = state.cfg.uploads_dir();
+    if let Err(e) = std::fs::create_dir_all(&uploads_dir) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let dst = uploads_dir.join(&id);
+    if let Err(e) = std::fs::write(&dst, &body) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let att = crate::contracts::ImageAttachment {
+        id: id.clone(),
+        filename,
+        mime_type,
+        size: body.len() as u64,
+        url: format!("/api/uploads/{id}"),
+    };
+    (StatusCode::CREATED, Json(att)).into_response()
+}
+
 pub async fn get_uploaded_image(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<DownloadAttachmentQuery>,
 ) -> Response {
     if id.is_empty()
         || id.contains("..")
@@ -1714,31 +1862,72 @@ pub async fn get_uploaded_image(
     }
     let path = state.cfg.uploads_dir().join(&id);
     let Ok(bytes) = std::fs::read(&path) else {
-        return json_err(StatusCode::NOT_FOUND, "未找到该图片附件");
+        return json_err(StatusCode::NOT_FOUND, "未找到该附件");
     };
-    let mime = match path
+    let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
-        _ => "application/octet-stream",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" | "csv" | "json" | "yaml" | "yml" | "toml" | "xml" => {
+            "text/plain; charset=utf-8"
+        }
+        _ => mime_guess::from_ext(&ext)
+            .first_raw()
+            .unwrap_or("application/octet-stream"),
     };
 
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
-        ],
-        bytes,
-    )
-        .into_response()
+    let force_attachment = matches!(
+        ext.as_str(),
+        "html" | "htm" | "xhtml" | "svg" | "js" | "mjs" | "cjs"
+    ) || matches!(q.download.as_deref(), Some("1" | "true" | "yes"));
+
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(v) = header::HeaderValue::from_str(mime) {
+        resp_headers.insert(header::CONTENT_TYPE, v);
+    }
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    if force_attachment {
+        let dl_name = q
+            .name
+            .as_deref()
+            .map(|n| sanitize_upload_filename(n, &ext))
+            .unwrap_or_else(|| id.clone());
+        let ascii_fallback: String = dl_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let encoded_utf8: String = url::form_urlencoded::byte_serialize(dl_name.as_bytes()).collect();
+        let cd = format!(
+            "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+            ascii_fallback.replace('"', "_"),
+            encoded_utf8
+        );
+        if let Ok(v) = header::HeaderValue::from_str(&cd) {
+            resp_headers.insert(header::CONTENT_DISPOSITION, v);
+        }
+    }
+
+    (StatusCode::OK, resp_headers, bytes).into_response()
 }
 
 pub async fn interrupt_turn(

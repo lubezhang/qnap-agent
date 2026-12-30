@@ -19,6 +19,16 @@ html[data-theme="midnight"] {
   --border-composer-focus: rgba(255, 255, 255, 0.2);
   --composer-shadow: 0 4px 20px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.03);
   --composer-send-default: #0a84ff;
+  --attach-chip-bg: #25262b;
+  --attach-chip-bg-hover: #2c2e34;
+  --attach-chip-border: rgba(255, 255, 255, 0.1);
+  --attach-chip-border-hover: rgba(255, 255, 255, 0.2);
+  --attach-remove-bg: #18181b;
+  --attach-remove-bg-hover: #2a2a30;
+  --attach-remove-border: rgba(255, 255, 255, 0.22);
+  --attach-remove-fg: #e4e4e7;
+  --file-ref-color: #60a5fa;
+  --file-ref-bubble-color: #93c5fd;
   --bg-bubble-bot: #232326;
   --bg-bubble-user: #114c45;
   --text-bubble-user: #ecfbf8;
@@ -60,6 +70,16 @@ html[data-theme="daylight"] {
   --border-composer-focus: rgba(17, 17, 20, 0.26);
   --composer-shadow: 0 2px 14px rgba(17, 17, 20, 0.06);
   --composer-send-default: #007aff;
+  --attach-chip-bg: #f3f4f6;
+  --attach-chip-bg-hover: #e9ebef;
+  --attach-chip-border: rgba(17, 17, 20, 0.1);
+  --attach-chip-border-hover: rgba(17, 17, 20, 0.2);
+  --attach-remove-bg: #27272a;
+  --attach-remove-bg-hover: #18181b;
+  --attach-remove-border: rgba(255, 255, 255, 0.85);
+  --attach-remove-fg: #ffffff;
+  --file-ref-color: #2563eb;
+  --file-ref-bubble-color: #bfdbfe;
   --bg-bubble-bot: #f2f2f5;
   --bg-bubble-user: #0f6b60;
   --text-bubble-user: #f3fffe;
@@ -434,6 +454,127 @@ html[data-theme="daylight"] .md-body .om-code-header {
 
 .om-composer-shell:focus-within {
   border-color: var(--border-composer-focus);
+}
+
+.om-composer-shell[data-drag-over="true"] {
+  border-color: var(--accent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent),
+    0 0 22px color-mix(in srgb, var(--accent) 32%, transparent),
+    var(--composer-shadow);
+}
+
+/* Embedded composer attachment tray & chips */
+.om-attachment-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.om-attachment-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.om-attach-thumb-card {
+  background: var(--bg-app);
+  border-color: var(--attach-chip-border);
+}
+
+.om-attach-thumb-card:hover {
+  border-color: var(--attach-chip-border-hover);
+}
+
+.om-attach-thumb-card[data-error="true"] {
+  border-color: var(--danger);
+}
+
+.om-attach-file-card {
+  background: var(--attach-chip-bg);
+  border-color: var(--attach-chip-border);
+}
+
+.om-attach-file-card:hover {
+  background: var(--attach-chip-bg-hover);
+  border-color: var(--attach-chip-border-hover);
+}
+
+.om-attach-file-card[data-error="true"] {
+  border-color: var(--danger);
+}
+
+.om-attach-remove-btn {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  border: 1px solid var(--attach-remove-border);
+  background: var(--attach-remove-bg);
+  color: var(--attach-remove-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 5;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  transition: background-color 120ms ease, transform 120ms ease, border-color 120ms ease;
+}
+
+.om-attach-remove-btn:hover {
+  background: var(--attach-remove-bg-hover);
+  border-color: rgba(255, 255, 255, 0.42);
+  transform: scale(1.08);
+}
+
+.om-attach-remove-btn:active {
+  transform: scale(0.94);
+}
+
+.om-attach-add-btn {
+  background: transparent;
+  border-color: var(--attach-chip-border);
+  color: var(--text-secondary);
+}
+
+.om-attach-add-btn:hover {
+  background: var(--attach-chip-bg);
+  border-color: var(--attach-chip-border-hover);
+  color: var(--text-primary);
+}
+
+/* Message bubble file attachment chip */
+.om-msg-file-chip[data-user-bubble="true"] {
+  background: rgba(0, 0, 0, 0.22);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: var(--text-bubble-user);
+}
+
+.om-msg-file-chip[data-user-bubble="true"]:hover {
+  background: rgba(0, 0, 0, 0.32);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.om-msg-file-chip[data-user-bubble="false"] {
+  background: var(--attach-chip-bg);
+  border-color: var(--attach-chip-border);
+  color: var(--text-primary);
+}
+
+.om-msg-file-chip[data-user-bubble="false"]:hover {
+  background: var(--attach-chip-bg-hover);
+  border-color: var(--attach-chip-border-hover);
+}
+
+/* Inline file reference highlight inside composer & user bubbles */
+.om-file-ref-token {
+  color: var(--file-ref-color);
+  font-weight: 500;
+}
+
+.om-file-ref-token-bubble {
+  color: var(--file-ref-bubble-color);
+  font-weight: 500;
+  display: inline;
 }
 
 .om-composer-shell textarea:focus,

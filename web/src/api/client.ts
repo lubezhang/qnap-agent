@@ -286,6 +286,32 @@ export const api = {
     request<GlobalSearchResult>(
       `/api/search?q=${encodeURIComponent(q)}&limit=${encodeURIComponent(String(limit))}`,
     ),
+  uploadAttachment: async (file: File): Promise<ImageAttachment> => {
+    const qs = new URLSearchParams();
+    if (file.name) qs.set('filename', file.name);
+    const resp = await fetch(`/api/uploads/file?${qs.toString()}`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    });
+    const text = await resp.text();
+    let data: any = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!resp.ok) {
+      if (resp.status === 401 && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
+      throw new ApiError(resp.status, data?.error || `附件上传失败 (HTTP ${resp.status})`, data);
+    }
+    return data as ImageAttachment;
+  },
   uploadImage: async (file: File): Promise<ImageAttachment> => {
     const qs = new URLSearchParams();
     if (file.name) qs.set('filename', file.name);

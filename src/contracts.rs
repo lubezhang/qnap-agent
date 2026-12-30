@@ -227,6 +227,17 @@ pub struct ImageAttachment {
     pub url: String,
 }
 
+impl ImageAttachment {
+    /// Returns true only for raster image formats safe to pass to multimodal vision LLMs.
+    pub fn is_vision_image(&self) -> bool {
+        let lower = self.mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageRecord {
     pub id: String,

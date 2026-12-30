@@ -49,13 +49,23 @@ import {
   loadScopeHistory,
   recordInputHistory,
 } from '../state/inputHistory';
-import type { ImageAttachment, QuickTag, ThinkingLevel } from '../types';
+import type { ChatAttachment, QuickTag, ThinkingLevel } from '../types';
+import {
+  getFileBadgeStyle,
+  isRasterImageFile,
+  MAX_ATTACHMENT_BYTES,
+  MAX_IMAGE_ATTACHMENT_BYTES,
+  MAX_PENDING_ATTACHMENTS,
+  type PendingAttachment,
+} from '../utils/attachments';
+import { ComposerAttachmentTray, MessageAttachments } from './AttachmentTray';
 import { BotAvatar } from './BotAvatar';
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import { ApprovalOrQuestionCard } from './InlineCards';
 import {
   MentionHighlightedText,
   MentionTextarea,
+  type FileRefHighlightTarget,
   type MentionHighlightTarget,
 } from './MentionTextarea';
 
@@ -355,22 +365,6 @@ function detectMentionAt(text: string, caret: number): { atPos: number; query: s
   return { atPos, query };
 }
 
-interface PendingImageUpload {
-  localId: string;
-  previewUrl: string;
-  filename: string;
-  size: number;
-  status: 'uploading' | 'ready' | 'error';
-  attachment?: ImageAttachment;
-  error?: string;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 const TOOL_FRIENDLY_LABELS: Record<string, string> = {
   nas_health: 'NAS 健康巡检',
   qpkg_inspect: 'QPKG 插件巡检',
@@ -427,15 +421,16 @@ export function ChatStream() {
   const [composerMultiline, setComposerMultiline] = useState(false);
   const [sending, setSending] = useState(false);
   const [refreshingQuickTags, setRefreshingQuickTags] = useState(false);
-  const [pendingImages, setPendingImages] = useState<PendingImageUpload[]>([]);
-  const pendingImagesRef = useRef<PendingImageUpload[]>([]);
-  pendingImagesRef.current = pendingImages;
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
   const [lightboxState, setLightboxState] = useState<
     | { mode: 'pending'; index: number }
     | { mode: 'message'; images: LightboxImageItem[]; index: number }
     | null
   >(null);
   const [dragOverComposer, setDragOverComposer] = useState(false);
+  const dragDepthRef = useRef(0);
   const [quotedMessage, setQuotedMessage] = useState<{ id: string; content: string } | null>(null);
   const [editingMessage, setEditingMessage] = useState<{ id: string; content: string } | null>(null);
   const [expandedProgressBot, setExpandedProgressBot] = useState<string | null>(null);
@@ -1280,139 +1275,192 @@ export function ChatStream() {
     }
   }
 
-  const MAX_PENDING_IMAGES = 9;
-
-  function isImageFile(f: File): boolean {
-    if (f.type && f.type.startsWith('image/')) return true;
-    return /\.(png|jpe?g|webp|gif)$/i.test(f.name || '');
+  async function uploadSinglePending(entry: PendingAttachment) {
+    try {
+      const uploaded = await api.uploadAttachment(entry.file);
+      setPendingAttachments((prev) =>
+        prev.map((item) =>
+          item.localId === entry.localId
+            ? {
+                ...item,
+                status: 'ready',
+                size: uploaded.size,
+                filename: uploaded.filename,
+                mimeType: uploaded.mime_type,
+                attachment: uploaded,
+                error: undefined,
+              }
+            : item,
+        ),
+      );
+    } catch (err: any) {
+      const msg = err?.message || '上传失败';
+      setPendingAttachments((prev) =>
+        prev.map((item) =>
+          item.localId === entry.localId
+            ? {
+                ...item,
+                status: 'error',
+                error: msg,
+              }
+            : item,
+        ),
+      );
+      showToast(msg, 'error');
+    }
   }
 
-  async function handleImageFiles(files: FileList | File[]) {
-    const list = Array.from(files).filter(isImageFile);
+  async function handleAttachmentFiles(files: FileList | File[]) {
+    const list = Array.from(files).filter((f) => f && (f.size > 0 || f.name));
     if (list.length === 0) return;
 
-    const currentCount = pendingImagesRef.current.length;
-    const availableSlots = Math.max(0, MAX_PENDING_IMAGES - currentCount);
+    const currentCount = pendingAttachmentsRef.current.length;
+    const availableSlots = Math.max(0, MAX_PENDING_ATTACHMENTS - currentCount);
     if (availableSlots <= 0) {
-      showToast(`单条消息最多附加 ${MAX_PENDING_IMAGES} 张图片`, 'warn');
+      showToast(`单条消息最多附加 ${MAX_PENDING_ATTACHMENTS} 个附件`, 'warn');
       return;
     }
 
     if (list.length > availableSlots) {
-      showToast(`单条消息最多附加 ${MAX_PENDING_IMAGES} 张图片，已截取前 ${availableSlots} 张`, 'warn');
+      showToast(
+        `单条消息最多附加 ${MAX_PENDING_ATTACHMENTS} 个附件，已截取前 ${availableSlots} 个`,
+        'warn',
+      );
     }
 
     const accepted = list.slice(0, availableSlots);
-    const queued: Array<{ file: File; entry: PendingImageUpload }> = [];
+    const queued: PendingAttachment[] = [];
     for (let i = 0; i < accepted.length; i += 1) {
       const file = accepted[i];
-      if (file.size > 15 * 1024 * 1024) {
-        showToast(`图片「${file.name || '剪贴板图片'}」超过 15 MB 上限`, 'warn');
+      const isImg = isRasterImageFile(file);
+      const maxBytes = isImg ? MAX_IMAGE_ATTACHMENT_BYTES : MAX_ATTACHMENT_BYTES;
+      if (file.size === 0) {
+        showToast(`文件「${file.name || '未命名文件'}」为空，已跳过`, 'warn');
         continue;
       }
-      const localId = `img-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
-      const previewUrl = URL.createObjectURL(file);
+      if (file.size > maxBytes) {
+        const limitMb = Math.round(maxBytes / (1024 * 1024));
+        showToast(`附件「${file.name || '剪贴板文件'}」超过 ${limitMb} MB 上限`, 'warn');
+        continue;
+      }
+      const localId = `att-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
+      const previewUrl = isImg ? URL.createObjectURL(file) : null;
       const ext = file.type?.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
-      const filename =
-        file.name && file.name !== 'image.png'
+      const filename = isImg
+        ? file.name && file.name !== 'image.png'
           ? file.name
-          : `pasted-${Date.now()}-${currentCount + queued.length + 1}.${ext}`;
+          : `pasted-${Date.now()}-${currentCount + queued.length + 1}.${ext}`
+        : file.name || `file-${Date.now()}-${currentCount + queued.length + 1}`;
       queued.push({
+        localId,
         file,
-        entry: {
-          localId,
-          previewUrl,
-          filename,
-          size: file.size,
-          status: 'uploading',
-        },
+        kind: isImg ? 'image' : 'file',
+        previewUrl,
+        filename,
+        mimeType: file.type || 'application/octet-stream',
+        size: file.size,
+        status: 'uploading',
       });
     }
 
     if (queued.length === 0) return;
 
-    // Synchronously reserve slots before parallel upload so rapid consecutive Ctrl+V never drops images
-    const nextPending = [...pendingImagesRef.current, ...queued.map((q) => q.entry)];
-    pendingImagesRef.current = nextPending;
-    setPendingImages(nextPending);
+    // Synchronously reserve slots before parallel upload so rapid consecutive Ctrl+V / drops never lose items
+    const nextPending = [...pendingAttachmentsRef.current, ...queued];
+    pendingAttachmentsRef.current = nextPending;
+    setPendingAttachments(nextPending);
 
-    await Promise.all(
-      queued.map(async ({ file, entry }) => {
-        try {
-          const uploaded = await api.uploadImage(file);
-          setPendingImages((prev) =>
-            prev.map((item) =>
-              item.localId === entry.localId
-                ? {
-                    ...item,
-                    status: 'ready',
-                    size: uploaded.size,
-                    filename: uploaded.filename,
-                    attachment: uploaded,
-                  }
-                : item,
-            ),
-          );
-        } catch (err: any) {
-          const msg = err?.message || '上传失败';
-          setPendingImages((prev) =>
-            prev.map((item) =>
-              item.localId === entry.localId
-                ? {
-                    ...item,
-                    status: 'error',
-                    error: msg,
-                  }
-                : item,
-            ),
-          );
-          showToast(msg, 'error');
-        }
-      }),
-    );
+    await Promise.all(queued.map((entry) => uploadSinglePending(entry)));
   }
 
-  function removePendingImage(localId: string) {
-    setPendingImages((prev) => {
+  function retryPendingAttachment(localId: string) {
+    const target = pendingAttachmentsRef.current.find((x) => x.localId === localId);
+    if (!target || target.status !== 'error') return;
+    setPendingAttachments((prev) =>
+      prev.map((item) =>
+        item.localId === localId ? { ...item, status: 'uploading', error: undefined } : item,
+      ),
+    );
+    void uploadSinglePending(target);
+  }
+
+  function removePendingAttachment(localId: string) {
+    setPendingAttachments((prev) => {
       const hit = prev.find((x) => x.localId === localId);
-      if (hit) URL.revokeObjectURL(hit.previewUrl);
+      if (hit?.previewUrl) URL.revokeObjectURL(hit.previewUrl);
       const next = prev.filter((x) => x.localId !== localId);
-      pendingImagesRef.current = next;
+      pendingAttachmentsRef.current = next;
       return next;
     });
   }
 
-  function extractClipboardImages(dt: DataTransfer | null): File[] {
+  function clearAllPendingAttachments() {
+    for (const p of pendingAttachmentsRef.current) {
+      if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+    }
+    setPendingAttachments([]);
+    pendingAttachmentsRef.current = [];
+    if (lightboxState?.mode === 'pending') setLightboxState(null);
+  }
+
+  function insertAttachmentReference(filename: string) {
+    const el = inputRef.current;
+    const pos = el?.selectionStart ?? caretPos ?? input.length;
+    const end = el?.selectionEnd ?? pos;
+    const before = input.slice(0, pos);
+    const after = input.slice(end);
+    const needLeadSpace = before.length > 0 && !/\s$/.test(before);
+    const needTrailSpace = after.length === 0 || !/^\s/.test(after);
+    const inserted = `${needLeadSpace ? ' ' : ''}${filename}${needTrailSpace ? ' ' : ''}`;
+    const nextVal = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    syncComposerValue(nextVal, nextCaret);
+    requestAnimationFrame(() => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  }
+
+  function extractClipboardFiles(dt: DataTransfer | null): File[] {
     if (!dt) return [];
-    const pastedImages: File[] = [];
+    const pastedFiles: File[] = [];
     if (dt.items) {
       for (let i = 0; i < dt.items.length; i += 1) {
         const item = dt.items[i];
-        if (item.kind === 'file' && (item.type.startsWith('image/') || item.type === '')) {
+        if (item.kind === 'file') {
           const f = item.getAsFile();
-          if (f && isImageFile(f)) pastedImages.push(f);
+          if (f) pastedFiles.push(f);
         }
       }
     }
-    if (pastedImages.length === 0 && dt.files) {
+    if (pastedFiles.length === 0 && dt.files) {
       for (let i = 0; i < dt.files.length; i += 1) {
-        if (isImageFile(dt.files[i])) {
-          pastedImages.push(dt.files[i]);
-        }
+        pastedFiles.push(dt.files[i]);
       }
     }
-    return pastedImages;
+    return pastedFiles;
   }
 
   function handleComposerPaste(e: ClipboardEvent) {
-    const pastedImages = extractClipboardImages(e.clipboardData);
-    if (pastedImages.length > 0) {
+    const pastedFiles = extractClipboardFiles(e.clipboardData);
+    if (pastedFiles.length > 0) {
       e.preventDefault();
-      void handleImageFiles(pastedImages);
+      void handleAttachmentFiles(pastedFiles);
     }
   }
 
-  // Allow Ctrl/Cmd+V pasting one or multiple images even when composer textarea isn't focused
+  // Revoke any dangling local object URLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const p of pendingAttachmentsRef.current) {
+        if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+      }
+    };
+  }, []);
+
+  // Allow Ctrl/Cmd+V pasting one or multiple images/files even when composer textarea isn't focused
   useEffect(() => {
     function onWindowPaste(e: ClipboardEvent) {
       if (!tid || lightboxState) return;
@@ -1420,24 +1468,31 @@ export function ChatStream() {
       if (target === inputRef.current) return; // handled by handleComposerPaste
       const tag = target?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || target?.isContentEditable) return;
-      const pastedImages = extractClipboardImages(e.clipboardData);
-      if (pastedImages.length > 0) {
+      const pastedFiles = extractClipboardFiles(e.clipboardData);
+      if (pastedFiles.length > 0) {
         e.preventDefault();
-        void handleImageFiles(pastedImages);
+        void handleAttachmentFiles(pastedFiles);
       }
     }
     window.addEventListener('paste', onWindowPaste);
     return () => window.removeEventListener('paste', onWindowPaste);
   }, [tid, lightboxState]);
 
-  const uploadingImagesCount = pendingImages.filter((x) => x.status === 'uploading').length;
-  const readyAttachments: ImageAttachment[] = pendingImages
+  const uploadingAttachmentsCount = pendingAttachments.filter(
+    (x) => x.status === 'uploading',
+  ).length;
+  const readyAttachments: ChatAttachment[] = pendingAttachments
     .filter((x) => x.status === 'ready' && x.attachment)
     .map((x) => x.attachment!);
+  const pendingImageItems = pendingAttachments.filter((x) => x.kind === 'image' && x.previewUrl);
+  const composerFileRefs: FileRefHighlightTarget[] = pendingAttachments.map((p) => ({
+    filename: p.filename,
+    iconColor: getFileBadgeStyle(p.filename, p.mimeType).iconColor,
+  }));
   const canSend =
     Boolean(tid) &&
     !sending &&
-    uploadingImagesCount === 0 &&
+    uploadingAttachmentsCount === 0 &&
     (input.trim().length > 0 || readyAttachments.length > 0);
 
   function handleMessageStreamClick(e: MouseEvent) {
@@ -1502,8 +1557,8 @@ export function ChatStream() {
   async function onSend(e?: Event) {
     e?.preventDefault();
     if (!tid || sending) return;
-    if (uploadingImagesCount > 0) {
-      showToast('图片仍在上传中，请稍候', 'warn');
+    if (uploadingAttachmentsCount > 0) {
+      showToast('附件仍在上传中，请稍候', 'warn');
       return;
     }
     const rawText = input.trim();
@@ -1521,7 +1576,7 @@ export function ChatStream() {
             .join('\n')}${rawText ? `\n\n${rawText}` : ''}`
         : rawText;
 
-    const prevPending = pendingImages;
+    const prevPending = pendingAttachments;
     resetInputHistoryNav();
     setInput('');
     setCaretPos(0);
@@ -1529,8 +1584,8 @@ export function ChatStream() {
     setPlusMenuOpen(false);
     setQuotedMessage(null);
     setEditingMessage(null);
-    setPendingImages([]);
-    pendingImagesRef.current = [];
+    setPendingAttachments([]);
+    pendingAttachmentsRef.current = [];
     if (lightboxState?.mode === 'pending') {
       setLightboxState(null);
     }
@@ -1543,7 +1598,7 @@ export function ChatStream() {
         sessionSentByThreadRef.current[tid] = [...prevSent.filter((s) => s !== rawText), rawText].slice(-80);
       }
       for (const p of prevPending) {
-        URL.revokeObjectURL(p.previewUrl);
+        if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
       }
       if (res?.message) {
         appendLocalMessage(tid, res.message);
@@ -1555,8 +1610,8 @@ export function ChatStream() {
       setInput(rawText);
       setQuotedMessage(quoteSnapshot);
       setEditingMessage(editSnapshot);
-      setPendingImages(prevPending);
-      pendingImagesRef.current = prevPending;
+      setPendingAttachments(prevPending);
+      pendingAttachmentsRef.current = prevPending;
       showToast(err?.message || '发送失败', 'error');
     } finally {
       setSending(false);
@@ -1579,7 +1634,7 @@ export function ChatStream() {
     !showStarterCard &&
     !quotedMessage &&
     !editingMessage &&
-    pendingImages.length === 0;
+    pendingAttachments.length === 0;
 
   async function onClickQuickTag(tag: QuickTag) {
     if (!tid || sending || isRunning) return;
@@ -1635,6 +1690,36 @@ export function ChatStream() {
 
   return (
     <main
+      onDragEnter={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          dragDepthRef.current += 1;
+          setDragOverComposer(true);
+        }
+      }}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+          if (!dragOverComposer) setDragOverComposer(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+          if (dragDepthRef.current === 0) {
+            setDragOverComposer(false);
+          }
+        }
+      }}
+      onDrop={(e) => {
+        dragDepthRef.current = 0;
+        setDragOverComposer(false);
+        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          void handleAttachmentFiles(e.dataTransfer.files);
+        }
+      }}
       class="flex-1 min-w-0 h-full flex flex-col rounded-2xl border overflow-hidden relative"
       style={{
         background: 'var(--bg-stage)',
@@ -2273,50 +2358,43 @@ export function ChatStream() {
                     >
                       {m.reasoning && <ReasoningDisclosure reasoning={m.reasoning} />}
 
-                      {Array.isArray(m.metadata?.attachments) && m.metadata.attachments.length > 0 && (() => {
-                        const atts = m.metadata.attachments as ImageAttachment[];
-                        const items: LightboxImageItem[] = atts.map((a) => ({
-                          id: a.id,
-                          src: a.url,
-                          filename: a.filename,
-                          size: a.size,
-                          openUrl: a.url,
-                        }));
-                        return (
-                          <div class={`flex flex-wrap gap-2 ${m.content ? 'mb-2' : ''}`}>
-                            {atts.map((att, attIdx) => (
-                              <button
-                                key={att.id}
-                                type="button"
-                                onClick={() =>
-                                  setLightboxState({
-                                    mode: 'message',
-                                    images: items,
-                                    index: attIdx,
-                                  })
-                                }
-                                class="group/msg-img relative block rounded-xl overflow-hidden border transition hover:opacity-95 cursor-zoom-in p-0 bg-transparent"
-                                style={{ borderColor: 'rgba(255,255,255,0.14)' }}
-                                title={`${att.filename} (${formatBytes(att.size)}) — 点击放大预览`}
-                              >
-                                <img
-                                  src={att.url}
-                                  alt={att.filename}
-                                  class="max-w-[240px] max-h-[200px] object-cover block transition-transform duration-150 group-hover/msg-img:scale-[1.02]"
-                                  loading="lazy"
-                                />
-                              </button>
-                            ))}
-                          </div>
-                        );
-                      })()}
+                      {Array.isArray(m.metadata?.attachments) && m.metadata.attachments.length > 0 && (
+                        <MessageAttachments
+                          attachments={m.metadata.attachments as ChatAttachment[]}
+                          isUserBubble={isUser}
+                          hasTextBelow={Boolean(m.content)}
+                          onOpenImage={(imgs, attIdx) =>
+                            setLightboxState({
+                              mode: 'message',
+                              images: imgs.map((a) => ({
+                                id: a.id,
+                                src: a.url,
+                                filename: a.filename,
+                                size: a.size,
+                                openUrl: a.url,
+                              })),
+                              index: attIdx,
+                            })
+                          }
+                        />
+                      )}
 
                       {m.content && (isUser && !m.content.includes('```') && !m.content.trimStart().startsWith('> ') ? (
                         <div class="text-[14px] leading-[1.62] whitespace-pre-wrap break-words">
                           <MentionHighlightedText
                             text={m.content}
                             targets={mentionHighlightTargets}
+                            fileRefs={
+                              Array.isArray(m.metadata?.attachments)
+                                ? (m.metadata.attachments as ChatAttachment[]).map((a) => ({
+                                    filename: a.filename,
+                                    iconColor: getFileBadgeStyle(a.filename, a.mime_type).iconColor,
+                                  }))
+                                : []
+                            }
                             tokenClass="om-mention-token-bubble"
+                            fileTokenClass="om-file-ref-token-bubble"
+                            showFileIcon
                           />
                         </div>
                       ) : (
@@ -2674,9 +2752,7 @@ export function ChatStream() {
             <button
               type="button"
               onClick={() => scrollToLatest('smooth')}
-              class={`absolute bottom-full right-0 z-30 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium shadow-lg cursor-pointer transition hover:opacity-100 opacity-95 ${
-                pendingImages.length > 0 ? 'mb-[176px]' : 'mb-2.5'
-              }`}
+              class="absolute bottom-full right-0 mb-2.5 z-30 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium shadow-lg cursor-pointer transition hover:opacity-100 opacity-95"
               style={{
                 background: 'var(--bg-modal)',
                 borderColor: 'var(--border-strong)',
@@ -2828,17 +2904,16 @@ export function ChatStream() {
             </div>
           )}
 
-          {/* Hidden image file picker */}
+          {/* Hidden attachment file picker (supports images and general files) */}
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif"
             multiple
             class="hidden"
             onChange={(e) => {
               const inputEl = e.currentTarget as HTMLInputElement;
               if (inputEl.files && inputEl.files.length > 0) {
-                void handleImageFiles(inputEl.files);
+                void handleAttachmentFiles(inputEl.files);
                 inputEl.value = '';
               }
             }}
@@ -2888,178 +2963,6 @@ export function ChatStream() {
                   <path d="M18 6 6 18M6 6l12 12" />
                 </svg>
               </button>
-            </div>
-          )}
-
-          {/* Floating Image Attachment Preview Tray hovering over the message stream */}
-          {pendingImages.length > 0 && (
-            <div class="pointer-events-none absolute bottom-full left-0 right-0 mb-2.5 z-20 px-0.5 flex flex-col items-start gap-1.5">
-              {pendingImages.length > 1 && (
-                <div
-                  class="pointer-events-auto inline-flex items-center gap-2.5 px-2.5 py-1 rounded-full border text-[11px] shadow-lg backdrop-blur-md select-none"
-                  style={{
-                    background: 'var(--bg-modal)',
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  <span>
-                    已添加 {pendingImages.length} / {MAX_PENDING_IMAGES} 张 · 点击预览
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      for (const p of pendingImages) URL.revokeObjectURL(p.previewUrl);
-                      setPendingImages([]);
-                      pendingImagesRef.current = [];
-                      if (lightboxState?.mode === 'pending') setLightboxState(null);
-                    }}
-                    class="hover:underline cursor-pointer"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    清空全部
-                  </button>
-                </div>
-              )}
-
-              <div class="pointer-events-auto max-w-full flex items-start gap-2.5 overflow-x-auto pt-2.5 pb-1 px-0.5 om-quick-tags-bar">
-                {pendingImages.map((img, idx) => (
-                  <div
-                    key={img.localId}
-                    onClick={() => setLightboxState({ mode: 'pending', index: idx })}
-                    class="group relative w-[144px] shrink-0 rounded-2xl border p-2 transition cursor-zoom-in shadow-2xl hover:border-[var(--border-strong)]"
-                    style={{
-                      background: 'var(--bg-card)',
-                      borderColor:
-                        img.status === 'error' ? 'var(--danger)' : 'var(--border-subtle)',
-                    }}
-                    title="点击弹窗预览大图"
-                  >
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        removePendingImage(img.localId);
-                      }}
-                      class="absolute -top-2 -right-2 w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer shadow-md opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition z-10"
-                      style={{
-                        background: 'var(--bg-modal)',
-                        borderColor: 'var(--border-strong)',
-                        color: 'var(--text-primary)',
-                      }}
-                      title="移除图片"
-                      aria-label="移除图片"
-                    >
-                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
-                        <path d="M18 6 6 18M6 6l12 12" />
-                      </svg>
-                    </button>
-
-                    <div
-                      class="relative w-full h-[76px] rounded-xl overflow-hidden flex items-center justify-center"
-                      style={{ background: 'var(--bg-app)' }}
-                    >
-                      <img
-                        src={img.previewUrl}
-                        alt={img.filename}
-                        class={`w-full h-full object-cover block transition-transform duration-150 group-hover:scale-[1.03] ${
-                          img.status === 'uploading' ? 'opacity-65' : ''
-                        }`}
-                      />
-                      <div class="pointer-events-none absolute inset-0 bg-black/0 group-hover:bg-black/25 transition flex items-center justify-center">
-                        <span class="opacity-0 group-hover:opacity-100 transition w-7 h-7 rounded-full bg-black/65 text-white inline-flex items-center justify-center">
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <circle cx="11" cy="11" r="7" />
-                            <path d="m21 21-4.3-4.3" />
-                            <path d="M11 8v6M8 11h6" />
-                          </svg>
-                        </span>
-                      </div>
-                      {img.status === 'uploading' && (
-                        <div class="absolute bottom-1.5 right-1.5 w-6 h-6 rounded-full bg-black/75 flex items-center justify-center">
-                          <svg
-                            class="animate-spin text-white"
-                            width="13"
-                            height="13"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                          >
-                            <circle
-                              cx="12"
-                              cy="12"
-                              r="9"
-                              stroke="currentColor"
-                              strokeWidth="2.6"
-                              strokeOpacity="0.28"
-                            />
-                            <path
-                              d="M21 12a9 9 0 0 0-9-9"
-                              stroke="currentColor"
-                              strokeWidth="2.6"
-                              strokeLinecap="round"
-                            />
-                          </svg>
-                        </div>
-                      )}
-                    </div>
-
-                    <div
-                      class="mt-2 text-[11px] truncate"
-                      style={{
-                        color: img.status === 'error' ? 'var(--danger)' : 'var(--text-secondary)',
-                      }}
-                      title={img.error || img.filename}
-                    >
-                      {img.status === 'uploading'
-                        ? '正在上传...'
-                        : img.status === 'error'
-                          ? '上传失败'
-                          : formatBytes(img.size)}
-                    </div>
-
-                    <div class="mt-1 flex items-center justify-between gap-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                      <div class="flex items-center gap-1.5">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" class="shrink-0">
-                          <rect x="3" y="4" width="18" height="16" rx="2" />
-                          <circle cx="8.5" cy="9.5" r="1.5" />
-                          <path d="m21 15-4.5-4.5L7 20" />
-                        </svg>
-                        <span
-                          class="px-1.5 py-0.5 rounded-md border leading-none"
-                          style={{
-                            borderColor: 'var(--border-subtle)',
-                            color: 'var(--text-secondary)',
-                          }}
-                        >
-                          图片
-                        </span>
-                      </div>
-                      {pendingImages.length > 1 && (
-                        <span class="font-mono opacity-75">#{idx + 1}</span>
-                      )}
-                    </div>
-                  </div>
-                ))}
-
-                {pendingImages.length < MAX_PENDING_IMAGES && (
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    class="w-8 h-8 self-center shrink-0 rounded-full border inline-flex items-center justify-center cursor-pointer shadow-lg transition opacity-70 hover:opacity-100"
-                    style={{
-                      background: 'var(--bg-modal)',
-                      borderColor: 'var(--border-strong)',
-                      color: 'var(--text-secondary)',
-                    }}
-                    title={`继续添加图片 (${pendingImages.length}/${MAX_PENDING_IMAGES}，支持多选、拖拽或继续粘贴)`}
-                    aria-label="继续添加图片"
-                  >
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
-                      <path d="M12 5v14M5 12h14" />
-                    </svg>
-                  </button>
-                )}
-              </div>
             </div>
           )}
 
@@ -3164,25 +3067,56 @@ export function ChatStream() {
 
           <div
             ref={plusMenuRef}
-            onDragOver={(e) => {
-              if (e.dataTransfer?.types?.includes('Files')) {
-                e.preventDefault();
-                setDragOverComposer(true);
-              }
-            }}
-            onDragLeave={() => setDragOverComposer(false)}
-            onDrop={(e) => {
-              setDragOverComposer(false);
-              if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-                e.preventDefault();
-                void handleImageFiles(e.dataTransfer.files);
-              }
-            }}
-            class={`om-composer-shell relative flex items-end gap-2 px-2 py-2 ${
-              composerMultiline ? 'rounded-[18px]' : 'rounded-[26px]'
+            data-drag-over={dragOverComposer ? 'true' : 'false'}
+            class={`om-composer-shell relative flex flex-col ${
+              composerMultiline || pendingAttachments.length > 0 || dragOverComposer
+                ? 'rounded-[18px]'
+                : 'rounded-[26px]'
             }`}
-            style={dragOverComposer ? { borderColor: 'var(--accent)' } : undefined}
           >
+            {/* Embedded Top Attachment Bar inside Composer (Reference Layout) */}
+            <ComposerAttachmentTray
+              items={pendingAttachments}
+              onRemove={removePendingAttachment}
+              onRetry={retryPendingAttachment}
+              onClearAll={clearAllPendingAttachments}
+              onAddMore={() => fileInputRef.current?.click()}
+              onPreviewImage={(localId) => {
+                const imgIdx = pendingImageItems.findIndex((p) => p.localId === localId);
+                if (imgIdx >= 0) {
+                  setLightboxState({ mode: 'pending', index: imgIdx });
+                }
+              }}
+              onInsertReference={insertAttachmentReference}
+            />
+
+            {dragOverComposer && (
+              <div
+                class="flex items-center gap-2 px-3.5 py-1.5 text-[11.5px] border-b select-none"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--accent)',
+                  background: 'var(--accent-soft)',
+                }}
+              >
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  class="shrink-0"
+                >
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                </svg>
+                <span>松开即可添加到附件（支持图片、Office 文档、PDF、压缩包与文本文件）</span>
+              </div>
+            )}
+
+            <div class="relative flex items-end gap-2 px-2 py-2">
             {plusMenuOpen && (
               <div
                 role="menu"
@@ -3200,11 +3134,9 @@ export function ChatStream() {
                   style={{ color: 'var(--text-primary)' }}
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" class="shrink-0 opacity-75">
-                    <rect x="3" y="4" width="18" height="16" rx="2" />
-                    <circle cx="8.5" cy="9.5" r="1.5" />
-                    <path d="m21 15-4.5-4.5L7 20" />
+                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
                   </svg>
-                  <span class="truncate">上传图片</span>
+                  <span class="truncate">上传文件或图片</span>
                 </button>
                 <button
                   type="button"
@@ -3281,6 +3213,7 @@ export function ChatStream() {
               inputRef={inputRef}
               value={input}
               targets={mentionHighlightTargets}
+              fileRefs={composerFileRefs}
               onMultilineChange={setComposerMultiline}
               onValueChange={(val, caret) => syncComposerValue(val, caret)}
               onCaretChange={(caret) => {
@@ -3323,8 +3256,8 @@ export function ChatStream() {
                 }
               }}
               placeholder={
-                uploadingImagesCount > 0
-                  ? '正在附加文件...'
+                uploadingAttachmentsCount > 0
+                  ? '正在上传附件...'
                   : isRunning
                     ? '运行中… 输入补充内容作为插话'
                     : room
@@ -3551,6 +3484,7 @@ export function ChatStream() {
                 </button>
               )}
             </div>
+            </div>
           </div>
         </form>
       </div>
@@ -3558,13 +3492,13 @@ export function ChatStream() {
         <ImageLightbox
           images={
             lightboxState.mode === 'pending'
-              ? pendingImages.map((p) => ({
+              ? pendingImageItems.map((p) => ({
                   id: p.localId,
-                  src: p.previewUrl,
+                  src: p.previewUrl!,
                   filename: p.filename,
                   size: p.size,
                   status: p.status,
-                  openUrl: p.attachment?.url || p.previewUrl,
+                  openUrl: p.attachment?.url || p.previewUrl!,
                 }))
               : lightboxState.images
           }
@@ -3575,7 +3509,7 @@ export function ChatStream() {
           onClose={() => setLightboxState(null)}
           onRemove={
             lightboxState.mode === 'pending'
-              ? (localId) => removePendingImage(localId)
+              ? (localId) => removePendingAttachment(localId)
               : undefined
           }
         />

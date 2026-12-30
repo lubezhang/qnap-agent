@@ -1,5 +1,6 @@
 import type { JSX, RefObject } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { FileTypeGlyph } from './AttachmentTray';
 
 export interface MentionHighlightTarget {
   name: string;
@@ -7,41 +8,61 @@ export interface MentionHighlightTarget {
   kind: 'bot' | 'group';
 }
 
+export interface FileRefHighlightTarget {
+  filename: string;
+  iconColor: string;
+}
+
 export interface MentionRange {
   start: number;
   end: number;
   color: string;
-  kind: 'bot' | 'group';
+  kind: 'bot' | 'group' | 'file';
 }
 
 const BOUNDARY_RE = /[\s,，.。:：;；!！?？)）(（@]/;
 
 /**
- * Finds all matched `@Bot`, `@Room`, `@Group`, and `@everyone` ranges in text
- * using longest-prefix matching (handles spaces inside names like `@QNAP NAS 管家`).
+ * Finds all matched `@Bot`, `@Room`, `@Group`, `@everyone`, and optional inline file
+ * reference ranges in text using longest-first non-overlapping matching.
  */
 export function findMentionRanges(
   text: string,
   targets: readonly MentionHighlightTarget[],
+  fileRefs: readonly FileRefHighlightTarget[] = [],
 ): MentionRange[] {
-  if (!text || !text.includes('@')) return [];
-
-  const sorted = [...targets]
-    .filter((t) => t.name.trim().length > 0)
-    .map((t) => ({
-      lower: t.name.trim().toLowerCase(),
-      len: t.name.trim().length,
-      color: t.color,
-      kind: t.kind,
+  if (!text) return [];
+  const hasAt = text.includes('@');
+  const sortedFiles = [...fileRefs]
+    .filter((f) => f.filename.trim().length > 0)
+    .map((f) => ({
+      raw: f.filename.trim(),
+      lower: f.filename.trim().toLowerCase(),
+      len: f.filename.trim().length,
+      color: f.iconColor,
     }))
     .sort((a, b) => b.len - a.len);
+
+  if (!hasAt && sortedFiles.length === 0) return [];
+
+  const sorted = hasAt
+    ? [...targets]
+        .filter((t) => t.name.trim().length > 0)
+        .map((t) => ({
+          lower: t.name.trim().toLowerCase(),
+          len: t.name.trim().length,
+          color: t.color,
+          kind: t.kind,
+        }))
+        .sort((a, b) => b.len - a.len)
+    : [];
 
   const lowerText = text.toLowerCase();
   const ranges: MentionRange[] = [];
   let i = 0;
 
   while (i < text.length) {
-    if (text[i] === '@') {
+    if (text[i] === '@' && sorted.length > 0) {
       const precededByWord = i > 0 && /[0-9A-Za-z_]/.test(text[i - 1]);
       if (!precededByWord) {
         const start = i + 1;
@@ -69,6 +90,35 @@ export function findMentionRanges(
         }
       }
     }
+
+    if (sortedFiles.length > 0) {
+      const prevOk = i === 0 || BOUNDARY_RE.test(text[i - 1]);
+      if (prevOk) {
+        let matchedFile: { end: number; color: string } | null = null;
+        for (const cand of sortedFiles) {
+          const end = i + cand.len;
+          if (
+            end <= text.length &&
+            lowerText.slice(i, end) === cand.lower &&
+            (end === text.length || BOUNDARY_RE.test(text[end]))
+          ) {
+            matchedFile = { end, color: cand.color };
+            break;
+          }
+        }
+        if (matchedFile) {
+          ranges.push({
+            start: i,
+            end: matchedFile.end,
+            color: matchedFile.color,
+            kind: 'file',
+          });
+          i = matchedFile.end;
+          continue;
+        }
+      }
+    }
+
     i += 1;
   }
 
@@ -78,13 +128,19 @@ export function findMentionRanges(
 export function MentionHighlightedText({
   text,
   targets,
+  fileRefs = [],
   tokenClass = 'om-mention-token',
+  fileTokenClass = 'om-file-ref-token',
+  showFileIcon = false,
 }: {
   text: string;
   targets: readonly MentionHighlightTarget[];
+  fileRefs?: readonly FileRefHighlightTarget[];
   tokenClass?: string;
+  fileTokenClass?: string;
+  showFileIcon?: boolean;
 }) {
-  const ranges = findMentionRanges(text, targets);
+  const ranges = findMentionRanges(text, targets, fileRefs);
   if (ranges.length === 0) return <>{text}</>;
 
   const nodes: JSX.Element[] = [];
@@ -93,16 +149,29 @@ export function MentionHighlightedText({
     if (r.start > cursor) {
       nodes.push(<span key={`t-${cursor}`}>{text.slice(cursor, r.start)}</span>);
     }
-    nodes.push(
-      <span
-        key={`m-${r.start}`}
-        class={tokenClass}
-        data-kind={r.kind}
-        style={{ '--mention-color': r.color } as any}
-      >
-        {text.slice(r.start, r.end)}
-      </span>,
-    );
+    if (r.kind === 'file') {
+      nodes.push(
+        <span key={`f-${r.start}`} class={fileTokenClass}>
+          {showFileIcon && (
+            <span class="mr-1 inline-flex align-middle">
+              <FileTypeGlyph color={r.color} size={14} />
+            </span>
+          )}
+          {text.slice(r.start, r.end)}
+        </span>,
+      );
+    } else {
+      nodes.push(
+        <span
+          key={`m-${r.start}`}
+          class={tokenClass}
+          data-kind={r.kind}
+          style={{ '--mention-color': r.color } as any}
+        >
+          {text.slice(r.start, r.end)}
+        </span>,
+      );
+    }
     cursor = r.end;
   }
   if (cursor < text.length) {
@@ -115,6 +184,7 @@ interface MentionTextareaProps {
   inputRef: RefObject<HTMLTextAreaElement>;
   value: string;
   targets: readonly MentionHighlightTarget[];
+  fileRefs?: readonly FileRefHighlightTarget[];
   placeholder?: string;
   onValueChange: (val: string, caret: number) => void;
   onCaretChange?: (caret: number) => void;
@@ -130,6 +200,7 @@ export function MentionTextarea({
   inputRef,
   value,
   targets,
+  fileRefs = [],
   placeholder,
   onValueChange,
   onCaretChange,
@@ -180,7 +251,7 @@ export function MentionTextarea({
       const ta = inputRef.current;
       if (ta && ta.selectionStart === ta.selectionEnd && ta.selectionStart > 0) {
         const pos = ta.selectionStart;
-        const ranges = findMentionRanges(value, targets);
+        const ranges = findMentionRanges(value, targets, fileRefs);
         const hit = ranges.find((r) => r.end === pos || (r.end + 1 === pos && value[r.end] === ' '));
         if (hit) {
           e.preventDefault();
@@ -206,7 +277,7 @@ export function MentionTextarea({
         aria-hidden="true"
         class="om-mention-mirror pointer-events-none absolute inset-0 py-[6px] px-1 text-[14px] leading-[20px] overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words"
       >
-        <MentionHighlightedText text={value} targets={targets} />
+        <MentionHighlightedText text={value} targets={targets} fileRefs={fileRefs} />
         {'\u200b'}
       </div>
       <textarea

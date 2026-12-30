@@ -203,10 +203,16 @@ impl RuntimeEngine {
     ) -> std::result::Result<Value, SubmitError> {
         let trimmed = content.trim();
         if trimmed.is_empty() && attachments.is_empty() {
-            return Err(SubmitError::BadRequest("消息内容或图片附件不能为空".into()));
+            return Err(SubmitError::BadRequest("消息内容或附件不能为空".into()));
         }
         let effective_prompt = if trimmed.is_empty() {
-            format!("请查看并分析我发送的 {} 张图片。", attachments.len())
+            let all_images = !attachments.is_empty()
+                && attachments.iter().all(ImageAttachment::is_vision_image);
+            if all_images {
+                format!("请查看并分析我发送的 {} 张图片。", attachments.len())
+            } else {
+                format!("请查看并分析我发送的 {} 个附件。", attachments.len())
+            }
         } else {
             trimmed.to_string()
         };
@@ -1265,10 +1271,28 @@ impl RuntimeEngine {
                     } else {
                         Vec::new()
                     };
-                    let text_content = if m.content.trim().is_empty() && !images.is_empty() {
-                        format!("请查看并分析我发送的 {} 张图片。", images.len())
+                    let file_notes = if idx >= img_cutoff {
+                        self.format_message_file_attachments(&m.metadata)
+                    } else {
+                        None
+                    };
+                    let base_text = if m.content.trim().is_empty() {
+                        if !images.is_empty() && file_notes.is_none() {
+                            format!("请查看并分析我发送的 {} 张图片。", images.len())
+                        } else if !images.is_empty() || file_notes.is_some() {
+                            "请查看并分析我发送的附件。".to_string()
+                        } else {
+                            m.content
+                        }
                     } else {
                         m.content
+                    };
+                    let text_content = match file_notes {
+                        Some(notes) if !base_text.trim().is_empty() => {
+                            format!("{base_text}\n\n{notes}")
+                        }
+                        Some(notes) => notes,
+                        None => base_text,
                     };
                     llm_messages.push(LlmMessage {
                         role: LlmRole::User,
@@ -2185,10 +2209,13 @@ impl RuntimeEngine {
         };
         let uploads_dir = self.cfg.uploads_dir();
         let mut out = Vec::new();
-        for item in arr.iter().take(9) {
+        for item in arr.iter().take(12) {
             let Ok(att) = serde_json::from_value::<ImageAttachment>(item.clone()) else {
                 continue;
             };
+            if !att.is_vision_image() {
+                continue;
+            }
             if att.id.is_empty()
                 || !att
                     .id
@@ -2207,6 +2234,95 @@ impl RuntimeEngine {
             }
         }
         out
+    }
+
+    fn format_message_file_attachments(&self, metadata: &Value) -> Option<String> {
+        let arr = metadata.get("attachments").and_then(Value::as_array)?;
+        let uploads_dir = self.cfg.uploads_dir();
+        let mut sections = Vec::new();
+        const MAX_INLINE_TEXT_BYTES: usize = 24 * 1024;
+        const MAX_INLINE_CHARS: usize = 6000;
+
+        for item in arr.iter().take(12) {
+            let Ok(att) = serde_json::from_value::<ImageAttachment>(item.clone()) else {
+                continue;
+            };
+            if att.is_vision_image() {
+                continue;
+            }
+            if att.id.is_empty()
+                || !att
+                    .id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                continue;
+            }
+            let path = uploads_dir.join(&att.id);
+            let mut block = format!(
+                "- 附件 `{}`（类型：`{}`, 大小：{} bytes, 路径：`{}`）",
+                att.filename,
+                att.mime_type,
+                att.size,
+                path.display()
+            );
+
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_text_like = att.mime_type.starts_with("text/")
+                || matches!(
+                    ext.as_str(),
+                    "txt"
+                        | "md"
+                        | "markdown"
+                        | "csv"
+                        | "json"
+                        | "yaml"
+                        | "yml"
+                        | "toml"
+                        | "xml"
+                        | "html"
+                        | "htm"
+                        | "css"
+                        | "js"
+                        | "ts"
+                        | "jsx"
+                        | "tsx"
+                        | "py"
+                        | "rs"
+                        | "go"
+                        | "java"
+                        | "sh"
+                        | "sql"
+                        | "log"
+                        | "ini"
+                        | "conf"
+                );
+            if is_text_like && att.size <= MAX_INLINE_TEXT_BYTES as u64 {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        let snippet: String = text.chars().take(MAX_INLINE_CHARS).collect();
+                        let truncated = text.chars().count() > MAX_INLINE_CHARS;
+                        block.push_str("\n```\n");
+                        block.push_str(&snippet);
+                        if truncated {
+                            block.push_str("\n... [已截断]");
+                        }
+                        block.push_str("\n```");
+                    }
+                }
+            }
+            sections.push(block);
+        }
+
+        if sections.is_empty() {
+            None
+        } else {
+            Some(format!("[用户随消息附带的文件]\n{}", sections.join("\n")))
+        }
     }
 
     fn persist_user_message(
