@@ -393,6 +393,17 @@ pub enum UndoAction {
         inode: u64,
         size: u64,
     },
+    RoutineCreate {
+        routine_id: String,
+        routine_name: String,
+    },
+    RoutineUpdate {
+        routine_id: String,
+        before_json: Value,
+    },
+    RoutineDelete {
+        before_json: Value,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -811,4 +822,173 @@ pub struct AppCenterOverview {
     pub pt_sites_config: PtSitesConfigView,
     pub composio_config: ComposioConfigView,
     pub composio_apps: Vec<ComposioAppRecord>,
+}
+
+// --- Lightweight Agent Scheduled Tasks (OpenMausBot-style Routines) ---
+
+pub const DEFAULT_ROUTINE_TIMEZONE: &str = "Asia/Shanghai";
+
+fn default_routine_timezone() -> String {
+    DEFAULT_ROUTINE_TIMEZONE.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RoutineSchedule {
+    /// Run once at a specific future UTC instant (RFC3339).
+    Once { at: DateTime<Utc> },
+    /// Run daily or on selected weekdays (0=Sun..6=Sat; empty=every day) at wall-clock HH:MM.
+    Daily {
+        time: String,
+        #[serde(default)]
+        weekdays: Vec<u8>,
+        #[serde(default = "default_routine_timezone")]
+        timezone: String,
+    },
+    /// Run every N minutes (1..=1440), optionally constrained to weekdays and a local wall-clock window.
+    Interval {
+        every_minutes: u32,
+        #[serde(default)]
+        weekdays: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_start: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_end: Option<String>,
+        #[serde(default = "default_routine_timezone")]
+        timezone: String,
+    },
+    /// Standard 5-field Cron expression (`minute hour day month weekday`, supports `L` / `MON#2`) with explicit IANA timezone.
+    Cron {
+        expression: String,
+        #[serde(default = "default_routine_timezone")]
+        timezone: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineOverlapPolicy {
+    #[default]
+    Skip,
+}
+
+impl RoutineOverlapPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+        }
+    }
+
+    pub fn from_str_lossy(_s: &str) -> Self {
+        Self::Skip
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineDeliveryMode {
+    /// Execute and report inside the target Bot's main thread (or explicitly chosen room/thread).
+    #[default]
+    TargetThread,
+    /// Execute inside an isolated dedicated thread (`thread-routine-<id>`) so main chat stays clean.
+    DedicatedThread,
+}
+
+impl RoutineDeliveryMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TargetThread => "target_thread",
+            Self::DedicatedThread => "dedicated_thread",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "dedicated_thread" => Self::DedicatedThread,
+            _ => Self::TargetThread,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutineRecord {
+    pub id: String,
+    pub name: String,
+    pub bot_id: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub delivery_mode: RoutineDeliveryMode,
+    pub schedule: RoutineSchedule,
+    pub prompt: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub overlap: RoutineOverlapPolicy,
+    #[serde(default)]
+    pub continuity: bool,
+    #[serde(default)]
+    pub next_run_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_run_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_status: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub run_count: u64,
+    #[serde(default)]
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineRunStatus {
+    Running,
+    Completed,
+    Failed,
+    Skipped,
+    Cancelled,
+}
+
+impl RoutineRunStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "skipped" => Self::Skipped,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutineRunRecord {
+    pub id: String,
+    pub routine_id: String,
+    pub routine_name: String,
+    pub bot_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub assignment_id: Option<String>,
+    pub trigger: String,
+    pub status: RoutineRunStatus,
+    pub summary: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
 }

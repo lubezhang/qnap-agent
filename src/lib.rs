@@ -23,6 +23,7 @@ use crate::orchestrator::broker::ApprovalBroker;
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::MemoryLayers;
 use crate::orchestrator::pressure::PressureMonitor;
+use crate::orchestrator::routines::{RoutineManager, WeakRoutineService};
 use crate::orchestrator::runtime::RuntimeEngine;
 use crate::orchestrator::undo::UndoManager;
 use crate::routes::AppState;
@@ -94,6 +95,22 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
         tracing::info!(reconciled, "startup assignment reconciliation completed");
     }
 
+    let routines = RoutineManager::new(
+        Arc::clone(&storage),
+        Arc::clone(&undo),
+        Arc::clone(&bus),
+        Arc::clone(&pressure),
+        Arc::clone(&runtime),
+    );
+    runtime.attach_routines(Arc::new(WeakRoutineService(Arc::downgrade(&routines))));
+    let routines_reconciled = routines.reconcile_on_startup()?;
+    if routines_reconciled > 0 {
+        tracing::info!(
+            reconciled = routines_reconciled,
+            "startup routine reconciliation completed"
+        );
+    }
+
     Ok(AppHandles {
         state: AppState {
             cfg,
@@ -108,6 +125,7 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
             pressure,
             updater,
             runtime,
+            routines,
         },
         pairing_code,
     })

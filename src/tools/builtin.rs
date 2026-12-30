@@ -548,3 +548,91 @@ impl Tool for CoordinateBotsTool {
         })
     }
 }
+
+pub struct ManageRoutinesTool;
+
+#[async_trait]
+impl Tool for ManageRoutinesTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "manage_routines".into(),
+            description: "创建、查看、修改、暂停、恢复、删除或立即运行 Agent 定时任务（参考 OpenMausBot Routines）。支持 4 种调度：once（一次性 RFC3339 带时区偏移）、daily/weekly（每日或指定星期 HH:MM + IANA 时区）、interval（每 N 分钟，可选星期与时段窗口）、cron（标准 5 段表达式 + IANA 时区，支持 L 月末与 MON#2）。所有变更立即生效并记入撤销账本支持一键撤销。需要推算相对时间（如「10分钟后」「明早9点」）时，先调用 action=\"list\" 获取服务器当前时间与时区。".into(),
+            risk: ToolRisk::ReadOnly,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "create", "update", "pause", "resume", "delete", "run_now", "runs"],
+                        "description": "操作类型：list（查看任务与当前服务器时钟/时区）、create（创建）、update（修改）、pause（暂停）、resume（恢复）、delete（删除）、run_now（立即运行一次）、runs（查看某任务最近运行历史）"
+                    },
+                    "routine_id": {
+                        "type": "string",
+                        "description": "目标定时任务 ID（update / pause / resume / delete / run_now / runs 必填）"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "定时任务名称（1~80字，如「每日 NAS 健康巡检」）"
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "每次定时触发时要求机器人执行的具体指令内容"
+                    },
+                    "bot_id": {
+                        "type": "string",
+                        "description": "可选：执行该定时任务的机器人名称或 ID（留空默认为当前机器人；list 时可用于筛选）"
+                    },
+                    "delivery_mode": {
+                        "type": "string",
+                        "enum": ["target_thread", "dedicated_thread"],
+                        "description": "可选：结果投递方式。target_thread（默认，投递到目标会话或机器人主会话）；dedicated_thread（在独立定时任务会话中执行，避免打扰主对话）"
+                    },
+                    "same_thread": {
+                        "type": "boolean",
+                        "description": "可选：设为 true 时将结果固定投递到当前所在会话/群聊"
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "可选：显式指定投递的目标会话 ID"
+                    },
+                    "continuity": {
+                        "type": "boolean",
+                        "description": "可选：是否携带上一次成功运行的摘要作为上下文，便于对比变化（默认 false）"
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "可选：是否启用（create 默认 true）"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "可选：runs 操作返回的最近记录条数（默认 10，最大 30）"
+                    },
+                    "schedule": {
+                        "type": "object",
+                        "description": "调度规则 JSON 对象，支持四种类型：{\"type\":\"once\",\"at\":\"2026-12-31T09:00:00+08:00\"}；{\"type\":\"daily\",\"time\":\"09:00\",\"weekdays\":[\"monday\",\"friday\"],\"timezone\":\"Asia/Shanghai\"}（weekdays 留空表示每天）；{\"type\":\"interval\",\"every_minutes\":30,\"weekdays\":[],\"window_start\":\"09:00\",\"window_end\":\"22:00\",\"timezone\":\"Asia/Shanghai\"}；{\"type\":\"cron\",\"expression\":\"0 9 1 * *\",\"timezone\":\"Asia/Shanghai\"}（标准 5 段）"
+                    }
+                },
+                "required": ["action"]
+            }),
+        }
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let Some(service) = ctx.routines.as_ref() else {
+            bail!("当前运行上下文未挂载定时任务服务");
+        };
+        let res = service
+            .handle_tool_action(
+                &ctx.bot.id,
+                &ctx.thread_id,
+                ctx.authority.allows_mutation(),
+                args,
+            )
+            .await?;
+        Ok(ToolOutput {
+            content: res.content,
+            outward_tag: res.outward_tag,
+            undo_id: res.undo_id,
+        })
+    }
+}

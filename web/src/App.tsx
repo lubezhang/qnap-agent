@@ -7,6 +7,7 @@ import { BrandIcon } from './components/BrandIcon';
 import { ChatStream } from './components/ChatStream';
 import { CreateBotModal } from './components/CreateBotModal';
 import { InboxPanel } from './components/InboxPanel';
+import { RoutinesModal } from './components/RoutinesModal';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { UndoDrawer } from './components/UndoDrawer';
@@ -215,6 +216,7 @@ export function App() {
 
       <UndoDrawer />
       <AppCenterModal />
+      <RoutinesModal />
       <CreateBotModal />
       <SettingsModal />
 

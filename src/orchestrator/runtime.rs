@@ -11,7 +11,7 @@ use crate::config::AppConfig;
 use crate::contracts::{
     ApprovalMode, Assignment, AssignmentStatus, Authority, BotProfile, ImageAttachment,
     MessageRecord, MessageRole, PendingRequest, ProviderRecord, QuestionOption, RequestKind,
-    Thread, ThreadKind, ToolRisk, ToolSpec, TurnEvidence,
+    RoutineRecord, Thread, ThreadKind, ToolRisk, ToolSpec, TurnEvidence,
 };
 use crate::integrations::{composio, mcp_client};
 use crate::orchestrator::broker::ApprovalBroker;
@@ -26,8 +26,8 @@ use crate::orchestrator::router::{
 use crate::orchestrator::undo::UndoManager;
 use crate::storage::{Storage, core_repo, messages_repo};
 use crate::tools::{
-    BotCoordinator, CoordinateBotOutcome, CoordinateRequest, CoordinateResult, ToolContext,
-    ToolRegistry,
+    BotCoordinator, CoordinateBotOutcome, CoordinateRequest, CoordinateResult, RoutineService,
+    ToolContext, ToolRegistry,
 };
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -47,11 +47,11 @@ pub const NO_PROGRESS_STRIKES: usize = 2;
 pub const SAME_ERROR_STRIKES: usize = 3;
 
 #[derive(Debug, Clone)]
-struct BotTurnOutcome {
-    assignment_id: String,
-    status: AssignmentStatus,
-    reply_text: String,
-    error: Option<String>,
+pub(crate) struct BotTurnOutcome {
+    pub(crate) assignment_id: String,
+    pub(crate) status: AssignmentStatus,
+    pub(crate) reply_text: String,
+    pub(crate) error: Option<String>,
 }
 
 struct RuntimeBotCoordinator(Arc<RuntimeEngine>);
@@ -89,6 +89,7 @@ pub struct RuntimeEngine {
     pressure: Arc<PressureMonitor>,
     slots: Arc<Semaphore>,
     active_threads: DashMap<String, Arc<ActiveThreadHandle>>,
+    routines: std::sync::OnceLock<Arc<dyn RoutineService>>,
 }
 
 impl RuntimeEngine {
@@ -118,7 +119,12 @@ impl RuntimeEngine {
             pressure,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
             active_threads: DashMap::new(),
+            routines: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn attach_routines(&self, service: Arc<dyn RoutineService>) {
+        let _ = self.routines.set(service);
     }
 
     /// Startup reconciliation (FR-03.5 base):
@@ -891,6 +897,75 @@ impl RuntimeEngine {
         }
     }
 
+    /// Executes a scheduled or manually triggered Routine run inside `thread`.
+    pub(crate) async fn execute_routine_turn(
+        self: &Arc<Self>,
+        thread: &Thread,
+        routine: &RoutineRecord,
+        trigger: &str,
+        envelope: &str,
+    ) -> BotTurnOutcome {
+        let trigger_label = if trigger == "manual" { "手动运行" } else { "定时触发" };
+        let marker = MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            thread_id: thread.id.clone(),
+            role: MessageRole::Activity,
+            bot_id: Some(routine.bot_id.clone()),
+            content: format!("⏰ 定时任务「{}」开始执行（{}）", routine.name, trigger_label),
+            reasoning: None,
+            metadata: json!({
+                "routine_id": routine.id,
+                "routine_name": routine.name,
+                "routine_trigger": trigger,
+            }),
+            pending_req_id: None,
+            created_at: Utc::now(),
+        };
+        let _ = self
+            .storage
+            .with_messages_write(|c| messages_repo::insert_message(c, &marker));
+        self.bus.emit(
+            "item.started",
+            Some(thread.id.clone()),
+            Some(routine.bot_id.clone()),
+            json!({
+                "routine_id": routine.id,
+                "message": marker,
+            }),
+        );
+
+        let active_handle = Arc::new(ActiveThreadHandle {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            asides: std::sync::Mutex::new(Vec::new()),
+        });
+        let registered_active = if self.active_threads.contains_key(&thread.id) {
+            false
+        } else {
+            self.active_threads
+                .insert(thread.id.clone(), Arc::clone(&active_handle));
+            true
+        };
+
+        let outcome = self
+            .execute_bot_turn_inner(
+                thread.clone(),
+                routine.bot_id.clone(),
+                routine.prompt.clone(),
+                Authority::Owner,
+                active_handle,
+                vec![routine.bot_id.clone()],
+                true,
+                Some(envelope.to_string()),
+                false,
+            )
+            .await;
+
+        if registered_active {
+            self.active_threads.remove(&thread.id);
+        }
+        outcome
+    }
+
     async fn execute_bot_turn(
         self: &Arc<Self>,
         thread: Thread,
@@ -1299,6 +1374,7 @@ impl RuntimeEngine {
                     authority,
                     delegation_chain: delegation_chain.clone(),
                     coordinator: Some(Arc::new(RuntimeBotCoordinator(Arc::clone(self)))),
+                    routines: self.routines.get().cloned(),
                 };
 
                 match self

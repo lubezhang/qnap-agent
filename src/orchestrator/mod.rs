@@ -7,6 +7,7 @@ pub mod pressure;
 pub mod prompt_split;
 pub mod provenance;
 pub mod router;
+pub mod routines;
 pub mod runtime;
 pub mod safety_floor;
 pub mod undo;

@@ -1,7 +1,9 @@
 //! UndoLedger manager supporting reversible `memory_edit`, `bot_patch`, and
 //! inode/size-verified `fs_move` rollbacks.
 
-use crate::contracts::{BotProfile, MessageRecord, MessageRole, UndoAction, UndoEntry};
+use crate::contracts::{
+    BotProfile, MessageRecord, MessageRole, RoutineRecord, UndoAction, UndoEntry,
+};
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::MemoryLayers;
 use crate::storage::{Storage, core_repo, messages_repo};
@@ -169,6 +171,35 @@ impl UndoManager {
                         "bot_id": bot_id,
                         "bot_name": bot_name,
                     }),
+                );
+            }
+            UndoAction::RoutineCreate {
+                routine_id,
+                routine_name,
+            } => {
+                self.storage
+                    .with_core_write(|c| core_repo::delete_routine(c, routine_id))?;
+                self.bus.emit(
+                    "routine.deleted",
+                    entry.thread_id.clone(),
+                    Some(entry.bot_id.clone()),
+                    json!({
+                        "id": routine_id,
+                        "name": routine_name,
+                    }),
+                );
+            }
+            UndoAction::RoutineUpdate { before_json, .. }
+            | UndoAction::RoutineDelete { before_json } => {
+                let routine: RoutineRecord = serde_json::from_value(before_json.clone())
+                    .context("deserialize RoutineRecord snapshot")?;
+                self.storage
+                    .with_core_write(|c| core_repo::upsert_routine(c, &routine))?;
+                self.bus.emit(
+                    "routine.updated",
+                    entry.thread_id.clone(),
+                    Some(routine.bot_id.clone()),
+                    serde_json::to_value(&routine).unwrap_or_else(|_| json!({})),
                 );
             }
         }

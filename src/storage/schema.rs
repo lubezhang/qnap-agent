@@ -391,6 +391,76 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 8 {
+        // Schema v8: Lightweight OpenMausBot-style Agent Scheduled Tasks (`routines` & `routine_runs`)
+        // and auto-grant `manage_routines` to all existing visible bots.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS routines (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                thread_id TEXT,
+                delivery_mode TEXT NOT NULL DEFAULT 'target_thread',
+                schedule_json TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                overlap TEXT NOT NULL DEFAULT 'skip',
+                continuity INTEGER NOT NULL DEFAULT 0,
+                next_run_at TEXT,
+                last_run_at TEXT,
+                last_status TEXT,
+                last_error TEXT,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                created_by TEXT NOT NULL DEFAULT 'owner',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_routines_bot ON routines(bot_id);
+            CREATE INDEX IF NOT EXISTS idx_routines_next ON routines(enabled, next_run_at);
+
+            CREATE TABLE IF NOT EXISTS routine_runs (
+                id TEXT PRIMARY KEY,
+                routine_id TEXT NOT NULL,
+                routine_name TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                assignment_id TEXT,
+                trigger TEXT NOT NULL DEFAULT 'schedule',
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                error TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_routine_runs_routine ON routine_runs(routine_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_routine_runs_started ON routine_runs(started_at DESC);",
+        )
+        .context("apply core.db schema v8")?;
+
+        let now = Utc::now().to_rfc3339();
+        let mut stmt = conn.prepare("SELECT id, allowed_tools_json FROM bots WHERE hidden = 0")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (bot_id, tools_json) in rows {
+            if let Ok(mut tools) = serde_json::from_str::<Vec<String>>(&tools_json)
+                && !tools.iter().any(|t| t == "manage_routines")
+            {
+                tools.push("manage_routines".into());
+                let updated = serde_json::to_string(&tools)?;
+                conn.execute(
+                    "UPDATE bots SET allowed_tools_json = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![updated, now, bot_id],
+                )?;
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
+            params![now],
+        )?;
+    }
+
     seed_defaults(conn)?;
 
     Ok(())
@@ -426,7 +496,7 @@ fn seed_defaults(conn: &Connection) -> Result<()> {
             "🤖",
             "#14B89A",
             "通用主助手与协作协调官，擅长日常问答、任务规划、创建自定义机器人与长期记忆管理。",
-            r#"["list_bots","coordinate_bots","create_bot","memory_update","session_search","ask_user","nas_health","qpkg_inspect","fs_list_search","fs_read_preview","fs_organize_move","fs_dedup_scan","fs_delete"]"#,
+            r#"["list_bots","coordinate_bots","create_bot","manage_routines","memory_update","session_search","ask_user","nas_health","qpkg_inspect","fs_list_search","fs_read_preview","fs_organize_move","fs_dedup_scan","fs_delete"]"#,
             r#"[]"#,
             r#"[]"#,
             now,

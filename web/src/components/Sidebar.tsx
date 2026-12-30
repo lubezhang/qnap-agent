@@ -13,11 +13,14 @@ import {
   mobileRightOpen,
   openAppCenter,
   openBotInspector,
+  openRoutines,
   openSettings,
   pendingRequests,
   quickCreateBot,
   rightPanelMode,
   rooms,
+  routineRuns,
+  routines,
   selectThread,
   showToast,
   showUndoDrawer,
@@ -941,6 +944,21 @@ export function Sidebar() {
               </svg>
               <span>添加分组</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPlusMenuOpen(false);
+                openRoutines({ createNew: true });
+              }}
+              class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" class="shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                <circle cx="12" cy="12" r="9" />
+                <polyline points="12 7 12 12 15.5 14" />
+              </svg>
+              <span>新建定时任务</span>
+            </button>
           </div>
         )}
       </div>
@@ -1419,6 +1437,38 @@ export function Sidebar() {
               <UiIcon name="plug" size={12} />
               <UiIcon name="layers" size={12} />
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openRoutines()}
+            class="relative inline-flex items-center gap-1 px-2 py-1 rounded-xl border text-[11px] cursor-pointer transition hover:opacity-100 opacity-90"
+            style={{
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-primary)',
+            }}
+            title="管理定时任务（Routines）"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ color: 'var(--text-secondary)' }}>
+              <circle cx="12" cy="12" r="9" />
+              <polyline points="12 7 12 12 15.5 14" />
+            </svg>
+            <span class="font-medium">定时</span>
+            {routines.value.filter((r) => r.enabled).length > 0 && (
+              <span
+                class="font-mono text-[10px]"
+                style={{ color: 'var(--accent)' }}
+              >
+                {routines.value.filter((r) => r.enabled).length}
+              </span>
+            )}
+            {routineRuns.value.some((rn) => rn.status === 'running') && (
+              <span
+                class="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full animate-pulse"
+                style={{ background: 'var(--accent)' }}
+              />
+            )}
           </button>
 
           <button

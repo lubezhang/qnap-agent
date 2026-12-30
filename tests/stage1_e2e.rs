@@ -286,6 +286,7 @@ async fn stage1_full_e2e_auth_safety_undo_approval_room_and_memory() {
         authority: Authority::InfoOnly,
         delegation_chain: vec![fs_bot_id.clone()],
         coordinator: None,
+        routines: None,
     };
     let mut ev = TurnEvidence::default();
     let blocked = state
@@ -747,6 +748,7 @@ async fn agent_and_rest_create_bot_with_undo_approval_and_guardrails() {
         authority: Authority::InfoOnly,
         delegation_chain: vec!["xiaozhi".into()],
         coordinator: None,
+        routines: None,
     };
     let res_info = state
         .runtime
@@ -777,6 +779,7 @@ async fn agent_and_rest_create_bot_with_undo_approval_and_guardrails() {
         authority: Authority::Owner,
         delegation_chain: vec!["xiaozhi".into()],
         coordinator: None,
+        routines: None,
     };
     let res_recursive = state
         .runtime

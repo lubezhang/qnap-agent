@@ -554,6 +554,7 @@ mod tests {
             authority: Authority::Owner,
             delegation_chain: vec!["b1".into()],
             coordinator: None,
+            routines: None,
         };
         (dir, ctx)
     }

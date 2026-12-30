@@ -441,6 +441,7 @@ async fn pt_sites_mcp_full_flow() {
         authority: Authority::Owner,
         delegation_chain: vec!["xiaozhi".into()],
         coordinator: None,
+        routines: None,
     };
 
     // pt_sites_list
@@ -933,6 +934,7 @@ async fn pt_sites_unit3d_and_tbdev_profiles_e2e() {
         authority: Authority::Owner,
         delegation_chain: vec!["xiaozhi".into()],
         coordinator: None,
+        routines: None,
     };
 
     // Parallel search across UNIT3D + TBDev

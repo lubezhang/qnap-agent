@@ -7,6 +7,7 @@ use crate::orchestrator::broker::ApprovalBroker;
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::MemoryLayers;
 use crate::orchestrator::pressure::PressureMonitor;
+use crate::orchestrator::routines::RoutineManager;
 use crate::orchestrator::runtime::RuntimeEngine;
 use crate::orchestrator::undo::UndoManager;
 use crate::storage::{Storage, auth};
@@ -40,6 +41,7 @@ pub struct AppState {
     pub pressure: Arc<PressureMonitor>,
     pub updater: Arc<UpdaterService>,
     pub runtime: Arc<RuntimeEngine>,
+    pub routines: Arc<RoutineManager>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -103,6 +105,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/requests/{req_id}/respond", post(handlers::respond_request))
         .route("/api/undo", get(handlers::list_undo))
         .route("/api/undo/{undo_id}/revert", post(handlers::revert_undo))
+        // Lightweight Agent Scheduled Tasks (OpenMausBot-style Routines)
+        .route(
+            "/api/routines",
+            get(handlers::list_routines).post(handlers::create_routine),
+        )
+        .route(
+            "/api/routines/preview",
+            post(handlers::preview_routine_schedule),
+        )
+        .route(
+            "/api/routines/{id}",
+            patch(handlers::patch_routine).delete(handlers::delete_routine),
+        )
+        .route(
+            "/api/routines/{id}/run-now",
+            post(handlers::run_routine_now),
+        )
+        .route("/api/routines/{id}/runs", get(handlers::list_routine_runs))
         // App Center (Bot Templates, Built-in & Custom MCP Servers, Composio)
         .route("/api/app-center", get(handlers::get_app_center))
         .route(

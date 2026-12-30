@@ -60,6 +60,24 @@ pub trait BotCoordinator: Send + Sync {
     async fn coordinate(&self, req: CoordinateRequest) -> Result<CoordinateResult>;
 }
 
+#[derive(Debug, Clone)]
+pub struct RoutineToolResult {
+    pub content: String,
+    pub undo_id: Option<String>,
+    pub outward_tag: Option<String>,
+}
+
+#[async_trait]
+pub trait RoutineService: Send + Sync {
+    async fn handle_tool_action(
+        &self,
+        caller_bot_id: &str,
+        thread_id: &str,
+        allow_mutation: bool,
+        args: Value,
+    ) -> Result<RoutineToolResult>;
+}
+
 pub struct ToolContext {
     pub cfg: AppConfig,
     pub storage: Arc<Storage>,
@@ -74,6 +92,7 @@ pub struct ToolContext {
     pub authority: Authority,
     pub delegation_chain: Vec<String>,
     pub coordinator: Option<Arc<dyn BotCoordinator>>,
+    pub routines: Option<Arc<dyn RoutineService>>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +132,7 @@ impl ToolRegistry {
             Arc::new(builtin::ListBotsTool),
             Arc::new(builtin::CoordinateBotsTool),
             Arc::new(builtin::CreateBotTool),
+            Arc::new(builtin::ManageRoutinesTool),
             Arc::new(nas_sys::NasHealthTool),
             Arc::new(nas_sys::QpkgInspectTool),
             Arc::new(fs_steward::FsListSearchTool),

@@ -14,9 +14,11 @@ import {
   loadBootstrap,
   memoryRevision,
   mobileRightOpen,
+  openRoutines,
   openSettings,
   pressure,
   providers,
+  routines,
   runningThreads,
   selectThread,
   sendQuickPrompt,
@@ -25,6 +27,7 @@ import {
 } from '../state/store';
 import type { ApprovalMode, JournalEntry, MemoryFileView, RoutingMode, Thread } from '../types';
 import { BotAvatar } from './BotAvatar';
+import { describeScheduleClient } from './RoutinesModal';
 
 type InspectorView = 'overview' | 'settings';
 type SettingsSubView = 'root' | 'profile' | 'model' | 'tools' | 'roots' | 'access';
@@ -2196,6 +2199,78 @@ export function BotPanel() {
                   {showAllThreads ? '收起 ▴' : `显示更多 (${botThreads.length - 4}) ›`}
                 </button>
               )}
+            </div>
+          </section>
+
+          {/* OpenMausBot-style Bot Routines Card */}
+          <section class="space-y-1.5">
+            <div class="flex items-center justify-between px-1">
+              <span class="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                定时任务 ({routines.value.filter((r) => r.bot_id === bot.id).length})
+              </span>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openRoutines({ botId: bot.id, createNew: true })}
+                  class="text-[11px] cursor-pointer"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  + 新建
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openRoutines({ botId: bot.id })}
+                  class="text-[11px] cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  管理 ›
+                </button>
+              </div>
+            </div>
+            <div
+              class="rounded-2xl border overflow-hidden"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+            >
+              {(() => {
+                const botRoutines = routines.value.filter((r) => r.bot_id === bot.id);
+                if (botRoutines.length === 0) {
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => openRoutines({ botId: bot.id, createNew: true })}
+                      class="om-nav-row w-full px-3 py-2.5 text-left text-[11px] cursor-pointer"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      暂无定时任务，点击新建或在聊天中直接告诉我
+                    </button>
+                  );
+                }
+                return botRoutines.slice(0, 4).map((rt, idx) => (
+                  <button
+                    key={rt.id}
+                    type="button"
+                    onClick={() => openRoutines({ botId: bot.id })}
+                    class="om-nav-row w-full px-3 py-2 text-left cursor-pointer flex items-center justify-between gap-2"
+                    style={{
+                      borderTop: idx > 0 ? '1px solid var(--border-subtle)' : 'none',
+                    }}
+                  >
+                    <div class="min-w-0 flex-1">
+                      <div class="text-xs font-medium truncate">{rt.name}</div>
+                      <div class="text-[10px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                        {describeScheduleClient(rt.schedule)}
+                      </div>
+                    </div>
+                    <span
+                      class="shrink-0 w-2 h-2 rounded-full"
+                      style={{
+                        background: rt.enabled ? 'var(--accent)' : 'var(--text-muted)',
+                      }}
+                      title={rt.enabled ? '已启用' : '已暂停'}
+                    />
+                  </button>
+                ));
+              })()}
             </div>
           </section>
 

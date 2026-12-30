@@ -8,6 +8,8 @@ import type {
   PendingRequest,
   ProviderRecord,
   Room,
+  RoutineRecord,
+  RoutineRunRecord,
   SystemPressure,
   Thread,
   ToolSpec,
@@ -34,6 +36,9 @@ export const pressure = signal<SystemPressure | null>(null);
 export const allTools = signal<ToolSpec[]>([]);
 export const pendingRequests = signal<PendingRequest[]>([]);
 export const assignments = signal<Assignment[]>([]);
+export const routines = signal<RoutineRecord[]>([]);
+export const routineRuns = signal<RoutineRunRecord[]>([]);
+export const serverTimezone = signal<string>('Asia/Shanghai');
 export const undoEntries = signal<UndoEntry[]>([]);
 
 export interface BotTurnProgress {
@@ -66,6 +71,9 @@ export const showSettings = signal<boolean>(false);
 export const settingsTab = signal<'providers' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit'>('providers');
 export const showAppCenter = signal<boolean>(false);
 export const appCenterTab = signal<'all' | 'templates' | 'mcp' | 'composio'>('all');
+export const showRoutines = signal<boolean>(false);
+export const routinesFilterBotId = signal<string>('');
+export const routinesOpenNew = signal<boolean>(false);
 export const showCreateBot = signal<boolean>(false);
 export const showUndoDrawer = signal<boolean>(false);
 export const desktopRightOpen = signal<boolean>(true);
@@ -141,6 +149,12 @@ export function openSettings(
 export function openAppCenter(tab: 'all' | 'templates' | 'mcp' | 'composio' = 'all') {
   appCenterTab.value = tab;
   showAppCenter.value = true;
+}
+
+export function openRoutines(options?: { botId?: string; createNew?: boolean }) {
+  routinesFilterBotId.value = options?.botId || '';
+  routinesOpenNew.value = Boolean(options?.createNew);
+  showRoutines.value = true;
 }
 
 export function watchForRestart(previousVersion: string) {
@@ -326,6 +340,9 @@ export async function loadBootstrap() {
   pressure.value = data.pressure;
   allTools.value = data.tools;
   assignments.value = data.assignments || [];
+  routines.value = data.routines || [];
+  routineRuns.value = data.routine_runs || [];
+  if (data.server_timezone) serverTimezone.value = data.server_timezone;
   pendingRequests.value = data.pending_requests;
   lastEventSeq = Math.max(lastEventSeq, data.latest_seq || 0);
   applyTheme(data.theme || 'midnight');
@@ -794,6 +811,8 @@ function reduceRuntimeEvent(type: string, ev: any) {
           ...r,
           member_bot_ids: r.member_bot_ids.filter((m) => m !== deletedId),
         }));
+        routines.value = routines.value.filter((rt) => rt.bot_id !== deletedId);
+        routineRuns.value = routineRuns.value.filter((rn) => rn.bot_id !== deletedId);
         if (activeThreadId.value && removedThreadIds.has(activeThreadId.value)) {
           const fallback =
             threads.value.find((t) => t.id === 'thread-main-xiaozhi') || threads.value[0] || null;
@@ -809,6 +828,45 @@ function reduceRuntimeEvent(type: string, ev: any) {
     case 'groups.updated': {
       if (Array.isArray(payload?.groups)) {
         groups.value = payload.groups;
+      }
+      break;
+    }
+    case 'thread.created': {
+      const th = payload as Thread | undefined;
+      if (th?.id && !threads.value.some((t) => t.id === th.id)) {
+        threads.value = [th, ...threads.value];
+      }
+      break;
+    }
+    case 'routine.created':
+    case 'routine.updated': {
+      const rec = payload as RoutineRecord | undefined;
+      if (rec?.id) {
+        const rest = routines.value.filter((r) => r.id !== rec.id);
+        routines.value = [rec, ...rest].sort((a, b) => {
+          if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+          const ta = a.next_run_at ? Date.parse(a.next_run_at) : Number.MAX_SAFE_INTEGER;
+          const tb = b.next_run_at ? Date.parse(b.next_run_at) : Number.MAX_SAFE_INTEGER;
+          return ta - tb;
+        });
+      }
+      break;
+    }
+    case 'routine.deleted': {
+      const rid: string | undefined = payload?.id;
+      if (rid) {
+        routines.value = routines.value.filter((r) => r.id !== rid);
+        routineRuns.value = routineRuns.value.filter((rn) => rn.routine_id !== rid);
+      }
+      break;
+    }
+    case 'routine.run.updated': {
+      const run = payload as RoutineRunRecord | undefined;
+      if (run?.id) {
+        const rest = routineRuns.value.filter((r) => r.id !== run.id);
+        routineRuns.value = [run, ...rest]
+          .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))
+          .slice(0, 80);
       }
       break;
     }

@@ -312,6 +312,9 @@ export interface BootstrapData {
   groups?: BotGroup[];
   threads: Thread[];
   assignments?: Assignment[];
+  routines?: RoutineRecord[];
+  routine_runs?: RoutineRunRecord[];
+  server_timezone?: string;
   pending_requests: PendingRequest[];
   allowed_roots: string[];
   theme: 'midnight' | 'daylight';
@@ -492,4 +495,71 @@ export interface AppCenterOverview {
   pt_sites_config: PtSitesConfigView;
   composio_config: ComposioConfigView;
   composio_apps: ComposioAppRecord[];
+}
+
+export type RoutineSchedule =
+  | { type: 'once'; at: string }
+  | { type: 'daily'; time: string; weekdays: number[]; timezone: string }
+  | {
+      type: 'interval';
+      every_minutes: number;
+      weekdays: number[];
+      window_start?: string | null;
+      window_end?: string | null;
+      timezone: string;
+    }
+  | { type: 'cron'; expression: string; timezone: string };
+
+export type RoutineDeliveryMode = 'target_thread' | 'dedicated_thread';
+
+export interface RoutineRecord {
+  id: string;
+  name: string;
+  bot_id: string;
+  thread_id?: string | null;
+  delivery_mode: RoutineDeliveryMode;
+  schedule: RoutineSchedule;
+  prompt: string;
+  enabled: boolean;
+  overlap: 'skip';
+  continuity: boolean;
+  next_run_at?: string | null;
+  last_run_at?: string | null;
+  last_status?: string | null;
+  last_error?: string | null;
+  run_count: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type RoutineRunStatus = 'running' | 'completed' | 'failed' | 'skipped' | 'cancelled';
+
+export interface RoutineRunRecord {
+  id: string;
+  routine_id: string;
+  routine_name: string;
+  bot_id: string;
+  thread_id: string;
+  assignment_id?: string | null;
+  trigger: 'schedule' | 'manual' | string;
+  status: RoutineRunStatus;
+  summary: string;
+  error?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface RoutinePreview {
+  schedule: RoutineSchedule;
+  label: string;
+  timezone: string;
+  next_runs: string[];
+}
+
+export interface RoutineMutationOutcome {
+  routine: RoutineRecord;
+  next_runs: string[];
+  schedule_label: string;
+  undo_id: string;
 }

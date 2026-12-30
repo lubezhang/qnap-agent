@@ -1,8 +1,9 @@
 use crate::contracts::{
     ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotGroup, BotProfile,
     ComposioAppRecord, ComposioConfigRecord, McpServerRecord, McpToolInfo, MediaHubConfigRecord,
-    MemoryGrant, ProviderKind, ProviderRecord, PtSitesConfigRecord, Room, RoutingMode, Thread,
-    ThreadKind, TransmissionConfigRecord, TurnEvidence, UndoAction, UndoEntry,
+    MemoryGrant, ProviderKind, ProviderRecord, PtSitesConfigRecord, Room, RoutineDeliveryMode,
+    RoutineOverlapPolicy, RoutineRecord, RoutineRunRecord, RoutineRunStatus, RoutineSchedule,
+    RoutingMode, Thread, ThreadKind, TransmissionConfigRecord, TurnEvidence, UndoAction, UndoEntry,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -257,6 +258,8 @@ pub fn delete_bot(conn: &Connection, id: &str) -> Result<bool> {
         "DELETE FROM threads WHERE kind = 'direct' AND bot_id = ?1",
         params![id],
     )?;
+    conn.execute("DELETE FROM routine_runs WHERE bot_id = ?1", params![id])?;
+    conn.execute("DELETE FROM routines WHERE bot_id = ?1", params![id])?;
     let n = conn.execute("DELETE FROM bots WHERE id = ?1", params![id])?;
     Ok(n > 0)
 }
@@ -1160,4 +1163,259 @@ pub fn upsert_composio_app(conn: &Connection, rec: &ComposioAppRecord) -> Result
         ],
     )?;
     Ok(())
+}
+
+// --- Scheduled Routines & Execution Runs ---
+
+fn map_routine_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRecord> {
+    let delivery_s: String = r.get(4)?;
+    let schedule_json: String = r.get(5)?;
+    let overlap_s: String = r.get(8)?;
+    let next_run_s: Option<String> = r.get(10)?;
+    let last_run_s: Option<String> = r.get(11)?;
+    let created_s: String = r.get(16)?;
+    let updated_s: String = r.get(17)?;
+
+    let schedule: RoutineSchedule = serde_json::from_str(&schedule_json).unwrap_or_else(|_| {
+        RoutineSchedule::Daily {
+            time: "09:00".into(),
+            weekdays: Vec::new(),
+            timezone: crate::contracts::DEFAULT_ROUTINE_TIMEZONE.into(),
+        }
+    });
+
+    Ok(RoutineRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        bot_id: r.get(2)?,
+        thread_id: r.get(3)?,
+        delivery_mode: RoutineDeliveryMode::from_str_lossy(&delivery_s),
+        schedule,
+        prompt: r.get(6)?,
+        enabled: r.get::<_, i64>(7)? != 0,
+        overlap: RoutineOverlapPolicy::from_str_lossy(&overlap_s),
+        continuity: r.get::<_, i64>(9)? != 0,
+        next_run_at: next_run_s.as_deref().map(parse_dt),
+        last_run_at: last_run_s.as_deref().map(parse_dt),
+        last_status: r.get(12)?,
+        last_error: r.get(13)?,
+        run_count: r.get::<_, i64>(14)?.max(0) as u64,
+        created_by: r.get(15)?,
+        created_at: parse_dt(&created_s),
+        updated_at: parse_dt(&updated_s),
+    })
+}
+
+pub fn list_routines(conn: &Connection) -> Result<Vec<RoutineRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, bot_id, thread_id, delivery_mode, schedule_json, prompt, enabled,
+                overlap, continuity, next_run_at, last_run_at, last_status, last_error,
+                run_count, created_by, created_at, updated_at
+         FROM routines
+         ORDER BY enabled DESC, COALESCE(next_run_at, '9999-12-31T00:00:00Z') ASC, created_at DESC",
+    )?;
+    let rows = stmt.query_map([], map_routine_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_routine(conn: &Connection, id: &str) -> Result<Option<RoutineRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, bot_id, thread_id, delivery_mode, schedule_json, prompt, enabled,
+                overlap, continuity, next_run_at, last_run_at, last_status, last_error,
+                run_count, created_by, created_at, updated_at
+         FROM routines WHERE id = ?1",
+    )?;
+    Ok(stmt.query_row(params![id], map_routine_row).optional()?)
+}
+
+pub fn upsert_routine(conn: &Connection, rec: &RoutineRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO routines (
+            id, name, bot_id, thread_id, delivery_mode, schedule_json, prompt, enabled,
+            overlap, continuity, next_run_at, last_run_at, last_status, last_error,
+            run_count, created_by, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            bot_id = excluded.bot_id,
+            thread_id = excluded.thread_id,
+            delivery_mode = excluded.delivery_mode,
+            schedule_json = excluded.schedule_json,
+            prompt = excluded.prompt,
+            enabled = excluded.enabled,
+            overlap = excluded.overlap,
+            continuity = excluded.continuity,
+            next_run_at = excluded.next_run_at,
+            last_run_at = excluded.last_run_at,
+            last_status = excluded.last_status,
+            last_error = excluded.last_error,
+            run_count = excluded.run_count,
+            created_by = excluded.created_by,
+            updated_at = excluded.updated_at",
+        params![
+            rec.id,
+            rec.name,
+            rec.bot_id,
+            rec.thread_id,
+            rec.delivery_mode.as_str(),
+            serde_json::to_string(&rec.schedule)?,
+            rec.prompt,
+            if rec.enabled { 1 } else { 0 },
+            rec.overlap.as_str(),
+            if rec.continuity { 1 } else { 0 },
+            rec.next_run_at.map(|d| d.to_rfc3339()),
+            rec.last_run_at.map(|d| d.to_rfc3339()),
+            rec.last_status,
+            rec.last_error,
+            rec.run_count as i64,
+            rec.created_by,
+            rec.created_at.to_rfc3339(),
+            rec.updated_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn delete_routine(conn: &Connection, id: &str) -> Result<bool> {
+    conn.execute("DELETE FROM routine_runs WHERE routine_id = ?1", params![id])?;
+    let n = conn.execute("DELETE FROM routines WHERE id = ?1", params![id])?;
+    Ok(n > 0)
+}
+
+fn map_routine_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRunRecord> {
+    let status_s: String = r.get(7)?;
+    let started_s: String = r.get(10)?;
+    let finished_s: Option<String> = r.get(11)?;
+    Ok(RoutineRunRecord {
+        id: r.get(0)?,
+        routine_id: r.get(1)?,
+        routine_name: r.get(2)?,
+        bot_id: r.get(3)?,
+        thread_id: r.get(4)?,
+        assignment_id: r.get(5)?,
+        trigger: r.get(6)?,
+        status: RoutineRunStatus::from_str_lossy(&status_s),
+        summary: r.get(8)?,
+        error: r.get(9)?,
+        started_at: parse_dt(&started_s),
+        finished_at: finished_s.as_deref().map(parse_dt),
+    })
+}
+
+pub fn upsert_routine_run(conn: &Connection, run: &RoutineRunRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO routine_runs (
+            id, routine_id, routine_name, bot_id, thread_id, assignment_id,
+            trigger, status, summary, error, started_at, finished_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(id) DO UPDATE SET
+            assignment_id = excluded.assignment_id,
+            status = excluded.status,
+            summary = excluded.summary,
+            error = excluded.error,
+            finished_at = excluded.finished_at",
+        params![
+            run.id,
+            run.routine_id,
+            run.routine_name,
+            run.bot_id,
+            run.thread_id,
+            run.assignment_id,
+            run.trigger,
+            run.status.as_str(),
+            run.summary,
+            run.error,
+            run.started_at.to_rfc3339(),
+            run.finished_at.map(|d| d.to_rfc3339()),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_routine_runs(
+    conn: &Connection,
+    routine_id: &str,
+    limit: usize,
+) -> Result<Vec<RoutineRunRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, routine_id, routine_name, bot_id, thread_id, assignment_id,
+                trigger, status, summary, error, started_at, finished_at
+         FROM routine_runs
+         WHERE routine_id = ?1
+         ORDER BY started_at DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![routine_id, limit as i64], map_routine_run_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn list_recent_routine_runs(conn: &Connection, limit: usize) -> Result<Vec<RoutineRunRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, routine_id, routine_name, bot_id, thread_id, assignment_id,
+                trigger, status, summary, error, started_at, finished_at
+         FROM routine_runs
+         ORDER BY started_at DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], map_routine_run_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn list_running_routine_runs(conn: &Connection) -> Result<Vec<RoutineRunRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, routine_id, routine_name, bot_id, thread_id, assignment_id,
+                trigger, status, summary, error, started_at, finished_at
+         FROM routine_runs
+         WHERE status = 'running'",
+    )?;
+    let rows = stmt.query_map([], map_routine_run_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_last_completed_routine_run(
+    conn: &Connection,
+    routine_id: &str,
+) -> Result<Option<RoutineRunRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, routine_id, routine_name, bot_id, thread_id, assignment_id,
+                trigger, status, summary, error, started_at, finished_at
+         FROM routine_runs
+         WHERE routine_id = ?1 AND status = 'completed' AND TRIM(summary) != ''
+         ORDER BY started_at DESC
+         LIMIT 1",
+    )?;
+    Ok(stmt
+        .query_row(params![routine_id], map_routine_run_row)
+        .optional()?)
+}
+
+pub fn prune_routine_runs(conn: &Connection, routine_id: &str, keep: usize) -> Result<usize> {
+    let n = conn.execute(
+        "DELETE FROM routine_runs
+         WHERE routine_id = ?1
+           AND id NOT IN (
+               SELECT id FROM routine_runs
+               WHERE routine_id = ?1
+               ORDER BY started_at DESC
+               LIMIT ?2
+           )",
+        params![routine_id, keep as i64],
+    )?;
+    Ok(n)
 }

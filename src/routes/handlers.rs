@@ -161,6 +161,8 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
         let groups = core_repo::list_bot_groups(c)?;
         let threads = core_repo::list_threads(c)?;
         let assignments = core_repo::list_recent_assignments(c, 80)?;
+        let routines = core_repo::list_routines(c)?;
+        let routine_runs = core_repo::list_recent_routine_runs(c, 60)?;
         let allowed_roots = core_repo::get_allowed_roots(c)?;
         let theme = core_repo::get_setting(c, "theme")?
             .and_then(|v| v.as_str().map(String::from))
@@ -172,6 +174,9 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
             "groups": groups,
             "threads": threads,
             "assignments": assignments,
+            "routines": routines,
+            "routine_runs": routine_runs,
+            "server_timezone": crate::orchestrator::routines::detect_server_timezone(),
             "allowed_roots": allowed_roots,
             "theme": theme,
         }))
@@ -840,6 +845,7 @@ pub async fn delete_bot(
     }) {
         Ok(deleted) => {
             if deleted {
+                let _ = state.routines.reload_cache();
                 state.bus.emit(
                     "bot.deleted",
                     None,
@@ -3699,4 +3705,133 @@ pub async fn patch_composio_app_bots(
     }
 
     Json(app).into_response()
+}
+
+// --- Lightweight Agent Scheduled Tasks (Routines) ---
+
+pub async fn list_routines(State(state): State<AppState>) -> Response {
+    let routines = match state.routines.list_routines() {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let runs = state.routines.list_recent_runs(60).unwrap_or_default();
+    Json(json!({
+        "routines": routines,
+        "runs": runs,
+        "server_timezone": crate::orchestrator::routines::detect_server_timezone(),
+    }))
+    .into_response()
+}
+
+pub async fn create_routine(
+    State(state): State<AppState>,
+    Json(body): Json<crate::orchestrator::routines::CreateRoutineInput>,
+) -> Response {
+    match state
+        .routines
+        .create_routine(crate::orchestrator::routines::RoutineActor::Owner, body)
+    {
+        Ok(outcome) => (StatusCode::CREATED, Json(outcome)).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PreviewRoutineScheduleInput {
+    pub schedule: crate::contracts::RoutineSchedule,
+    #[serde(default)]
+    pub count: Option<usize>,
+}
+
+pub async fn preview_routine_schedule(
+    State(state): State<AppState>,
+    Json(body): Json<PreviewRoutineScheduleInput>,
+) -> Response {
+    let count = body.count.unwrap_or(3).clamp(1, 10);
+    match state.routines.preview_schedule(body.schedule, count) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn patch_routine(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<crate::orchestrator::routines::PatchRoutineInput>,
+) -> Response {
+    match state
+        .routines
+        .update_routine(crate::orchestrator::routines::RoutineActor::Owner, &id, body)
+    {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("未找到定时任务") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_err(status, msg)
+        }
+    }
+}
+
+pub async fn delete_routine(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state
+        .routines
+        .delete_routine(crate::orchestrator::routines::RoutineActor::Owner, &id)
+    {
+        Ok(outcome) => Json(json!({
+            "deleted": true,
+            "id": outcome.routine.id,
+            "undo_id": outcome.undo_id,
+        }))
+        .into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("未找到定时任务") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_err(status, msg)
+        }
+    }
+}
+
+pub async fn run_routine_now(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.routines.run_now(&id, "owner") {
+        Ok(run) => (StatusCode::ACCEPTED, Json(json!({ "run": run }))).into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("未找到定时任务") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("低压保护") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else if msg.contains("正在执行中") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_err(status, msg)
+        }
+    }
+}
+
+pub async fn list_routine_runs(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    match state.routines.list_runs(&id, limit) {
+        Ok(runs) => Json(json!({ "runs": runs })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }

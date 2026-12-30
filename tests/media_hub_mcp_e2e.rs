@@ -388,6 +388,7 @@ async fn media_hub_mcp_connect_tools_and_disconnect() {
         authority: Authority::Owner,
         delegation_chain: vec!["xiaozhi".into()],
         coordinator: None,
+        routines: None,
     };
 
     let out = state

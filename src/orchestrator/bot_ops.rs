@@ -24,6 +24,7 @@ pub const DEFAULT_BOT_TOOLS: &[&str] = &[
     "ask_user",
     "list_bots",
     "coordinate_bots",
+    "manage_routines",
 ];
 
 #[derive(Debug, Error)]

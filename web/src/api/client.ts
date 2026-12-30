@@ -12,6 +12,12 @@ import type {
   ProviderKind,
   ProviderRecord,
   Room,
+  RoutineDeliveryMode,
+  RoutineMutationOutcome,
+  RoutinePreview,
+  RoutineRecord,
+  RoutineRunRecord,
+  RoutineSchedule,
   RoutingMode,
   Thread,
   UndoEntry,
@@ -588,5 +594,61 @@ export const api = {
         method: 'PATCH',
         body: JSON.stringify({ bot_ids }),
       },
+    ),
+
+  // Lightweight Agent Scheduled Tasks (Routines)
+  listRoutines: () =>
+    request<{ routines: RoutineRecord[]; runs: RoutineRunRecord[]; server_timezone: string }>(
+      '/api/routines',
+    ),
+  createRoutine: (input: {
+    name: string;
+    bot_id: string;
+    thread_id?: string | null;
+    delivery_mode?: RoutineDeliveryMode;
+    schedule: RoutineSchedule;
+    prompt: string;
+    enabled?: boolean;
+    continuity?: boolean;
+  }) =>
+    request<RoutineMutationOutcome>('/api/routines', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  previewRoutineSchedule: (schedule: RoutineSchedule, count = 3) =>
+    request<RoutinePreview>('/api/routines/preview', {
+      method: 'POST',
+      body: JSON.stringify({ schedule, count }),
+    }),
+  patchRoutine: (
+    id: string,
+    patch: {
+      name?: string;
+      bot_id?: string;
+      thread_id?: string | null;
+      delivery_mode?: RoutineDeliveryMode;
+      schedule?: RoutineSchedule;
+      prompt?: string;
+      enabled?: boolean;
+      continuity?: boolean;
+    },
+  ) =>
+    request<RoutineMutationOutcome>(`/api/routines/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteRoutine: (id: string) =>
+    request<{ deleted: boolean; id: string; undo_id: string }>(
+      `/api/routines/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  runRoutineNow: (id: string) =>
+    request<{ run: RoutineRunRecord }>(`/api/routines/${encodeURIComponent(id)}/run-now`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  listRoutineRuns: (id: string, limit = 20) =>
+    request<{ runs: RoutineRunRecord[] }>(
+      `/api/routines/${encodeURIComponent(id)}/runs?limit=${limit}`,
     ),
 };
