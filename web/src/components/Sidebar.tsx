@@ -14,23 +14,19 @@ import {
   openAppCenter,
   openBotInspector,
   openRoutines,
-  openSettings,
   pendingRequests,
   quickCreateBot,
   rightPanelMode,
   rooms,
-  routineRuns,
-  routines,
   selectThread,
   showToast,
-  showUndoDrawer,
   threads,
   toggleInbox,
-  undoEntries,
 } from '../state/store';
 import type { BotGroup, BotProfile, Room, RoutingMode } from '../types';
 import { UiIcon } from './AppIcons';
 import { BotAvatar } from './BotAvatar';
+import { ProfileMenu } from './ProfileMenu';
 
 interface BotMenuState {
   botId: string;
@@ -292,7 +288,6 @@ export function Sidebar() {
     });
 
   const currentThread = threads.value.find((t) => t.id === activeThreadId.value) || null;
-  const activeUndoCount = undoEntries.value.filter((u) => !u.reverted).length;
   const pendingCount = pendingRequests.value.length;
   const activeTaskCount = assignments.value.filter(
     (a) =>
@@ -1397,91 +1392,25 @@ export function Sidebar() {
       </div>
 
       {/* Bottom Minimal Profile & Quick Dock */}
-      <div class="px-2.5 py-2 flex items-center justify-between gap-2 shrink-0">
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => openSettings('providers')}
-            class="relative w-8 h-8 rounded-full flex items-center justify-center border cursor-pointer transition"
-            style={{
-              background: 'var(--bg-card)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-secondary)',
-            }}
-            title="管理员设置与模型服务商"
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-              <circle cx="12" cy="7" r="4" />
-            </svg>
-            <span
-              class="absolute top-0 right-0 w-2 h-2 rounded-full"
-              style={{ background: 'var(--accent)' }}
-            />
-          </button>
+      <div class="px-2.5 py-2 flex items-center gap-2 shrink-0">
+        <ProfileMenu />
 
-          <button
-            type="button"
-            onClick={() => openAppCenter('all')}
-            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] cursor-pointer transition hover:opacity-100 opacity-90"
-            style={{
-              background: 'var(--bg-card)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-primary)',
-            }}
-            title="打开应用中心（Bot 模板 · MCP 服务 · Composio）"
-          >
-            <span class="font-medium">应用</span>
-            <span class="inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
-              <UiIcon name="grid" size={12} />
-              <UiIcon name="plug" size={12} />
-              <UiIcon name="layers" size={12} />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => openRoutines()}
-            class="relative inline-flex items-center gap-1 px-2 py-1 rounded-xl border text-[11px] cursor-pointer transition hover:opacity-100 opacity-90"
-            style={{
-              background: 'var(--bg-card)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-primary)',
-            }}
-            title="管理定时任务（Routines）"
-          >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ color: 'var(--text-secondary)' }}>
-              <circle cx="12" cy="12" r="9" />
-              <polyline points="12 7 12 12 15.5 14" />
-            </svg>
-            <span class="font-medium">定时</span>
-            {routines.value.filter((r) => r.enabled).length > 0 && (
-              <span
-                class="font-mono text-[10px]"
-                style={{ color: 'var(--accent)' }}
-              >
-                {routines.value.filter((r) => r.enabled).length}
-              </span>
-            )}
-            {routineRuns.value.some((rn) => rn.status === 'running') && (
-              <span
-                class="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full animate-pulse"
-                style={{ background: 'var(--accent)' }}
-              />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => (showUndoDrawer.value = true)}
-            class="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg text-[11px] cursor-pointer transition hover:opacity-100 opacity-85"
-            style={{ color: activeUndoCount > 0 ? 'var(--accent)' : 'var(--text-secondary)' }}
-            title="打开撤销账本"
-          >
-            <span>↩</span>
-            {activeUndoCount > 0 && <span class="font-mono text-[10px]">{activeUndoCount}</span>}
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => openAppCenter('all')}
+          class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[12px] whitespace-nowrap shrink-0 cursor-pointer transition hover:opacity-100 opacity-90 om-nav-row"
+          style={{
+            color: 'var(--text-primary)',
+          }}
+          title="打开应用中心（Bot 模板 · MCP 服务 · Composio）"
+        >
+          <span class="font-medium whitespace-nowrap">应用</span>
+          <span class="inline-flex items-center gap-1.5 shrink-0" style={{ color: 'var(--text-secondary)' }}>
+            <UiIcon name="grid" size={13} />
+            <UiIcon name="plug" size={13} />
+            <UiIcon name="layers" size={13} />
+          </span>
+        </button>
       </div>
 
       {/* Floating Right-Click Bot Context Menu */}

@@ -22,6 +22,7 @@ import {
   openSettings,
   pressure,
   rightPanelMode,
+  showSettings,
   showUndoDrawer,
   theme,
   toastMessage,
@@ -32,6 +33,22 @@ import {
 export function App() {
   useEffect(() => {
     void checkAuthAndBoot();
+  }, []);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === ',') {
+        if (!authState.value.initialized || !authState.value.authenticated) return;
+        e.preventDefault();
+        if (showSettings.value) {
+          showSettings.value = false;
+        } else {
+          openSettings('providers');
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   if (!authState.value.checked) {
