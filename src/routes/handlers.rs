@@ -163,6 +163,9 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
         let assignments = core_repo::list_recent_assignments(c, 80)?;
         let routines = core_repo::list_routines(c)?;
         let routine_runs = core_repo::list_recent_routine_runs(c, 60)?;
+        let quick_tags = crate::orchestrator::quick_tags::quick_tags_map(
+            core_repo::list_all_bot_quick_tags(c)?,
+        );
         let allowed_roots = core_repo::get_allowed_roots(c)?;
         let theme = core_repo::get_setting(c, "theme")?
             .and_then(|v| v.as_str().map(String::from))
@@ -176,6 +179,7 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
             "assignments": assignments,
             "routines": routines,
             "routine_runs": routine_runs,
+            "quick_tags": quick_tags,
             "server_timezone": crate::orchestrator::routines::detect_server_timezone(),
             "allowed_roots": allowed_roots,
             "theme": theme,
@@ -889,6 +893,30 @@ pub async fn duplicate_bot(
         Err(BotCreateError::BadRequest(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
         Err(BotCreateError::Forbidden(msg)) => json_err(StatusCode::FORBIDDEN, msg),
         Err(BotCreateError::Internal(msg)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+pub async fn refresh_bot_quick_tags(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+) -> Response {
+    let allow_llm = !state.pressure.is_low_memory();
+    match state.quick_tags.refresh_bot_now(&bot_id, allow_llm).await {
+        Ok(rec) => Json(json!({
+            "bot_id": rec.bot_id,
+            "tags": rec.tags,
+            "updated_at": rec.updated_at,
+        }))
+        .into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("未找到") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            json_err(status, msg)
+        }
     }
 }
 
@@ -2090,6 +2118,12 @@ pub async fn patch_builtin_mcp_bots(
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
 
+    if let Ok(all_bots) = state.storage.with_core_read(core_repo::list_bots) {
+        for b in all_bots.into_iter().filter(|b| !b.hidden) {
+            state.quick_tags.mark_profile_dirty(&b.id);
+        }
+    }
+
     match build_app_center_overview(&state) {
         Ok(overview) => Json(overview).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2296,6 +2330,7 @@ pub async fn patch_mcp_server_bots(
     else {
         return json_err(StatusCode::NOT_FOUND, "未找到该 MCP 服务器");
     };
+    let prev_bots = srv.allowed_bot_ids.clone();
     srv.allowed_bot_ids = body.bot_ids;
     srv.updated_at = Utc::now();
     if let Err(e) = state
@@ -2303,6 +2338,9 @@ pub async fn patch_mcp_server_bots(
         .with_core_write(|c| core_repo::upsert_mcp_server(c, &srv))
     {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    for bid in prev_bots.iter().chain(srv.allowed_bot_ids.iter()) {
+        state.quick_tags.mark_profile_dirty(bid);
     }
     Json(srv).into_response()
 }
@@ -3694,6 +3732,7 @@ pub async fn patch_composio_app_bots(
         return json_err(StatusCode::NOT_FOUND, "未找到该 Composio 应用");
     };
 
+    let prev_bots = app.allowed_bot_ids.clone();
     app.allowed_bot_ids = body.bot_ids;
     app.updated_at = Utc::now();
 
@@ -3702,6 +3741,9 @@ pub async fn patch_composio_app_bots(
         .with_core_write(|c| core_repo::upsert_composio_app(c, &app))
     {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    for bid in prev_bots.iter().chain(app.allowed_bot_ids.iter()) {
+        state.quick_tags.mark_profile_dirty(bid);
     }
 
     Json(app).into_response()

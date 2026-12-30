@@ -11,6 +11,7 @@ import type {
   NasOverview,
   ProviderKind,
   ProviderRecord,
+  QuickTag,
   Room,
   RoutineDeliveryMode,
   RoutineMutationOutcome,
@@ -650,5 +651,12 @@ export const api = {
   listRoutineRuns: (id: string, limit = 20) =>
     request<{ runs: RoutineRunRecord[] }>(
       `/api/routines/${encodeURIComponent(id)}/runs?limit=${limit}`,
+    ),
+
+  // Per-bot adaptive quick tags
+  refreshBotQuickTags: (botId: string) =>
+    request<{ bot_id: string; tags: QuickTag[]; updated_at: string }>(
+      `/api/bots/${encodeURIComponent(botId)}/quick-tags/refresh`,
+      { method: 'POST', body: JSON.stringify({}) },
     ),
 };

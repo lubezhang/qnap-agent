@@ -214,6 +214,72 @@ pub fn recent_bot_assistant_messages(
     Ok(out)
 }
 
+#[derive(Debug, Clone)]
+pub struct UserPromptSample {
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Lists recent human-authored user messages across the given direct thread IDs,
+/// excluding automated routine triggers (`metadata.routine_id`).
+pub fn list_recent_user_messages_for_threads(
+    conn: &Connection,
+    thread_ids: &[String],
+    since: DateTime<Utc>,
+    limit: usize,
+) -> Result<Vec<UserPromptSample>> {
+    if thread_ids.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let placeholders = (0..thread_ids.len())
+        .map(|i| format!("?{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let since_idx = thread_ids.len() + 1;
+    let limit_idx = thread_ids.len() + 2;
+    let sql = format!(
+        "SELECT content, metadata_json, created_at
+         FROM messages
+         WHERE role = 'user'
+           AND thread_id IN ({placeholders})
+           AND created_at >= ?{since_idx}
+           AND TRIM(content) != ''
+         ORDER BY created_at DESC
+         LIMIT ?{limit_idx}"
+    );
+    let mut dyn_params: Vec<rusqlite::types::Value> = thread_ids
+        .iter()
+        .map(|t| rusqlite::types::Value::Text(t.clone()))
+        .collect();
+    dyn_params.push(rusqlite::types::Value::Text(since.to_rfc3339()));
+    dyn_params.push(rusqlite::types::Value::Integer(limit as i64));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (content, meta_str, created_s) = r?;
+        let is_routine = serde_json::from_str::<Value>(&meta_str)
+            .ok()
+            .and_then(|v| v.get("routine_id").and_then(|id| id.as_str()).map(|s| !s.is_empty()))
+            .unwrap_or(false);
+        if is_routine {
+            continue;
+        }
+        out.push(UserPromptSample {
+            content,
+            created_at: parse_dt(&created_s),
+        });
+    }
+    Ok(out)
+}
+
 // --- Command Receipts (sendId idempotency) ---
 
 pub fn get_command_receipt(conn: &Connection, send_id: &str) -> Result<Option<Value>> {

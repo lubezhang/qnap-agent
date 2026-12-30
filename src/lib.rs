@@ -23,6 +23,7 @@ use crate::orchestrator::broker::ApprovalBroker;
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::MemoryLayers;
 use crate::orchestrator::pressure::PressureMonitor;
+use crate::orchestrator::quick_tags::QuickTagManager;
 use crate::orchestrator::routines::{RoutineManager, WeakRoutineService};
 use crate::orchestrator::runtime::RuntimeEngine;
 use crate::orchestrator::undo::UndoManager;
@@ -111,6 +112,22 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
         );
     }
 
+    let quick_tags = QuickTagManager::new(
+        Arc::clone(&storage),
+        Arc::clone(&vault),
+        Arc::clone(&llm),
+        Arc::clone(&memory),
+        Arc::clone(&bus),
+        Arc::clone(&pressure),
+    );
+    let quick_tags_initialized = quick_tags.reconcile_on_startup()?;
+    if quick_tags_initialized > 0 {
+        tracing::info!(
+            initialized = quick_tags_initialized,
+            "startup quick tags initialization completed"
+        );
+    }
+
     Ok(AppHandles {
         state: AppState {
             cfg,
@@ -126,6 +143,7 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
             updater,
             runtime,
             routines,
+            quick_tags,
         },
         pairing_code,
     })

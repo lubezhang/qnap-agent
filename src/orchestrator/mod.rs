@@ -6,6 +6,7 @@ pub mod memory_layers;
 pub mod pressure;
 pub mod prompt_split;
 pub mod provenance;
+pub mod quick_tags;
 pub mod router;
 pub mod routines;
 pub mod runtime;

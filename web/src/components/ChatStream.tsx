@@ -22,10 +22,12 @@ import {
   openBotInspector,
   openSettings,
   providers,
+  quickTagsByBot,
   rightPanelMode,
   rooms,
   runningThreads,
   selectThread,
+  sendQuickPrompt,
   showCreateBot,
   showToast,
   streamingDrafts,
@@ -39,7 +41,7 @@ import {
   loadScopeHistory,
   recordInputHistory,
 } from '../state/inputHistory';
-import type { ImageAttachment, ThinkingLevel } from '../types';
+import type { ImageAttachment, QuickTag, ThinkingLevel } from '../types';
 import { BotAvatar } from './BotAvatar';
 import { ApprovalOrQuestionCard } from './InlineCards';
 import {
@@ -329,6 +331,7 @@ export function ChatStream() {
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [composerMultiline, setComposerMultiline] = useState(false);
   const [sending, setSending] = useState(false);
+  const [refreshingQuickTags, setRefreshingQuickTags] = useState(false);
   const [pendingImages, setPendingImages] = useState<PendingImageUpload[]>([]);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [quotedMessage, setQuotedMessage] = useState<{ id: string; content: string } | null>(null);
@@ -1248,6 +1251,51 @@ export function ChatStream() {
       showToast('已中止当前轮次');
     } catch (err: any) {
       showToast(err?.message || '中止失败', 'error');
+    }
+  }
+
+  const botQuickTags: QuickTag[] = !room && bot ? quickTagsByBot.value[bot.id] || [] : [];
+  const showQuickTagsBar =
+    botQuickTags.length > 0 &&
+    !showStarterCard &&
+    !quotedMessage &&
+    !editingMessage &&
+    pendingImages.length === 0;
+
+  async function onClickQuickTag(tag: QuickTag) {
+    if (!tid || sending || isRunning) return;
+    const text = tag.prompt.trim();
+    if (!text) return;
+    setSending(true);
+    try {
+      await sendQuickPrompt(tid, text);
+      recordInputHistory(historyScopeKey, text);
+      const prevSent = sessionSentByThreadRef.current[tid] || [];
+      sessionSentByThreadRef.current[tid] = [
+        ...prevSent.filter((s) => s !== text),
+        text,
+      ].slice(-80);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function onRefreshQuickTags() {
+    if (!bot || refreshingQuickTags) return;
+    setRefreshingQuickTags(true);
+    try {
+      const res = await api.refreshBotQuickTags(bot.id);
+      const next = { ...quickTagsByBot.value };
+      if (res.tags && res.tags.length > 0) {
+        next[bot.id] = res.tags;
+      } else {
+        delete next[bot.id];
+      }
+      quickTagsByBot.value = next;
+    } catch (err: any) {
+      showToast(err?.message || '刷新快捷标签失败', 'error');
+    } finally {
+      setRefreshingQuickTags(false);
     }
   }
 
@@ -2438,6 +2486,78 @@ export function ChatStream() {
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+
+          {/* Adaptive Per-Bot Quick Tags Bar above composer (hidden when empty) */}
+          {showQuickTagsBar && (
+            <div class="group/qtags mb-2 flex items-center gap-1.5 px-1">
+              <div class="om-quick-tags-bar flex items-center gap-1.5 overflow-x-auto flex-1 min-w-0 py-0.5">
+                {botQuickTags.map((tag) => {
+                  const isFreq = tag.source === 'frequency' || tag.source === 'hybrid';
+                  const tipSource =
+                    tag.source === 'frequency'
+                      ? tag.frequency && tag.frequency >= 2
+                        ? `高频对话总结（${tag.frequency}次）`
+                        : '高频对话总结'
+                      : tag.source === 'hybrid'
+                        ? '结合角色特点与高频对话'
+                        : '根据角色特点生成';
+                  return (
+                    <button
+                      key={`${tag.label}:${tag.prompt}`}
+                      type="button"
+                      disabled={sending || isRunning}
+                      onClick={() => void onClickQuickTag(tag)}
+                      class="om-quick-tag-chip inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[12px] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      title={`${tag.prompt}\n（${tipSource} · 点击立即发送）`}
+                    >
+                      {isFreq && (
+                        <svg
+                          width="11"
+                          height="11"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          class="shrink-0"
+                          style={{ color: 'var(--accent)' }}
+                          aria-hidden="true"
+                        >
+                          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                        </svg>
+                      )}
+                      <span>{tag.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={refreshingQuickTags}
+                onClick={() => void onRefreshQuickTags()}
+                class="w-6 h-6 rounded-full inline-flex items-center justify-center shrink-0 cursor-pointer transition opacity-40 group-hover/qtags:opacity-90 hover:opacity-100 disabled:opacity-35"
+                style={{ color: 'var(--text-muted)' }}
+                title="根据角色特点与近期对话重新总结快捷标签"
+                aria-label="刷新快捷标签"
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  class={refreshingQuickTags ? 'animate-spin' : ''}
+                >
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                  <path d="M21 3v6h-6" />
+                </svg>
+              </button>
             </div>
           )}
 

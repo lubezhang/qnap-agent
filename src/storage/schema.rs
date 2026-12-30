@@ -461,6 +461,26 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 9 {
+        // Schema v9: Per-bot adaptive quick tags above chat composer
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bot_quick_tags (
+                bot_id TEXT PRIMARY KEY,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                profile_fingerprint TEXT NOT NULL DEFAULT '',
+                last_message_at TEXT,
+                analyzed_message_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .context("apply core.db schema v9")?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
+            params![now],
+        )?;
+    }
+
     seed_defaults(conn)?;
 
     Ok(())

@@ -7,6 +7,7 @@ import type {
   MessageRecord,
   PendingRequest,
   ProviderRecord,
+  QuickTag,
   Room,
   RoutineRecord,
   RoutineRunRecord,
@@ -38,6 +39,7 @@ export const pendingRequests = signal<PendingRequest[]>([]);
 export const assignments = signal<Assignment[]>([]);
 export const routines = signal<RoutineRecord[]>([]);
 export const routineRuns = signal<RoutineRunRecord[]>([]);
+export const quickTagsByBot = signal<Record<string, QuickTag[]>>({});
 export const serverTimezone = signal<string>('Asia/Shanghai');
 export const undoEntries = signal<UndoEntry[]>([]);
 
@@ -342,6 +344,7 @@ export async function loadBootstrap() {
   assignments.value = data.assignments || [];
   routines.value = data.routines || [];
   routineRuns.value = data.routine_runs || [];
+  quickTagsByBot.value = data.quick_tags || {};
   if (data.server_timezone) serverTimezone.value = data.server_timezone;
   pendingRequests.value = data.pending_requests;
   lastEventSeq = Math.max(lastEventSeq, data.latest_seq || 0);
@@ -451,6 +454,12 @@ export function connectSse() {
     'bot.updated',
     'bot.deleted',
     'groups.updated',
+    'thread.created',
+    'routine.created',
+    'routine.updated',
+    'routine.deleted',
+    'routine.run.updated',
+    'quick_tags.updated',
     'update.status',
     'resync_required',
   ];
@@ -813,6 +822,11 @@ function reduceRuntimeEvent(type: string, ev: any) {
         }));
         routines.value = routines.value.filter((rt) => rt.bot_id !== deletedId);
         routineRuns.value = routineRuns.value.filter((rn) => rn.bot_id !== deletedId);
+        if (quickTagsByBot.value[deletedId]) {
+          const nextQuick = { ...quickTagsByBot.value };
+          delete nextQuick[deletedId];
+          quickTagsByBot.value = nextQuick;
+        }
         if (activeThreadId.value && removedThreadIds.has(activeThreadId.value)) {
           const fallback =
             threads.value.find((t) => t.id === 'thread-main-xiaozhi') || threads.value[0] || null;
@@ -867,6 +881,20 @@ function reduceRuntimeEvent(type: string, ev: any) {
         routineRuns.value = [run, ...rest]
           .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))
           .slice(0, 80);
+      }
+      break;
+    }
+    case 'quick_tags.updated': {
+      const targetBotId: string | undefined = payload?.bot_id || botId;
+      const tags: QuickTag[] = Array.isArray(payload?.tags) ? payload.tags : [];
+      if (targetBotId) {
+        const next = { ...quickTagsByBot.value };
+        if (tags.length > 0) {
+          next[targetBotId] = tags;
+        } else {
+          delete next[targetBotId];
+        }
+        quickTagsByBot.value = next;
       }
       break;
     }

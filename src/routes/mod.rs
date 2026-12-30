@@ -7,6 +7,7 @@ use crate::orchestrator::broker::ApprovalBroker;
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::MemoryLayers;
 use crate::orchestrator::pressure::PressureMonitor;
+use crate::orchestrator::quick_tags::QuickTagManager;
 use crate::orchestrator::routines::RoutineManager;
 use crate::orchestrator::runtime::RuntimeEngine;
 use crate::orchestrator::undo::UndoManager;
@@ -42,6 +43,7 @@ pub struct AppState {
     pub updater: Arc<UpdaterService>,
     pub runtime: Arc<RuntimeEngine>,
     pub routines: Arc<RoutineManager>,
+    pub quick_tags: Arc<QuickTagManager>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -70,6 +72,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{bot_id}", patch(handlers::patch_bot).delete(handlers::delete_bot))
         .route("/api/bots/{bot_id}/duplicate", post(handlers::duplicate_bot))
         .route("/api/bots/{bot_id}/threads", post(handlers::create_bot_thread))
+        .route(
+            "/api/bots/{bot_id}/quick-tags/refresh",
+            post(handlers::refresh_bot_quick_tags),
+        )
         // Custom Groups (OpenMausBot-style folders)
         .route("/api/groups", get(handlers::list_groups).post(handlers::create_group))
         .route("/api/groups/order", put(handlers::reorder_groups))

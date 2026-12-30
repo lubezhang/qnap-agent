@@ -1,9 +1,10 @@
 use crate::contracts::{
     ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotGroup, BotProfile,
-    ComposioAppRecord, ComposioConfigRecord, McpServerRecord, McpToolInfo, MediaHubConfigRecord,
-    MemoryGrant, ProviderKind, ProviderRecord, PtSitesConfigRecord, Room, RoutineDeliveryMode,
-    RoutineOverlapPolicy, RoutineRecord, RoutineRunRecord, RoutineRunStatus, RoutineSchedule,
-    RoutingMode, Thread, ThreadKind, TransmissionConfigRecord, TurnEvidence, UndoAction, UndoEntry,
+    BotQuickTagsRecord, ComposioAppRecord, ComposioConfigRecord, McpServerRecord, McpToolInfo,
+    MediaHubConfigRecord, MemoryGrant, ProviderKind, ProviderRecord, PtSitesConfigRecord, QuickTag,
+    Room, RoutineDeliveryMode, RoutineOverlapPolicy, RoutineRecord, RoutineRunRecord,
+    RoutineRunStatus, RoutineSchedule, RoutingMode, Thread, ThreadKind, TransmissionConfigRecord,
+    TurnEvidence, UndoAction, UndoEntry,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -260,6 +261,7 @@ pub fn delete_bot(conn: &Connection, id: &str) -> Result<bool> {
     )?;
     conn.execute("DELETE FROM routine_runs WHERE bot_id = ?1", params![id])?;
     conn.execute("DELETE FROM routines WHERE bot_id = ?1", params![id])?;
+    conn.execute("DELETE FROM bot_quick_tags WHERE bot_id = ?1", params![id])?;
     let n = conn.execute("DELETE FROM bots WHERE id = ?1", params![id])?;
     Ok(n > 0)
 }
@@ -1418,4 +1420,72 @@ pub fn prune_routine_runs(conn: &Connection, routine_id: &str, keep: usize) -> R
         params![routine_id, keep as i64],
     )?;
     Ok(n)
+}
+
+// --- Per-Bot Adaptive Quick Tags ---
+
+fn map_quick_tags_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotQuickTagsRecord> {
+    let tags_json: String = r.get(1)?;
+    let last_msg: Option<String> = r.get(3)?;
+    let analyzed: i64 = r.get(4)?;
+    let updated_s: String = r.get(5)?;
+    Ok(BotQuickTagsRecord {
+        bot_id: r.get(0)?,
+        tags: serde_json::from_str::<Vec<QuickTag>>(&tags_json).unwrap_or_default(),
+        profile_fingerprint: r.get(2)?,
+        last_message_at: last_msg.as_deref().map(parse_dt),
+        analyzed_message_count: analyzed.max(0) as u32,
+        updated_at: parse_dt(&updated_s),
+    })
+}
+
+pub fn get_bot_quick_tags(conn: &Connection, bot_id: &str) -> Result<Option<BotQuickTagsRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT bot_id, tags_json, profile_fingerprint, last_message_at, analyzed_message_count, updated_at
+         FROM bot_quick_tags WHERE bot_id = ?1",
+    )?;
+    Ok(stmt
+        .query_row(params![bot_id], map_quick_tags_row)
+        .optional()?)
+}
+
+pub fn list_all_bot_quick_tags(conn: &Connection) -> Result<Vec<BotQuickTagsRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT bot_id, tags_json, profile_fingerprint, last_message_at, analyzed_message_count, updated_at
+         FROM bot_quick_tags",
+    )?;
+    let rows = stmt.query_map([], map_quick_tags_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_bot_quick_tags(conn: &Connection, rec: &BotQuickTagsRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO bot_quick_tags (
+            bot_id, tags_json, profile_fingerprint, last_message_at, analyzed_message_count, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(bot_id) DO UPDATE SET
+            tags_json = excluded.tags_json,
+            profile_fingerprint = excluded.profile_fingerprint,
+            last_message_at = excluded.last_message_at,
+            analyzed_message_count = excluded.analyzed_message_count,
+            updated_at = excluded.updated_at",
+        params![
+            rec.bot_id,
+            serde_json::to_string(&rec.tags)?,
+            rec.profile_fingerprint,
+            rec.last_message_at.map(|d| d.to_rfc3339()),
+            rec.analyzed_message_count as i64,
+            rec.updated_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn delete_bot_quick_tags(conn: &Connection, bot_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM bot_quick_tags WHERE bot_id = ?1", params![bot_id])?;
+    Ok(())
 }

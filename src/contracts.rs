@@ -992,3 +992,32 @@ pub struct RoutineRunRecord {
     #[serde(default)]
     pub finished_at: Option<DateTime<Utc>>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickTagSource {
+    Frequency,
+    Profile,
+    Hybrid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickTag {
+    pub label: String,
+    pub prompt: String,
+    pub source: QuickTagSource,
+    #[serde(default)]
+    pub frequency: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotQuickTagsRecord {
+    pub bot_id: String,
+    pub tags: Vec<QuickTag>,
+    pub profile_fingerprint: String,
+    #[serde(default)]
+    pub last_message_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub analyzed_message_count: u32,
+    pub updated_at: DateTime<Utc>,
+}

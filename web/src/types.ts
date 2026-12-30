@@ -314,6 +314,7 @@ export interface BootstrapData {
   assignments?: Assignment[];
   routines?: RoutineRecord[];
   routine_runs?: RoutineRunRecord[];
+  quick_tags?: Record<string, QuickTag[]>;
   server_timezone?: string;
   pending_requests: PendingRequest[];
   allowed_roots: string[];
@@ -562,4 +563,13 @@ export interface RoutineMutationOutcome {
   next_runs: string[];
   schedule_label: string;
   undo_id: string;
+}
+
+export type QuickTagSource = 'frequency' | 'profile' | 'hybrid';
+
+export interface QuickTag {
+  label: string;
+  prompt: string;
+  source: QuickTagSource;
+  frequency?: number;
 }
