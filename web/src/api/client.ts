@@ -339,6 +339,15 @@ export const api = {
         body: JSON.stringify({ content, expectedHash }),
       },
     ),
+  deleteBotMemory: (botId: string, path: string) =>
+    request<{ deleted: boolean; path: string }>(
+      `/api/bots/${encodeURIComponent(botId)}/memory/file?path=${encodeURIComponent(path)}`,
+      { method: 'DELETE' },
+    ),
+  listBotTopics: (botId: string) =>
+    request<{ topics: import('../types').TopicSummary[] }>(
+      `/api/bots/${encodeURIComponent(botId)}/memory/topics`,
+    ),
   tidyBotMemory: (botId: string) =>
     request<any>(`/api/bots/${encodeURIComponent(botId)}/memory/tidy`, { method: 'POST' }),
   getBotJournal: (botId: string) =>
@@ -354,6 +363,20 @@ export const api = {
     request<MemoryFileView>(`/api/shared-memory/${encodeURIComponent(name)}`, {
       method: 'PUT',
       body: JSON.stringify({ content, expectedHash }),
+    }),
+  getSharedJournal: () =>
+    request<{ entries: JournalEntry[] }>('/api/shared-memory/journal'),
+  revertSharedJournal: (entry_id: string) =>
+    request<MemoryFileView>('/api/shared-memory/journal/revert', {
+      method: 'POST',
+      body: JSON.stringify({ entry_id }),
+    }),
+  getMemoryBlocklist: () =>
+    request<{ terms: string[] }>('/api/shared-memory/blocklist'),
+  removeMemoryBlocklistTerm: (term: string) =>
+    request<{ removed: boolean; terms: string[] }>('/api/shared-memory/blocklist', {
+      method: 'DELETE',
+      body: JSON.stringify({ term }),
     }),
 
   listAssignments: (limit = 80) =>

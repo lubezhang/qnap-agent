@@ -527,6 +527,19 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 12 {
+        // Schema v12: Per-bot memory toggle (`memory_enabled`, default on)
+        let _ = conn.execute(
+            "ALTER TABLE bots ADD COLUMN memory_enabled INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (12, ?1)",
+            params![now],
+        )?;
+    }
+
     seed_defaults(conn)?;
 
     Ok(())
@@ -654,6 +667,34 @@ pub fn migrate_messages(conn: &Connection) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            params![now],
+        )?;
+    }
+
+    if current < 2 {
+        // Schema v2: Single-source-of-truth Markdown -> mtime-synced FTS5 derived index
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS memory_files (
+                bot_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                content TEXT NOT NULL,
+                mtime_ms INTEGER NOT NULL,
+                bytes INTEGER NOT NULL,
+                PRIMARY KEY (bot_id, path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_files_bot ON memory_files(bot_id);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                bot_id UNINDEXED,
+                path UNINDEXED,
+                cjk_text
+            );",
+        )
+        .context("apply messages.db schema v2 (memory_files + memory_fts)")?;
+
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
             params![now],
         )?;
     }

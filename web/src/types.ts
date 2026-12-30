@@ -42,6 +42,7 @@ export interface BotProfile {
   allowed_tools: string[];
   allowed_roots: string[];
   memory_grants: MemoryGrant[];
+  memory_enabled?: boolean;
   pinned: boolean;
   hidden: boolean;
   builtin: boolean;
@@ -179,7 +180,18 @@ export interface JournalEntry {
   before_hash: string;
   after_hash: string;
   before_text: string;
+  after_text?: string;
   redacted: boolean;
+}
+
+export interface TopicSummary {
+  path: string;
+  name: string;
+  title: string;
+  description?: string | null;
+  aliases: string[];
+  lines: number;
+  bytes: number;
 }
 
 export interface SystemPressure {

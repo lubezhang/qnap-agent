@@ -533,6 +533,7 @@ mod tests {
             ],
             allowed_roots: vec![share_root.to_string_lossy().into()],
             memory_grants: vec![],
+            memory_enabled: true,
             pinned: true,
             hidden: false,
             builtin: true,

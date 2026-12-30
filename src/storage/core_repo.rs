@@ -160,6 +160,7 @@ fn map_bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
         updated_at: parse_dt(&r.get::<_, String>(15)?),
         group_name: r.get(16)?,
         thinking_level: r.get(17)?,
+        memory_enabled: r.get::<_, i64>(18).unwrap_or(1) != 0,
     })
 }
 
@@ -167,7 +168,8 @@ pub fn list_bots(conn: &Connection) -> Result<Vec<BotProfile>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, emoji, color, role_summary, provider_id, model, approval_mode,
                 allowed_tools_json, allowed_roots_json, memory_grants_json,
-                pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level
+                pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level,
+                memory_enabled
          FROM bots ORDER BY pinned DESC, builtin DESC, created_at ASC",
     )?;
     let rows = stmt.query_map([], map_bot_row)?;
@@ -182,7 +184,8 @@ pub fn get_bot(conn: &Connection, id: &str) -> Result<Option<BotProfile>> {
     conn.query_row(
         "SELECT id, name, emoji, color, role_summary, provider_id, model, approval_mode,
                 allowed_tools_json, allowed_roots_json, memory_grants_json,
-                pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level
+                pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level,
+                memory_enabled
          FROM bots WHERE id = ?1",
         params![id],
         map_bot_row,
@@ -196,8 +199,9 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
         "INSERT INTO bots
             (id, name, emoji, color, role_summary, provider_id, model, approval_mode,
              allowed_tools_json, allowed_roots_json, memory_grants_json,
-             pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level,
+             memory_enabled)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             emoji = excluded.emoji,
@@ -213,6 +217,7 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
             hidden = excluded.hidden,
             group_name = excluded.group_name,
             thinking_level = excluded.thinking_level,
+            memory_enabled = excluded.memory_enabled,
             updated_at = excluded.updated_at",
         params![
             bot.id,
@@ -233,6 +238,7 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
             bot.updated_at.to_rfc3339(),
             bot.group_name,
             bot.thinking_level,
+            if bot.memory_enabled { 1 } else { 0 },
         ],
     )?;
     Ok(())

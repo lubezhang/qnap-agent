@@ -1230,6 +1230,9 @@ impl RuntimeEngine {
         if approval_mode == ApprovalMode::Full {
             tool_specs.retain(|t| t.name != "ask_user");
         }
+        if !bot.memory_enabled {
+            tool_specs.retain(|t| t.name != "memory_update");
+        }
         let roster = self.storage.with_core_read(core_repo::list_bots).unwrap_or_default();
         let mem_ctx = self.memory.assemble_memory_context(&bot, &thread, &prompt).await;
         let split = build_prompt_split(
@@ -1664,7 +1667,7 @@ impl RuntimeEngine {
         assignment.updated_at = Utc::now();
         self.save_and_emit_assignment(&assignment);
 
-        if !redacted_content.is_empty() {
+        if bot.memory_enabled && !redacted_content.is_empty() {
             self.memory
                 .record_daily_log(&bot.id, &thread.title, &redacted_content);
         }

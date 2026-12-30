@@ -1218,6 +1218,7 @@ mod tests {
             allowed_tools: tools.iter().map(|s| s.to_string()).collect(),
             allowed_roots: Vec::new(),
             memory_grants: Vec::new(),
+            memory_enabled: true,
             pinned: false,
             hidden: false,
             builtin: false,

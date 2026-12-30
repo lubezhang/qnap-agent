@@ -138,17 +138,25 @@ impl UndoManager {
                 bot_id,
                 rel_path,
                 before_text,
-                ..
+                after_hash,
+                after_text,
+                unblock_term,
             } => {
-                if bot_id == "shared" {
-                    self.memory
-                        .write_shared_file(rel_path, before_text, None)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                } else {
-                    self.memory
-                        .write_bot_file(bot_id, rel_path, before_text, None, "undo_revert")
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                if let Some(term) = unblock_term
+                    && !term.trim().is_empty()
+                {
+                    let _ = self.memory.remove_from_blocklist(term);
                 }
+                self.memory
+                    .revert_memory_edit_safely(
+                        bot_id,
+                        rel_path,
+                        before_text,
+                        after_text.as_deref(),
+                        after_hash,
+                        "undo_revert",
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
             }
             UndoAction::BotPatch { before_json, .. } => {
                 let bot: BotProfile = serde_json::from_value(before_json.clone())
@@ -163,6 +171,7 @@ impl UndoManager {
             }
             UndoAction::BotCreate { bot_id, bot_name } => {
                 self.storage.with_core_write(|c| core_repo::delete_bot(c, bot_id))?;
+                self.memory.cleanup_bot_files(bot_id);
                 self.bus.emit(
                     "bot.deleted",
                     entry.thread_id.clone(),

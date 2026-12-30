@@ -1,7 +1,9 @@
 use crate::contracts::{
-    ApprovalMode, PendingRequest, QuestionOption, RequestKind, ToolRisk, ToolSpec, UndoAction,
+    ApprovalMode, PendingRequest, QuestionOption, RequestKind, ThreadKind, ToolRisk, ToolSpec,
+    UndoAction,
 };
 use crate::orchestrator::bot_ops::{self, CreateBotActor, CreateBotParams};
+use crate::orchestrator::memory_layers::MemoryUpdateRequest;
 use crate::storage::{core_repo, messages_repo};
 use crate::tools::{CoordinateRequest, Tool, ToolContext, ToolOutput, ToolRegistry};
 use anyhow::{Result, bail};
@@ -17,7 +19,7 @@ impl Tool for MemoryUpdateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "memory_update".into(),
-            description: "显式更新透明 Markdown 记忆（add/replace/prefer/forget/supersede），受防投毒扫描与黑名单保护。".into(),
+            description: "显式更新透明 Markdown 记忆（add/replace/prefer/forget/supersede），支持 scope（everywhere/thread/topic）、topic 专题名与 until（YYYY-MM-DD 过期日期），受防投毒扫描与黑名单保护。".into(),
             risk: ToolRisk::ReversibleWrite,
             parameters: json!({
                 "type": "object",
@@ -25,7 +27,14 @@ impl Tool for MemoryUpdateTool {
                     "action": { "type": "string", "enum": ["add", "replace", "prefer", "forget", "supersede"] },
                     "content": { "type": "string", "description": "要写入或遗忘的内容" },
                     "match_text": { "type": "string", "description": "replace/supersede/forget 时用于匹配旧条目的关键词" },
-                    "category": { "type": "string", "description": "可选分类标签（如 storage / hardware / files）" }
+                    "category": { "type": "string", "description": "可选分类标签（如 storage / hardware / files）" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["everywhere", "thread", "topic"],
+                        "description": "写入作用域：everywhere=核心 MEMORY.md（默认）；thread=当前 1:1 非主会话专属笔记；topic=专题文件 memory/<topic>.md"
+                    },
+                    "topic": { "type": "string", "description": "scope='topic' 时的专题文件名（不含路径，如 media-server）" },
+                    "until": { "type": "string", "description": "可选过期日期（YYYY-MM-DD），过期后自动不注入并随整理归档" }
                 },
                 "required": ["action", "content"]
             }),
@@ -33,47 +42,58 @@ impl Tool for MemoryUpdateTool {
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        if !ctx.bot.memory_enabled {
+            bail!("该助手已关闭记忆功能（memory_enabled=false），禁止写入记忆");
+        }
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("add");
         let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
         let match_text = args.get("match_text").and_then(|v| v.as_str());
         let category = args.get("category").and_then(|v| v.as_str());
+        let scope = args.get("scope").and_then(|v| v.as_str());
+        let topic = args.get("topic").and_then(|v| v.as_str());
+        let until = args.get("until").and_then(|v| v.as_str());
 
         if content.trim().is_empty() {
             bail!("content 不能为空");
         }
 
-        // Snapshot before write for UndoLedger
-        let (target_bot, rel_path) = if action == "prefer" {
-            ("shared".to_string(), "ABOUT_ME.md".to_string())
-        } else {
-            (ctx.bot.id.clone(), "MEMORY.md".to_string())
-        };
-        let before_text = if target_bot == "shared" {
-            ctx.memory.read_shared_file(&rel_path).map(|v| v.content).unwrap_or_default()
-        } else {
-            ctx.memory.read_bot_file(&target_bot, &rel_path).map(|v| v.content).unwrap_or_default()
-        };
+        let thread_is_direct_non_main = ctx
+            .storage
+            .with_core_read(|c| core_repo::get_thread(c, &ctx.thread_id))
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.kind == ThreadKind::Direct && !t.is_main);
 
-        let msg = ctx
+        let outcome = ctx
             .memory
-            .apply_memory_update(&ctx.bot.id, action, content, match_text, category)
+            .apply_memory_update_scoped(MemoryUpdateRequest {
+                bot_id: &ctx.bot.id,
+                thread_id: Some(&ctx.thread_id),
+                thread_is_direct_non_main,
+                action,
+                content,
+                match_text,
+                category,
+                scope,
+                topic,
+                until,
+            })
             .await?;
-
-        let after_hash = if target_bot == "shared" {
-            ctx.memory.read_shared_file(&rel_path).map(|v| v.hash).unwrap_or_default()
-        } else {
-            ctx.memory.read_bot_file(&target_bot, &rel_path).map(|v| v.hash).unwrap_or_default()
-        };
 
         let undo_entry = ctx.undo.record(
             Some(ctx.thread_id.clone()),
             &ctx.bot.id,
-            &format!("记忆变更({action}): {}", content.chars().take(40).collect::<String>()),
+            &format!(
+                "记忆变更({action}): {}",
+                content.chars().take(40).collect::<String>()
+            ),
             UndoAction::MemoryEdit {
-                bot_id: target_bot,
-                rel_path,
-                before_text,
-                after_hash: after_hash.clone(),
+                bot_id: outcome.target_bot.clone(),
+                rel_path: outcome.rel_path.clone(),
+                before_text: outcome.before_text,
+                after_hash: outcome.after_hash.clone(),
+                after_text: Some(outcome.after_text),
+                unblock_term: outcome.added_blocklist_term,
             },
         )?;
 
@@ -84,12 +104,13 @@ impl Tool for MemoryUpdateTool {
             json!({
                 "bot_id": ctx.bot.id,
                 "action": action,
-                "hash": after_hash,
+                "path": outcome.rel_path,
+                "hash": outcome.after_hash,
             }),
         );
 
         Ok(ToolOutput {
-            content: msg,
+            content: outcome.message,
             outward_tag: None,
             undo_id: Some(undo_entry.id),
         })
@@ -132,15 +153,27 @@ impl Tool for SessionSearchTool {
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.with_timezone(&Utc));
 
-        let mut allowed_bots = vec![ctx.bot.id.clone()];
-        for g in &ctx.bot.memory_grants {
-            if !g.categories.is_empty() {
-                allowed_bots.push(g.peer_bot_id.clone());
-            }
-        }
+        // Strict privacy scoping: only search threads belonging to this bot (and in rooms, only this room).
+        // Cross-bot memory grants remain strictly scoped to `#category`-tagged notes, never peer private chats.
+        let allowed_threads = match ctx
+            .storage
+            .with_core_read(|c| core_repo::get_thread(c, &ctx.thread_id))
+            .ok()
+            .flatten()
+        {
+            Some(th) => ctx.memory.allowed_recall_threads(&ctx.bot.id, &th),
+            None => vec![ctx.thread_id.clone()],
+        };
 
         let hits = ctx.storage.with_messages_read(|c| {
-            messages_repo::search_messages_fts(c, query, &allowed_bots, since, until, limit)
+            messages_repo::search_messages_fts_in_threads(
+                c,
+                query,
+                &allowed_threads,
+                since,
+                until,
+                limit,
+            )
         })?;
 
         if hits.is_empty() {

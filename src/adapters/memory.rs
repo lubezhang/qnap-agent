@@ -1,17 +1,18 @@
 //! Anti-corruption layer over `zeroclaw-memory` (`ScannedMemory` +
-//! `AgentScopedMarkdownMemory` + `SqliteMemory` with zero-vector FTS5).
+//! `AgentScopedMarkdownMemory` + threat scanning).
+//! Markdown files are the single source of truth; FTS5 indexing is derived in `messages.db`
+//! via `mtime`-driven synchronization (no dual-write drift into separate `SqliteMemory`).
 
 use crate::config::AppConfig;
 use crate::contracts::MemoryGrant;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use zeroclaw_config::schema::MemoryPolicyConfig;
 use zeroclaw_memory::{
-    AgentScopedMarkdownMemory, MarkdownMemory, MarkdownPeer, Memory, MemoryCategory, ScannedMemory,
-    SqliteMemory, threat,
+    AgentScopedMarkdownMemory, MarkdownMemory, MarkdownPeer, Memory, ScannedMemory, threat,
 };
 
 #[derive(Debug, Clone)]
@@ -71,14 +72,6 @@ impl ZeroClawMemoryEngine {
         Self { cfg, policy }
     }
 
-    fn build_sqlite_scanned(&self, bot_id: &str) -> Result<ScannedMemory<SqliteMemory>> {
-        let ws = self.cfg.bot_workspace_dir(bot_id);
-        std::fs::create_dir_all(&ws)?;
-        let sqlite = SqliteMemory::new(bot_id, &ws)
-            .with_context(|| format!("open zeroclaw SqliteMemory for {bot_id}"))?;
-        Ok(ScannedMemory::new(sqlite, &self.policy))
-    }
-
     fn build_markdown_scoped(
         &self,
         bot_id: &str,
@@ -125,20 +118,14 @@ impl MemoryEngine for ZeroClawMemoryEngine {
 
     async fn store_entry(
         &self,
-        bot_id: &str,
-        key: &str,
+        _bot_id: &str,
+        _key: &str,
         content: &str,
-        category: &str,
+        _category: &str,
     ) -> Result<()> {
+        // Single-source-of-truth: validate threat policy here; Markdown persistence + derived FTS5
+        // indexing in `messages.db` prevent dual-write drift with a separate SQLite memory store.
         self.scan_threat(content)?;
-        let mem = self.build_sqlite_scanned(bot_id)?;
-        let cat = match category {
-            "core" => MemoryCategory::Core,
-            "daily" => MemoryCategory::Daily,
-            "conversation" => MemoryCategory::Conversation,
-            other => MemoryCategory::Custom(other.to_string()),
-        };
-        mem.store(key, content, cat, None).await?;
         Ok(())
     }
 
@@ -151,27 +138,12 @@ impl MemoryEngine for ZeroClawMemoryEngine {
     ) -> Result<Vec<RecalledNote>> {
         let mut results = Vec::new();
 
-        // 1. Markdown scoped recall (own + granted peers via AgentScopedMarkdownMemory + ScannedMemory)
+        // Markdown scoped recall (own + granted peers via AgentScopedMarkdownMemory + ScannedMemory)
         if let Ok(md) = self.build_markdown_scoped(bot_id, grants) {
             if let Ok(entries) = md.recall(query, limit, None, None, None).await {
                 for e in entries {
                     results.push(RecalledNote {
                         source_bot: e.agent_alias.unwrap_or_else(|| bot_id.to_string()),
-                        key: e.key,
-                        category: e.category.to_string(),
-                        content: e.content,
-                        score: e.score.unwrap_or(0.5),
-                    });
-                }
-            }
-        }
-
-        // 2. Own SqliteMemory (FTS5, NoopEmbedding) via ScannedMemory
-        if let Ok(sq) = self.build_sqlite_scanned(bot_id) {
-            if let Ok(entries) = sq.recall(query, limit, None, None, None).await {
-                for e in entries {
-                    results.push(RecalledNote {
-                        source_bot: bot_id.to_string(),
                         key: e.key,
                         category: e.category.to_string(),
                         content: e.content,

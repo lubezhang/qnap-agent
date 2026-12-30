@@ -368,6 +368,7 @@ mod tests {
             allowed_tools: vec![],
             allowed_roots: vec![],
             memory_grants: vec![],
+            memory_enabled: true,
             pinned: false,
             hidden: false,
             builtin: false,

@@ -80,6 +80,10 @@ pub struct BotGroup {
     pub color: Option<String>,
 }
 
+fn default_memory_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotProfile {
     pub id: String,
@@ -97,6 +101,8 @@ pub struct BotProfile {
     pub allowed_tools: Vec<String>,
     pub allowed_roots: Vec<String>,
     pub memory_grants: Vec<MemoryGrant>,
+    #[serde(default = "default_memory_enabled")]
+    pub memory_enabled: bool,
     pub pinned: bool,
     pub hidden: bool,
     pub builtin: bool,
@@ -380,6 +386,10 @@ pub enum UndoAction {
         rel_path: String,
         before_text: String,
         after_hash: String,
+        #[serde(default)]
+        after_text: Option<String>,
+        #[serde(default)]
+        unblock_term: Option<String>,
     },
     BotPatch {
         bot_id: String,

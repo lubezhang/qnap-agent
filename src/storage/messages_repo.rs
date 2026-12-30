@@ -580,3 +580,218 @@ pub fn insert_command_receipt(conn: &Connection, send_id: &str, thread_id: &str,
     )?;
     Ok(())
 }
+
+// --- Scoped message FTS search (strict thread isolation) ---
+
+/// Searches `messages_fts` strictly limited to an explicit set of thread IDs.
+/// Unlike `search_messages_fts`, user messages (`bot_id IS NULL`) from unrelated threads
+/// can never leak across bot or room privacy boundaries.
+pub fn search_messages_fts_in_threads(
+    conn: &Connection,
+    query: &str,
+    allowed_thread_ids: &[String],
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    limit: usize,
+) -> Result<Vec<FtsHit>> {
+    if allowed_thread_ids.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let fts_q = cjk_fts_query(query);
+    if fts_q.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let allowed_set: std::collections::HashSet<&str> =
+        allowed_thread_ids.iter().map(|s| s.as_str()).collect();
+    let overfetch = (limit * 10).max(40) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT m.thread_id, m.id, m.bot_id, m.content, m.created_at
+         FROM messages_fts f
+         JOIN messages m ON m.thread_id = f.thread_id AND m.id = f.msg_id
+         WHERE messages_fts MATCH ?1
+         ORDER BY bm25(messages_fts), m.created_at DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![fts_q, overfetch], |r| {
+        Ok(FtsHit {
+            thread_id: r.get(0)?,
+            msg_id: r.get(1)?,
+            bot_id: r.get(2)?,
+            content: r.get(3)?,
+            created_at: parse_dt(&r.get::<_, String>(4)?),
+        })
+    })?;
+
+    let mut hits = Vec::new();
+    for r in rows {
+        let hit = r?;
+        if !allowed_set.contains(hit.thread_id.as_str()) {
+            continue;
+        }
+        if let Some(s) = since
+            && hit.created_at < s
+        {
+            continue;
+        }
+        if let Some(u) = until
+            && hit.created_at > u
+        {
+            continue;
+        }
+        hits.push(hit);
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+// --- Derived Memory FTS5 Index (Markdown is single source of truth) ---
+
+#[derive(Debug, Clone)]
+pub struct MemoryIndexMeta {
+    pub path: String,
+    pub mtime_ms: i64,
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryFtsHit {
+    pub bot_id: String,
+    pub path: String,
+    pub content: String,
+    pub rank: f64,
+}
+
+pub fn list_bot_memory_index_metas(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<std::collections::HashMap<String, MemoryIndexMeta>> {
+    let mut stmt = conn.prepare(
+        "SELECT path, mtime_ms, bytes FROM memory_files WHERE bot_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![bot_id], |r| {
+        Ok(MemoryIndexMeta {
+            path: r.get(0)?,
+            mtime_ms: r.get(1)?,
+            bytes: r.get(2)?,
+        })
+    })?;
+    let mut map = std::collections::HashMap::new();
+    for r in rows {
+        let m = r?;
+        map.insert(m.path.clone(), m);
+    }
+    Ok(map)
+}
+
+pub fn upsert_memory_file_index(
+    conn: &Connection,
+    bot_id: &str,
+    path: &str,
+    content: &str,
+    mtime_ms: i64,
+    bytes: i64,
+) -> Result<()> {
+    let cjk = cjk_tokenize(content);
+    conn.execute(
+        "INSERT INTO memory_files (bot_id, path, content, mtime_ms, bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(bot_id, path) DO UPDATE SET
+            content = excluded.content,
+            mtime_ms = excluded.mtime_ms,
+            bytes = excluded.bytes",
+        params![bot_id, path, content, mtime_ms, bytes],
+    )?;
+    conn.execute(
+        "DELETE FROM memory_fts WHERE bot_id = ?1 AND path = ?2",
+        params![bot_id, path],
+    )?;
+    if !cjk.is_empty() {
+        conn.execute(
+            "INSERT INTO memory_fts (bot_id, path, cjk_text) VALUES (?1, ?2, ?3)",
+            params![bot_id, path, cjk],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn delete_memory_file_index(conn: &Connection, bot_id: &str, path: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM memory_files WHERE bot_id = ?1 AND path = ?2",
+        params![bot_id, path],
+    )?;
+    conn.execute(
+        "DELETE FROM memory_fts WHERE bot_id = ?1 AND path = ?2",
+        params![bot_id, path],
+    )?;
+    Ok(())
+}
+
+pub fn delete_bot_memory_index(conn: &Connection, bot_id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM memory_files WHERE bot_id = ?1",
+        params![bot_id],
+    )?;
+    conn.execute(
+        "DELETE FROM memory_fts WHERE bot_id = ?1",
+        params![bot_id],
+    )?;
+    Ok(())
+}
+
+/// Searches derived `memory_fts` entries for a bot using BM25 ranking.
+/// Excludes `MEMORY.md` (already loaded in prompt) and `memory/threads/` (scoped per conversation).
+pub fn search_memory_fts(
+    conn: &Connection,
+    bot_id: &str,
+    query: &str,
+    include_archive: bool,
+    limit: usize,
+) -> Result<Vec<MemoryFtsHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let fts_q = cjk_fts_query(query);
+    if fts_q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let overfetch = (limit * 6).max(20) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT f.bot_id, f.path, m.content, bm25(memory_fts) AS rank
+         FROM memory_fts f
+         JOIN memory_files m ON m.bot_id = f.bot_id AND m.path = f.path
+         WHERE memory_fts MATCH ?1 AND f.bot_id = ?2
+         ORDER BY rank ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![fts_q, bot_id, overfetch], |r| {
+        Ok(MemoryFtsHit {
+            bot_id: r.get(0)?,
+            path: r.get(1)?,
+            content: r.get(2)?,
+            rank: r.get(3)?,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        let hit = r?;
+        if hit.path == "MEMORY.md"
+            || hit.path == "SOUL.md"
+            || hit.path.starts_with("memory/threads/")
+            || hit.path.starts_with("memory/log/")
+        {
+            continue;
+        }
+        if !include_archive && hit.path == "memory/archive.md" {
+            continue;
+        }
+        out.push(hit);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}

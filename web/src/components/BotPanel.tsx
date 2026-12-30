@@ -26,14 +26,22 @@ import {
   threads,
   threadsRevision,
 } from '../state/store';
-import type { ApprovalMode, JournalEntry, MemoryFileView, RoutingMode, Thread } from '../types';
+import type { ApprovalMode, JournalEntry, MemoryFileView, RoutingMode, Thread, TopicSummary } from '../types';
 import { BotAvatar } from './BotAvatar';
 import { describeScheduleClient } from './RoutinesModal';
 
 type InspectorView = 'overview' | 'settings';
 type SettingsSubView = 'root' | 'profile' | 'model' | 'tools' | 'roots' | 'access';
 type InspectorMode = 'activity' | 'knowledge';
-type MemTab = 'MEMORY.md' | 'SOUL.md' | 'ABOUT_ME.md' | 'TEAM.md' | 'thread';
+type MemTab =
+  | 'MEMORY.md'
+  | 'SOUL.md'
+  | 'ABOUT_ME.md'
+  | 'TEAM.md'
+  | 'thread'
+  | 'memory/archive.md'
+  | 'topics'
+  | 'blocklist';
 
 const AVATAR_EMOJIS = ['🧭', '🛠️', '📂', '🍁', '🎬', '💰', '📚', '🧠', '🌐', '🤖', '✨', '🌿'];
 const AVATAR_COLORS = ['#14B8A6', '#38BDF8', '#10B981', '#F59E0B', '#EA584D', '#EC4899', '#A855F7', '#818CF8'];
@@ -138,6 +146,11 @@ export function BotPanel() {
   const [conflict, setConflict] = useState<{ currentHash: string; currentText: string } | null>(null);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
   const [showJournal, setShowJournal] = useState(false);
+  const [topics, setTopics] = useState<TopicSummary[]>([]);
+  const [selectedTopicPath, setSelectedTopicPath] = useState<string | null>(null);
+  const [newTopicName, setNewTopicName] = useState('');
+  const [blocklistTerms, setBlocklistTerms] = useState<string[]>([]);
+  const [togglingMemory, setTogglingMemory] = useState(false);
 
   const canThreadNote = Boolean(thread && thread.kind === 'direct' && !thread.is_main);
 
@@ -164,7 +177,9 @@ export function BotPanel() {
     void fetchCurrentFile();
     void fetchMemoryCount();
     void fetchJournal();
-  }, [bot?.id, thread?.id, tab, rev]);
+    if (tab === 'topics') void fetchTopics();
+    if (tab === 'blocklist') void fetchBlocklist();
+  }, [bot?.id, thread?.id, tab, selectedTopicPath, rev]);
 
   useEffect(() => {
     setRoomTab('room');
@@ -311,8 +326,54 @@ export function BotPanel() {
     }
   }
 
+  async function fetchTopics() {
+    if (!bot) return;
+    try {
+      const res = await api.listBotTopics(bot.id);
+      setTopics(res.topics);
+      if (selectedTopicPath && !res.topics.some((t) => t.path === selectedTopicPath)) {
+        setSelectedTopicPath(res.topics[0]?.path ?? null);
+      } else if (!selectedTopicPath && res.topics.length > 0) {
+        setSelectedTopicPath(res.topics[0].path);
+      }
+    } catch {
+      setTopics([]);
+    }
+  }
+
+  async function fetchBlocklist() {
+    try {
+      const res = await api.getMemoryBlocklist();
+      setBlocklistTerms(res.terms);
+    } catch {
+      setBlocklistTerms([]);
+    }
+  }
+
   async function fetchCurrentFile() {
     if (!bot) return;
+    if (tab === 'blocklist') {
+      setFileView(null);
+      return;
+    }
+    if (tab === 'topics') {
+      if (!selectedTopicPath) {
+        setFileView(null);
+        setDraft('');
+        return;
+      }
+      try {
+        const view = await api.getBotMemory(bot.id, selectedTopicPath);
+        setFileView(view);
+        if (!dirty) {
+          setDraft(view.content);
+          setConflict(null);
+        }
+      } catch {
+        setFileView(null);
+      }
+      return;
+    }
     try {
       let view: MemoryFileView;
       if (tab === 'ABOUT_ME.md' || tab === 'TEAM.md') {
@@ -335,10 +396,69 @@ export function BotPanel() {
   async function fetchJournal() {
     if (!bot) return;
     try {
-      const res = await api.getBotJournal(bot.id);
+      const isSharedTab = tab === 'ABOUT_ME.md' || tab === 'TEAM.md';
+      const res = isSharedTab ? await api.getSharedJournal() : await api.getBotJournal(bot.id);
       setJournal(res.entries);
     } catch {
       // ignore
+    }
+  }
+
+  async function onToggleMemoryEnabled() {
+    if (!bot || togglingMemory) return;
+    const next = bot.memory_enabled === false;
+    setTogglingMemory(true);
+    try {
+      await api.patchBot(bot.id, { memory_enabled: next });
+      await loadBootstrap();
+      showToast(next ? '已启用该助手的记忆系统' : '已关闭该助手的记忆系统（现有文件仍保留）');
+    } catch (err: any) {
+      showToast(err?.message || '切换记忆开关失败', 'error');
+    } finally {
+      setTogglingMemory(false);
+    }
+  }
+
+  async function onCreateTopic() {
+    if (!bot) return;
+    const raw = newTopicName.trim().replace(/\.md$/i, '');
+    if (!raw) return;
+    const path = `memory/${raw}.md`;
+    try {
+      const created = await api.putBotMemory(bot.id, path, `---\ntitle: ${raw}\n---\n\n`);
+      setNewTopicName('');
+      await fetchTopics();
+      setSelectedTopicPath(created.path);
+      setFileView(created);
+      setDraft(created.content);
+      setDirty(false);
+      showToast(`已创建主题笔记：${raw}`);
+    } catch (err: any) {
+      showToast(err?.message || '创建主题失败', 'error');
+    }
+  }
+
+  async function onDeleteTopic(path: string) {
+    if (!bot) return;
+    try {
+      await api.deleteBotMemory(bot.id, path);
+      setDirty(false);
+      if (selectedTopicPath === path) setSelectedTopicPath(null);
+      await fetchTopics();
+      await fetchJournal();
+      showToast('已删除主题笔记');
+    } catch (err: any) {
+      showToast(err?.message || '删除主题失败', 'error');
+    }
+  }
+
+  async function onRemoveBlocklistTerm(term: string) {
+    try {
+      const res = await api.removeMemoryBlocklistTerm(term);
+      setBlocklistTerms(res.terms);
+      showToast(`已解除遗忘屏蔽：${term}`);
+    } catch (err: any) {
+      showToast(err?.message || '解除屏蔽失败', 'error');
     }
   }
 
@@ -351,6 +471,8 @@ export function BotPanel() {
       let updated: MemoryFileView;
       if (tab === 'ABOUT_ME.md' || tab === 'TEAM.md') {
         updated = await api.putSharedMemory(tab, draft, expected);
+      } else if (tab === 'topics' && selectedTopicPath) {
+        updated = await api.putBotMemory(bot.id, selectedTopicPath, draft, expected);
       } else {
         const path = tab === 'thread' && thread ? `memory/threads/${thread.id}.md` : tab;
         updated = await api.putBotMemory(bot.id, path, draft, expected);
@@ -360,6 +482,7 @@ export function BotPanel() {
       setDirty(false);
       showToast('记忆已保存');
       await fetchMemoryCount();
+      if (tab === 'topics') await fetchTopics();
       await fetchJournal();
     } catch (err: any) {
       if (err instanceof ApiError && err.status === 409 && err.body) {
@@ -381,8 +504,9 @@ export function BotPanel() {
     try {
       const report = await api.tidyBotMemory(bot.id);
       setDirty(false);
+      const expiredText = report.expired_archived ? `，过期归档 ${report.expired_archived} 条` : '';
       showToast(
-        `整理完成：去重 ${report.removed_duplicates} 条，归档 ${report.archived_lines} 行`,
+        `整理完成：去重 ${report.removed_duplicates} 条${expiredText}，共归档 ${report.archived_lines} 行`,
       );
       await fetchCurrentFile();
       await fetchMemoryCount();
@@ -394,15 +518,24 @@ export function BotPanel() {
 
   async function onRevertJournal(entryId: string) {
     if (!bot) return;
+    const isSharedTab = tab === 'ABOUT_ME.md' || tab === 'TEAM.md';
     try {
-      await api.revertBotJournal(bot.id, entryId);
+      if (isSharedTab) {
+        await api.revertSharedJournal(entryId);
+      } else {
+        await api.revertBotJournal(bot.id, entryId);
+      }
       setDirty(false);
-      showToast('已从工作区外日记回滚');
+      showToast('已安全撤销该条记忆变更');
       await fetchCurrentFile();
       await fetchMemoryCount();
       await fetchJournal();
     } catch (err: any) {
-      showToast(err?.message || '回滚失败', 'error');
+      if (err instanceof ApiError && err.status === 409) {
+        showToast(err.body?.error || '目标行已被后续编辑修改，无法在不覆盖新内容的情况下撤销', 'warn');
+      } else {
+        showToast(err?.message || '回滚失败', 'error');
+      }
     }
   }
 
@@ -2508,6 +2641,30 @@ export function BotPanel() {
       ) : (
         /* 资料库 (Knowledge / Transparent 4-layer Memory Editor) */
         <div class="flex-1 flex flex-col min-h-0 px-3.5 pb-3">
+          <div
+            class="mb-2 px-2.5 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-[11px]"
+            style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div class="min-w-0">
+              <div class="font-medium">允许此助手使用记忆</div>
+              <div class="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                {bot.memory_enabled === false ? '已暂停注入、召回与写入（文件保留）' : '自动加载核心记忆并按需召回主题与归档'}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={togglingMemory}
+              onClick={onToggleMemoryEnabled}
+              class="shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
+              style={{
+                background: bot.memory_enabled === false ? 'var(--bg-elevated)' : 'var(--accent)',
+                color: bot.memory_enabled === false ? 'var(--text-muted)' : 'var(--accent-contrast)',
+              }}
+            >
+              {bot.memory_enabled === false ? '已关闭' : '已开启'}
+            </button>
+          </div>
+
           <div class="flex flex-wrap gap-1 pb-2">
             {(
               [
@@ -2516,6 +2673,9 @@ export function BotPanel() {
                 ['ABOUT_ME.md', '主人'],
                 ['TEAM.md', '共享'],
                 ...(canThreadNote ? [['thread', '会话笔记']] : []),
+                ['topics', '主题'],
+                ['memory/archive.md', '归档'],
+                ['blocklist', '黑名单'],
               ] as Array<[MemTab, string]>
             ).map(([k, label]) => (
               <button
@@ -2537,146 +2697,259 @@ export function BotPanel() {
             ))}
           </div>
 
-          {fileView && (
-            <div class="pb-2 text-[11px]">
-              <div class="flex justify-between mb-1" style={{ color: 'var(--text-muted)' }}>
-                <span>
-                  {fileView.max_lines ? `${fileView.lines} / ${fileView.max_lines} 行` : `${fileView.lines} 行`}
-                </span>
-                <span>
-                  {(fileView.bytes / 1024).toFixed(1)} / {(fileView.max_bytes / 1024).toFixed(0)} KB ({linePct}%)
-                </span>
-              </div>
-              <div class="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-card)' }}>
-                <div class="h-full transition-all rounded-full" style={{ width: `${linePct}%`, background: barColor }} />
-              </div>
-            </div>
-          )}
-
-          {conflict && (
+          {tab === 'blocklist' ? (
             <div
-              class="mb-2 p-2.5 rounded-xl border text-[11px] space-y-1.5"
-              style={{ background: 'var(--warn-soft)', borderColor: 'var(--warn)' }}
+              class="flex-1 overflow-y-auto rounded-2xl border p-3 space-y-2 text-xs"
+              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
             >
-              <div class="font-medium">⚠️ 检测到后台并发更新，您的草稿已保留：</div>
-              <pre
-                class="max-h-20 overflow-y-auto p-1.5 rounded-lg text-[10px]"
-                style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
-              >
-                {conflict.currentText}
-              </pre>
-              <div class="flex gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => onSave(conflict.currentHash)}
-                  class="px-2 py-1 rounded-lg cursor-pointer font-medium"
-                  style={{ background: 'var(--warn)', color: 'var(--accent-contrast)' }}
-                >
-                  用我的草稿覆盖
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDraft(conflict.currentText);
-                    setConflict(null);
-                    setDirty(false);
-                  }}
-                  class="px-2 py-1 rounded-lg border cursor-pointer"
-                  style={{ borderColor: 'var(--border-strong)' }}
-                >
-                  采用最新版本
-                </button>
+              <div class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                通过「遗忘」指令屏蔽的关键词会禁止自动复学与召回；点击移除可重新允许记录。
               </div>
+              {blocklistTerms.length === 0 ? (
+                <div class="py-6 text-center text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  暂无遗忘屏蔽词
+                </div>
+              ) : (
+                <div class="space-y-1.5">
+                  {blocklistTerms.map((term) => (
+                    <div
+                      key={term}
+                      class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border"
+                      style={{ background: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <span class="font-mono text-[11px] truncate">{term}</span>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveBlocklistTerm(term)}
+                        class="shrink-0 px-2 py-0.5 rounded-lg border text-[10px] cursor-pointer"
+                        style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                      >
+                        解除屏蔽
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-          )}
+          ) : (
+            <>
+              {tab === 'topics' && (
+                <div class="pb-2 space-y-1.5">
+                  <div class="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={newTopicName}
+                      onInput={(e) => setNewTopicName((e.target as HTMLInputElement).value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void onCreateTopic();
+                      }}
+                      placeholder="新建主题名（如 media-server）"
+                      class="flex-1 px-2.5 py-1 rounded-xl border text-[11px] outline-none"
+                      style={{
+                        background: 'var(--bg-card)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={onCreateTopic}
+                      class="px-2.5 py-1 rounded-xl text-[11px] font-medium cursor-pointer"
+                      style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                    >
+                      新建
+                    </button>
+                  </div>
+                  {topics.length > 0 ? (
+                    <div class="flex flex-wrap gap-1">
+                      {topics.map((t) => (
+                        <div
+                          key={t.path}
+                          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px]"
+                          style={{
+                            background: selectedTopicPath === t.path ? 'var(--accent-soft)' : 'var(--bg-card)',
+                            borderColor: selectedTopicPath === t.path ? 'var(--accent)' : 'var(--border-subtle)',
+                            color: selectedTopicPath === t.path ? 'var(--accent)' : 'var(--text-secondary)',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedTopicPath(t.path);
+                              setDirty(false);
+                              setConflict(null);
+                            }}
+                            class="cursor-pointer"
+                          >
+                            {t.title}
+                          </button>
+                          <button
+                            type="button"
+                            title="删除该主题笔记"
+                            onClick={() => onDeleteTopic(t.path)}
+                            class="opacity-70 hover:opacity-100 cursor-pointer ml-0.5"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div class="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      暂无主题笔记，可上方新建或由助手按需写入
+                    </div>
+                  )}
+                </div>
+              )}
 
-          <textarea
-            value={draft}
-            onInput={(e) => {
-              setDraft((e.target as HTMLTextAreaElement).value);
-              setDirty(true);
-            }}
-            class="flex-1 w-full resize-none p-3 rounded-2xl border text-xs font-mono leading-relaxed outline-none select-text"
-            style={{
-              background: 'var(--bg-card)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-primary)',
-            }}
-          />
+              {fileView && (
+                <div class="pb-2 text-[11px]">
+                  <div class="flex justify-between mb-1" style={{ color: 'var(--text-muted)' }}>
+                    <span>
+                      {fileView.max_lines ? `${fileView.lines} / ${fileView.max_lines} 行` : `${fileView.lines} 行`}
+                    </span>
+                    <span>
+                      {(fileView.bytes / 1024).toFixed(1)} / {(fileView.max_bytes / 1024).toFixed(0)} KB ({linePct}%)
+                    </span>
+                  </div>
+                  <div class="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-card)' }}>
+                    <div class="h-full transition-all rounded-full" style={{ width: `${linePct}%`, background: barColor }} />
+                  </div>
+                  {tab === 'MEMORY.md' && linePct >= 80 && (
+                    <div class="mt-1 text-[10px]" style={{ color: 'var(--warn)' }}>
+                      仅前 200 行 / 24 KB 每轮自动加载，超限带日期条目会自动滚入归档。
+                    </div>
+                  )}
+                </div>
+              )}
 
-          <div class="mt-2 flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={saving || !dirty}
-              onClick={() => onSave()}
-              class="flex-1 py-1.5 rounded-xl text-xs font-medium cursor-pointer disabled:opacity-40"
-              style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
-            >
-              {saving ? '保存中...' : '保存修改'}
-            </button>
-            {tab === 'MEMORY.md' && (
-              <button
-                type="button"
-                onClick={onTidy}
-                class="px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer"
+              {conflict && (
+                <div
+                  class="mb-2 p-2.5 rounded-xl border text-[11px] space-y-1.5"
+                  style={{ background: 'var(--warn-soft)', borderColor: 'var(--warn)' }}
+                >
+                  <div class="font-medium">⚠️ 检测到后台并发更新，您的草稿已保留：</div>
+                  <pre
+                    class="max-h-20 overflow-y-auto p-1.5 rounded-lg text-[10px]"
+                    style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
+                  >
+                    {conflict.currentText}
+                  </pre>
+                  <div class="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onSave(conflict.currentHash)}
+                      class="px-2 py-1 rounded-lg cursor-pointer font-medium"
+                      style={{ background: 'var(--warn)', color: 'var(--accent-contrast)' }}
+                    >
+                      用我的草稿覆盖
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraft(conflict.currentText);
+                        setConflict(null);
+                        setDirty(false);
+                      }}
+                      class="px-2 py-1 rounded-lg border cursor-pointer"
+                      style={{ borderColor: 'var(--border-strong)' }}
+                    >
+                      采用最新版本
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <textarea
+                value={draft}
+                disabled={tab === 'topics' && !selectedTopicPath}
+                onInput={(e) => {
+                  setDraft((e.target as HTMLTextAreaElement).value);
+                  setDirty(true);
+                }}
+                class="flex-1 w-full resize-none p-3 rounded-2xl border text-xs font-mono leading-relaxed outline-none select-text disabled:opacity-50"
                 style={{
                   background: 'var(--bg-card)',
                   borderColor: 'var(--border-subtle)',
                   color: 'var(--text-primary)',
                 }}
-                title="去重、清理黑名单并按需归档"
-              >
-                整理
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setShowJournal(!showJournal)}
-              class="px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer"
-              style={{
-                background: showJournal ? 'var(--accent-soft)' : 'var(--bg-card)',
-                borderColor: showJournal ? 'var(--accent)' : 'var(--border-subtle)',
-                color: showJournal ? 'var(--accent)' : 'var(--text-primary)',
-              }}
-            >
-              日记
-            </button>
-          </div>
+              />
 
-          {showJournal && (
-            <div
-              class="mt-2 max-h-36 overflow-y-auto rounded-2xl border p-2.5 space-y-1.5 text-[11px]"
-              style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
-            >
-              {journal.length === 0 ? (
-                <div style={{ color: 'var(--text-muted)' }}>暂无记忆变更日记</div>
-              ) : (
-                journal.slice(0, 12).map((j) => (
-                  <div
-                    key={j.id}
-                    class="flex items-center justify-between gap-2 pb-1.5 border-b last:border-b-0 last:pb-0"
-                    style={{ borderColor: 'var(--border-subtle)' }}
+              <div class="mt-2 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={saving || !dirty || !fileView}
+                  onClick={() => onSave()}
+                  class="flex-1 py-1.5 rounded-xl text-xs font-medium cursor-pointer disabled:opacity-40"
+                  style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                >
+                  {saving ? '保存中...' : '保存修改'}
+                </button>
+                {tab === 'MEMORY.md' && (
+                  <button
+                    type="button"
+                    onClick={onTidy}
+                    class="px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer"
+                    style={{
+                      background: 'var(--bg-card)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                    title="去重、归档过期项、清理黑名单并按需滚动归档"
                   >
-                    <div class="min-w-0">
-                      <div class="truncate font-mono">
-                        {j.op} · {j.rel_path}
+                    整理
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowJournal(!showJournal)}
+                  class="px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer"
+                  style={{
+                    background: showJournal ? 'var(--accent-soft)' : 'var(--bg-card)',
+                    borderColor: showJournal ? 'var(--accent)' : 'var(--border-subtle)',
+                    color: showJournal ? 'var(--accent)' : 'var(--text-primary)',
+                  }}
+                >
+                  {tab === 'ABOUT_ME.md' || tab === 'TEAM.md' ? '共享日记' : '日记'}
+                </button>
+              </div>
+
+              {showJournal && (
+                <div
+                  class="mt-2 max-h-36 overflow-y-auto rounded-2xl border p-2.5 space-y-1.5 text-[11px]"
+                  style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
+                >
+                  {journal.length === 0 ? (
+                    <div style={{ color: 'var(--text-muted)' }}>暂无记忆变更日记</div>
+                  ) : (
+                    journal.slice(0, 12).map((j) => (
+                      <div
+                        key={j.id}
+                        class="flex items-center justify-between gap-2 pb-1.5 border-b last:border-b-0 last:pb-0"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        <div class="min-w-0">
+                          <div class="truncate font-mono">
+                            {j.op} · {j.rel_path}
+                          </div>
+                          <div class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            {new Date(j.ts).toLocaleString('zh-CN')}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onRevertJournal(j.id)}
+                          class="shrink-0 px-2 py-0.5 rounded-lg border cursor-pointer"
+                          style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+                        >
+                          撤销
+                        </button>
                       </div>
-                      <div class="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        {new Date(j.ts).toLocaleString('zh-CN')}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onRevertJournal(j.id)}
-                      class="shrink-0 px-2 py-0.5 rounded-lg border cursor-pointer"
-                      style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
-                    >
-                      撤销
-                    </button>
-                  </div>
-                ))
+                    ))
+                  )}
+                </div>
               )}
-            </div>
+            </>
           )}
         </div>
       )}

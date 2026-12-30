@@ -248,6 +248,7 @@ pub fn create_bot_flow(
         allowed_tools,
         allowed_roots,
         memory_grants: params.memory_grants,
+        memory_enabled: true,
         pinned: params.pinned,
         hidden: false,
         builtin: false,

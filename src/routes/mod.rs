@@ -114,11 +114,23 @@ pub fn build_router(state: AppState) -> Router {
         // Memory & Journal
         .route(
             "/api/bots/{bot_id}/memory/file",
-            get(handlers::get_bot_memory_file).put(handlers::put_bot_memory_file),
+            get(handlers::get_bot_memory_file)
+                .put(handlers::put_bot_memory_file)
+                .delete(handlers::delete_bot_memory_file),
         )
+        .route("/api/bots/{bot_id}/memory/topics", get(handlers::list_bot_memory_topics))
         .route("/api/bots/{bot_id}/memory/tidy", post(handlers::tidy_bot_memory))
         .route("/api/bots/{bot_id}/memory/journal", get(handlers::get_bot_memory_journal))
         .route("/api/bots/{bot_id}/memory/journal/revert", post(handlers::revert_bot_memory_journal))
+        .route("/api/shared-memory/journal", get(handlers::get_shared_memory_journal))
+        .route(
+            "/api/shared-memory/journal/revert",
+            post(handlers::revert_shared_memory_journal),
+        )
+        .route(
+            "/api/shared-memory/blocklist",
+            get(handlers::get_memory_blocklist).delete(handlers::delete_memory_blocklist_term),
+        )
         .route(
             "/api/shared-memory/{name}",
             get(handlers::get_shared_memory).put(handlers::put_shared_memory),

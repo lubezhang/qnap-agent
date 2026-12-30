@@ -725,6 +725,7 @@ pub struct PatchBotInput {
     pub allowed_tools: Option<Vec<String>>,
     pub allowed_roots: Option<Vec<String>>,
     pub memory_grants: Option<Vec<MemoryGrant>>,
+    pub memory_enabled: Option<bool>,
     pub pinned: Option<bool>,
     pub hidden: Option<bool>,
 }
@@ -796,6 +797,9 @@ pub async fn patch_bot(
     if let Some(v) = patch.memory_grants {
         bot.memory_grants = v;
     }
+    if let Some(v) = patch.memory_enabled {
+        bot.memory_enabled = v;
+    }
     if let Some(v) = patch.pinned {
         bot.pinned = v;
     }
@@ -861,6 +865,7 @@ pub async fn delete_bot(
     }) {
         Ok(deleted) => {
             if deleted {
+                state.memory.cleanup_bot_files(&bot_id);
                 let _ = state.routines.reload_cache();
                 state.bus.emit(
                     "bot.deleted",
@@ -1351,6 +1356,11 @@ pub async fn delete_thread(
     State(state): State<AppState>,
     AxumPath(thread_id): AxumPath<String>,
 ) -> Response {
+    let existing = state
+        .storage
+        .with_core_read(|c| core_repo::get_thread(c, &thread_id))
+        .ok()
+        .flatten();
     match state
         .storage
         .with_core_write(|c| core_repo::delete_thread(c, &thread_id))
@@ -1360,6 +1370,11 @@ pub async fn delete_thread(
                 let _ = state
                     .storage
                     .with_messages_write(|c| messages_repo::delete_thread_messages(c, &thread_id));
+                if let Some(ref th) = existing
+                    && let Some(ref bid) = th.bot_id
+                {
+                    state.memory.cleanup_thread_note(bid, &thread_id);
+                }
             }
             Json(json!({ "deleted": deleted })).into_response()
         }
@@ -1792,8 +1807,57 @@ pub async fn put_bot_memory_file(
             })),
         )
             .into_response(),
+        Err(MemoryError::RevertConflict {
+            reason,
+            current_hash,
+            current_text,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": reason,
+                "currentHash": current_hash,
+                "currentText": current_text,
+            })),
+        )
+            .into_response(),
         Err(MemoryError::Rejected(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
         Err(MemoryError::Other(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn delete_bot_memory_file(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+    Query(q): Query<MemoryFileQuery>,
+) -> Response {
+    let Some(path) = q.path.as_deref() else {
+        return json_err(StatusCode::BAD_REQUEST, "请指定要删除的记忆文件路径");
+    };
+    match state.memory.delete_bot_file(&bot_id, path) {
+        Ok(()) => {
+            state.bus.emit(
+                "memory.updated",
+                None,
+                Some(bot_id.clone()),
+                json!({ "bot_id": bot_id, "deleted_path": path }),
+            );
+            Json(json!({ "deleted": true, "path": path })).into_response()
+        }
+        Err(MemoryError::Rejected(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
+        Err(MemoryError::Conflict { .. } | MemoryError::RevertConflict { .. }) => {
+            json_err(StatusCode::CONFLICT, "记忆文件并发冲突")
+        }
+        Err(MemoryError::Other(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn list_bot_memory_topics(
+    State(state): State<AppState>,
+    AxumPath(bot_id): AxumPath<String>,
+) -> Response {
+    match state.memory.list_bot_topics(&bot_id) {
+        Ok(topics) => Json(json!({ "topics": topics })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -1850,7 +1914,116 @@ pub async fn revert_bot_memory_journal(
             );
             Json(view).into_response()
         }
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(MemoryError::RevertConflict {
+            reason,
+            current_hash,
+            current_text,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": reason,
+                "currentHash": current_hash,
+                "currentText": current_text,
+            })),
+        )
+            .into_response(),
+        Err(MemoryError::Conflict {
+            current_hash,
+            current_text,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "记忆文件已被并发修改，请刷新后重试",
+                "currentHash": current_hash,
+                "currentText": current_text,
+            })),
+        )
+            .into_response(),
+        Err(MemoryError::Rejected(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
+        Err(MemoryError::Other(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn get_shared_memory_journal(
+    State(state): State<AppState>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    match state.memory.list_journal("shared", limit) {
+        Ok(entries) => Json(json!({ "entries": entries })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn revert_shared_memory_journal(
+    State(state): State<AppState>,
+    Json(body): Json<RevertJournalInput>,
+) -> Response {
+    match state.memory.revert_journal("shared", &body.entry_id) {
+        Ok(view) => {
+            state.bus.emit(
+                "memory.updated",
+                None,
+                None,
+                json!({ "bot_id": "shared", "reverted": body.entry_id, "path": view.path, "hash": view.hash }),
+            );
+            Json(view).into_response()
+        }
+        Err(MemoryError::RevertConflict {
+            reason,
+            current_hash,
+            current_text,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": reason,
+                "currentHash": current_hash,
+                "currentText": current_text,
+            })),
+        )
+            .into_response(),
+        Err(MemoryError::Conflict {
+            current_hash,
+            current_text,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "共享记忆已被并发修改，请刷新后重试",
+                "currentHash": current_hash,
+                "currentText": current_text,
+            })),
+        )
+            .into_response(),
+        Err(MemoryError::Rejected(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
+        Err(MemoryError::Other(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn get_memory_blocklist(State(state): State<AppState>) -> Response {
+    let terms = state.memory.list_blocklist();
+    Json(json!({ "terms": terms })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RemoveBlocklistInput {
+    pub term: String,
+}
+
+pub async fn delete_memory_blocklist_term(
+    State(state): State<AppState>,
+    Json(body): Json<RemoveBlocklistInput>,
+) -> Response {
+    match state.memory.remove_from_blocklist(&body.term) {
+        Ok(removed) => {
+            state.bus.emit(
+                "memory.updated",
+                None,
+                None,
+                json!({ "bot_id": "shared", "blocklist_removed": body.term }),
+            );
+            Json(json!({ "removed": removed, "terms": state.memory.list_blocklist() })).into_response()
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -1873,7 +2046,15 @@ pub async fn put_shared_memory(
         .memory
         .write_shared_file(&name, &body.content, body.expected_hash.as_deref())
     {
-        Ok(view) => Json(view).into_response(),
+        Ok(view) => {
+            state.bus.emit(
+                "memory.updated",
+                None,
+                None,
+                json!({ "bot_id": "shared", "path": name, "hash": view.hash }),
+            );
+            Json(view).into_response()
+        }
         Err(MemoryError::Conflict {
             current_hash,
             current_text,
@@ -1881,6 +2062,19 @@ pub async fn put_shared_memory(
             StatusCode::CONFLICT,
             Json(json!({
                 "error": "共享记忆已被并发修改",
+                "currentHash": current_hash,
+                "currentText": current_text,
+            })),
+        )
+            .into_response(),
+        Err(MemoryError::RevertConflict {
+            reason,
+            current_hash,
+            current_text,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": reason,
                 "currentHash": current_hash,
                 "currentText": current_text,
             })),
