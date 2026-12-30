@@ -512,7 +512,7 @@ async fn pt_sites_mcp_full_flow() {
     assert_eq!(items[0]["promotion"], "2X FREE");
     assert_eq!(items[1]["torrent_id"], "1001");
 
-    // pt_sites_detail with file_summary
+    // pt_sites_detail with file_summary + default torrent_info (zero passkey leak!)
     let out = state
         .tools
         .get("pt_sites_detail")
@@ -527,9 +527,16 @@ async fn pt_sites_mcp_full_flow() {
         )
         .await
         .unwrap();
+    assert!(!out.content.contains(MOCK_PASSKEY_IN_TORRENT));
     let v: Value = serde_json::from_str(&out.content).unwrap();
     assert_eq!(v["torrent_id"], "1002");
     assert_eq!(v["file_summary"]["file_count"], 2);
+    assert!(
+        v["torrent_info"]["torrent_ref"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("pt-export://"))
+    );
+    assert_eq!(v["torrent_info"]["tracker_hosts"][0], "tracker.pthome.mock");
 
     // pt_sites_files
     let out = state

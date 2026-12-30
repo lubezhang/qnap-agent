@@ -412,13 +412,14 @@ impl Tool for PtSitesDetailTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "pt_sites_detail".into(),
-            description: "读取指定 PT 种子的详细信息摘要，可选附带只读文件数与总大小汇总（include_file_summary）。".into(),
+            description: "读取指定 PT 种子的详细信息摘要，默认同时拉取并解析 .torrent 种子元数据（含 info_hash、体积、private 标记、Tracker 域名及可交接给下载器 Bot 的安全暂存引用 torrent_ref），可选附带只读文件数与总大小汇总（include_file_summary）。纯只读，不触发下载，不暴露 passkey。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "site_id": { "type": "string", "description": "站点 ID" },
                     "torrent_id": { "type": "string", "description": "种子 ID" },
-                    "include_file_summary": { "type": "boolean", "description": "是否同时抓取只读文件列表并汇总文件数与总大小（默认 false）" }
+                    "include_file_summary": { "type": "boolean", "description": "是否同时抓取只读文件列表并汇总文件数与总大小（默认 false）" },
+                    "include_torrent_info": { "type": "boolean", "description": "是否同时拉取 .torrent 元数据并生成可供下载器消费的 torrent_ref（默认 true，需站点开启允许解析种子元数据）" }
                 },
                 "required": ["site_id", "torrent_id"]
             }),
@@ -438,6 +439,7 @@ impl Tool for PtSitesDetailTool {
                 .ok_or_else(|| anyhow!("缺少参数 torrent_id"))?,
         )?;
         let include_file_summary = args["include_file_summary"].as_bool().unwrap_or(false);
+        let include_torrent_info = args["include_torrent_info"].as_bool().unwrap_or(true);
 
         let (site, cookie) = require_enabled_site(ctx, site_id)?;
         let summary = pt_sites::fetch_torrent_detail(&site, &cookie, &torrent_id).await?;
@@ -465,6 +467,50 @@ impl Tool for PtSitesDetailTool {
                             "file_summary_error".into(),
                             Value::String(e.to_string()),
                         );
+                    }
+                }
+            }
+        }
+        if include_torrent_info {
+            if !site.allow_export {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("torrent_info".into(), Value::Null);
+                    obj.insert(
+                        "torrent_info_error".into(),
+                        Value::String("该站点未开启「允许拉取并解析种子元数据」，暂不返回 torrent_ref".into()),
+                    );
+                }
+            } else {
+                match pt_sites::download_torrent_bytes(&site, &cookie, &torrent_id).await {
+                    Ok((bytes, meta)) => {
+                        let (torrent_ref, expires_at) = pt_sites::store_staged_torrent(bytes);
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert(
+                                "torrent_info".into(),
+                                json!({
+                                    "torrent_ref": torrent_ref,
+                                    "expires_at": expires_at,
+                                    "name": meta.name,
+                                    "info_hash": meta.info_hash,
+                                    "content_sha256": meta.content_sha256,
+                                    "private": meta.private,
+                                    "piece_length": meta.piece_length,
+                                    "file_count": meta.file_count,
+                                    "total_size_bytes": meta.total_size_bytes,
+                                    "total_size_human": format_bytes(meta.total_size_bytes),
+                                    "tracker_hosts": meta.tracker_hosts,
+                                }),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert("torrent_info".into(), Value::Null);
+                            obj.insert(
+                                "torrent_info_error".into(),
+                                Value::String(format!("{e:#}")),
+                            );
+                        }
                     }
                 }
             }
