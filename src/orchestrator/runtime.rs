@@ -966,6 +966,102 @@ impl RuntimeEngine {
         outcome
     }
 
+    /// Executes an inbound owner message arriving from an external messaging channel
+    /// (e.g., native Telegram Bot). Persists the user turn into the shared thread so the
+    /// Web UI stays 100% synchronized, enforces the low-memory pressure guard and full
+    /// 5-step safety pipeline, and returns the completed `BotTurnOutcome`.
+    pub(crate) async fn execute_channel_turn(
+        self: &Arc<Self>,
+        thread: &Thread,
+        bot_id: &str,
+        prompt: &str,
+        attachments: Vec<ImageAttachment>,
+        channel_source: &str,
+    ) -> std::result::Result<BotTurnOutcome, SubmitError> {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() && attachments.is_empty() {
+            return Err(SubmitError::BadRequest("消息内容不能为空".into()));
+        }
+        if self.pressure.is_low_memory() {
+            let p = self.pressure.current();
+            return Err(SubmitError::LowMemory(format!(
+                "NAS 可用内存偏低（{} MB < {} MB），已触发低压保护，请稍后再试",
+                p.mem_available_mb, p.threshold_mb
+            )));
+        }
+
+        let effective_prompt = if trimmed.is_empty() {
+            format!("请查看并分析我通过 {channel_source} 发送的 {} 张图片。", attachments.len())
+        } else {
+            trimmed.to_string()
+        };
+
+        let mut meta = json!({
+            "steered": false,
+            "channel": channel_source,
+        });
+        if !attachments.is_empty() {
+            meta["attachments"] = serde_json::to_value(&attachments).unwrap_or(Value::Array(vec![]));
+        }
+        let user_msg = MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            thread_id: thread.id.clone(),
+            role: MessageRole::User,
+            bot_id: None,
+            content: effective_prompt.clone(),
+            reasoning: None,
+            metadata: meta,
+            pending_req_id: None,
+            created_at: Utc::now(),
+        };
+        self.storage
+            .with_messages_write(|c| messages_repo::insert_message(c, &user_msg))
+            .map_err(|e| SubmitError::Internal(e.to_string()))?;
+        let _ = self
+            .storage
+            .with_core_write(|c| core_repo::touch_thread(c, &thread.id));
+        self.bus.emit(
+            "item.started",
+            Some(thread.id.clone()),
+            Some(bot_id.to_string()),
+            json!({
+                "channel": channel_source,
+                "message": user_msg,
+            }),
+        );
+
+        let active_handle = Arc::new(ActiveThreadHandle {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            asides: std::sync::Mutex::new(Vec::new()),
+        });
+        let registered_active = if self.active_threads.contains_key(&thread.id) {
+            false
+        } else {
+            self.active_threads
+                .insert(thread.id.clone(), Arc::clone(&active_handle));
+            true
+        };
+
+        let outcome = self
+            .execute_bot_turn_inner(
+                thread.clone(),
+                bot_id.to_string(),
+                effective_prompt,
+                Authority::Owner,
+                active_handle,
+                vec![bot_id.to_string()],
+                true,
+                None,
+                false,
+            )
+            .await;
+
+        if registered_active {
+            self.active_threads.remove(&thread.id);
+        }
+        Ok(outcome)
+    }
+
     async fn execute_bot_turn(
         self: &Arc<Self>,
         thread: Thread,

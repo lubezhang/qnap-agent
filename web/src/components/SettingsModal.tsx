@@ -9,13 +9,15 @@ import {
   settingsTab,
   showSettings,
   showToast,
+  telegramChannel,
   theme,
   updateStatus,
   watchForRestart,
 } from '../state/store';
 import type { NasOverview, ProviderKind, UpdateStage } from '../types';
+import { TelegramMessagingPanel } from './TelegramMessagingPanel';
 
-type Tab = 'providers' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit';
+type Tab = 'providers' | 'messaging' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit';
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';
@@ -548,6 +550,7 @@ export function SettingsModal() {
             {(
               [
                 ['providers', '模型服务商'],
+                ['messaging', '消息通道'],
                 ['roots', '白名单目录'],
                 ['nas', 'NAS 概览'],
                 ['update', '版本更新'],
@@ -576,12 +579,20 @@ export function SettingsModal() {
                       style={{ background: 'var(--warn)' }}
                     />
                   )}
+                  {k === 'messaging' && telegramChannel.value?.linked && (
+                    <span
+                      class="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ background: 'var(--success)' }}
+                    />
+                  )}
                 </button>
               );
             })}
           </nav>
 
           <div class="flex-1 min-w-0 min-h-0 overflow-y-auto p-5 text-xs space-y-4">
+          {tab === 'messaging' && <TelegramMessagingPanel />}
+
           {tab === 'providers' && (
             <>
               <form

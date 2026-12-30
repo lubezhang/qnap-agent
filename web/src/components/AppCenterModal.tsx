@@ -5,6 +5,7 @@ import {
   bots,
   loadBootstrap,
   mobileLeftOpen,
+  openSettings,
   selectThread,
   showAppCenter,
   showToast,
@@ -15,6 +16,7 @@ import type {
   BotTemplate,
   BuiltinMcpService,
   ComposioAppRecord,
+  ComposioToolkitCatalogItem,
   McpServerRecord,
 } from '../types';
 import {
@@ -148,6 +150,13 @@ export function AppCenterModal() {
   const [compEntityId, setCompEntityId] = useState('qnap-owner');
   const [compBaseUrl, setCompBaseUrl] = useState('https://backend.composio.dev/api/v3');
   const compKeyInputRef = useRef<HTMLInputElement>(null);
+
+  // Composio official toolkit directory live search
+  const [dirQuery, setDirQuery] = useState('');
+  const [dirItems, setDirItems] = useState<ComposioToolkitCatalogItem[]>([]);
+  const [dirCursor, setDirCursor] = useState<string | null>(null);
+  const [dirLoading, setDirLoading] = useState(false);
+  const [dirLoaded, setDirLoaded] = useState(false);
 
   // QnapMediaHub plugin MCP connection form
   const [showMediaHubForm, setShowMediaHubForm] = useState(false);
@@ -836,11 +845,11 @@ export function AppCenterModal() {
     }
   }
 
-  async function onConnectComposioApp(app: ComposioAppRecord) {
+  async function onConnectComposioApp(app: { toolkit_slug: string; display_name: string }) {
     if (!composioConfig?.configured) {
       setShowComposioKeyForm(true);
       window.setTimeout(() => compKeyInputRef.current?.focus(), 60);
-      showToast('请先填写 Composio API Key，即可一键 OAuth 授权连接应用', 'warn');
+      showToast('请先填写 Composio API Key，即可一键授权连接应用', 'warn');
       return;
     }
     setBusyKey(`composio:connect:${app.toolkit_slug}`);
@@ -852,6 +861,30 @@ export function AppCenterModal() {
       showToast(err?.message || `发起 ${app.display_name} 授权失败`, 'error');
     } finally {
       setBusyKey(null);
+    }
+  }
+
+  async function onSearchComposioDirectory(append = false) {
+    if (!composioConfig?.configured) {
+      setShowComposioKeyForm(true);
+      window.setTimeout(() => compKeyInputRef.current?.focus(), 60);
+      showToast('请先填写 Composio API Key 后搜索官方全量应用目录', 'warn');
+      return;
+    }
+    setDirLoading(true);
+    try {
+      const res = await api.searchComposioToolkits({
+        search: dirQuery.trim() || undefined,
+        limit: 24,
+        cursor: append ? dirCursor || undefined : undefined,
+      });
+      setDirItems((prev) => (append ? [...prev, ...res.items] : res.items));
+      setDirCursor(res.next_cursor || null);
+      setDirLoaded(true);
+    } catch (err: any) {
+      showToast(err?.message || '查询 Composio 官方应用目录失败', 'error');
+    } finally {
+      setDirLoading(false);
     }
   }
 
@@ -3020,6 +3053,19 @@ export function AppCenterModal() {
                             >
                               {app.description}
                             </p>
+                            {app.toolkit_slug === 'telegram' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  showAppCenter.value = false;
+                                  openSettings('messaging');
+                                }}
+                                class="mt-1 text-[10px] hover:underline cursor-pointer"
+                                style={{ color: '#38bdf8' }}
+                              >
+                                推荐：使用原生 Bot Token 通道直接双向聊天 →
+                              </button>
+                            )}
                           </div>
                         </div>
                         <button
@@ -3039,6 +3085,177 @@ export function AppCenterModal() {
                     );
                   })}
                 </div>
+              </div>
+
+              {/* Official Composio Live Directory Search (`GET /api/v3/toolkits`) */}
+              <div
+                class="p-3.5 rounded-2xl border space-y-3"
+                style={{
+                  background: 'var(--bg-card)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div class="text-xs font-semibold">探索 Composio 官方全量应用目录</div>
+                    <div class="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      实时查询 Composio v3 支持的数百款应用，并自动识别认证方式（一键 OAuth / 密钥 / 免认证）
+                    </div>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void onSearchComposioDirectory(false);
+                  }}
+                  class="flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={dirQuery}
+                    onInput={(e) => setDirQuery((e.target as HTMLInputElement).value)}
+                    placeholder="搜索 Composio 应用（如 youtube、airtable、trello、figma、留空按热门列出）"
+                    class="flex-1 min-w-0 px-3 py-1.5 rounded-xl border text-xs outline-none"
+                    style={{
+                      background: 'var(--bg-input)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={dirLoading}
+                    class="px-3.5 py-1.5 rounded-xl text-xs font-medium shrink-0 cursor-pointer disabled:opacity-50"
+                    style={{ background: 'var(--accent)', color: 'var(--accent-contrast)' }}
+                  >
+                    {dirLoading ? '查询中...' : dirLoaded ? '搜索' : '拉取目录'}
+                  </button>
+                </form>
+
+                {dirLoaded && (
+                  <div class="space-y-2.5">
+                    {dirItems.length === 0 ? (
+                      <div class="text-[11px] py-2" style={{ color: 'var(--text-muted)' }}>
+                        未找到匹配的 Composio 应用，可尝试其他英文关键词。
+                      </div>
+                    ) : (
+                      <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        {dirItems.map((item) => {
+                          const connecting = busyKey === `composio:connect:${item.slug}`;
+                          const modeLabel =
+                            item.auth_mode === 'managed_oauth'
+                              ? '一键 OAuth'
+                              : item.auth_mode === 'custom_token'
+                                ? '密钥/Token'
+                                : item.auth_mode === 'no_auth'
+                                  ? '免认证'
+                                  : '自备 OAuth';
+                          return (
+                            <div
+                              key={item.slug}
+                              class="p-3 rounded-xl border flex items-center justify-between gap-2.5"
+                              style={{
+                                background: 'var(--bg-app)',
+                                borderColor: 'var(--border-subtle)',
+                              }}
+                            >
+                              <div class="flex items-center gap-2.5 min-w-0">
+                                {item.logo ? (
+                                  <img
+                                    src={item.logo}
+                                    alt={item.name}
+                                    class="w-8 h-8 rounded-lg object-contain shrink-0 p-1"
+                                    style={{ background: 'var(--bg-card)' }}
+                                  />
+                                ) : (
+                                  <ComposioAppIcon slug={item.slug} size={32} />
+                                )}
+                                <div class="min-w-0">
+                                  <div class="flex items-center gap-1.5 flex-wrap">
+                                    <span class="font-medium text-xs truncate">{item.name}</span>
+                                    <span
+                                      class="px-1.5 py-0 rounded text-[10px]"
+                                      style={{
+                                        background:
+                                          item.auth_mode === 'managed_oauth'
+                                            ? 'var(--accent-soft)'
+                                            : 'var(--bg-card)',
+                                        color:
+                                          item.auth_mode === 'managed_oauth'
+                                            ? 'var(--accent)'
+                                            : 'var(--text-secondary)',
+                                      }}
+                                    >
+                                      {modeLabel}
+                                    </span>
+                                  </div>
+                                  <div
+                                    class="text-[10.5px] mt-0.5 line-clamp-1"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    {item.description || item.slug}
+                                  </div>
+                                </div>
+                              </div>
+                              {item.connected ? (
+                                <span
+                                  class="text-[11px] font-medium shrink-0 px-2"
+                                  style={{ color: 'var(--accent)' }}
+                                >
+                                  已连接 ✓
+                                </span>
+                              ) : item.no_auth ? (
+                                <span
+                                  class="text-[10.5px] shrink-0 px-2"
+                                  style={{ color: 'var(--text-muted)' }}
+                                >
+                                  无需授权
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={connecting}
+                                  onClick={() =>
+                                    void onConnectComposioApp({
+                                      toolkit_slug: item.slug,
+                                      display_name: item.name,
+                                    })
+                                  }
+                                  class="px-2.5 py-1 rounded-lg border text-[11px] shrink-0 cursor-pointer disabled:opacity-50"
+                                  style={{
+                                    background: 'var(--bg-card)',
+                                    borderColor: 'var(--border-strong)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                >
+                                  {connecting ? '授权中...' : '连接'}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {dirCursor && (
+                      <div class="flex justify-center pt-1">
+                        <button
+                          type="button"
+                          disabled={dirLoading}
+                          onClick={() => void onSearchComposioDirectory(true)}
+                          class="px-3.5 py-1 rounded-full border text-[11px] cursor-pointer disabled:opacity-50"
+                          style={{
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {dirLoading ? '加载中...' : '加载更多应用'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </section>
           )}

@@ -19,6 +19,7 @@ use crate::adapters::llm::{HttpLlmGateway, LlmGateway};
 use crate::adapters::memory::ZeroClawMemoryEngine;
 use crate::adapters::security::{SandboxVault, VaultSandbox};
 use crate::config::AppConfig;
+use crate::integrations::telegram_bot::TelegramBridgeService;
 use crate::orchestrator::broker::ApprovalBroker;
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::MemoryLayers;
@@ -128,6 +129,14 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
         );
     }
 
+    let telegram = TelegramBridgeService::new(
+        cfg.clone(),
+        Arc::clone(&storage),
+        Arc::clone(&vault),
+        Arc::clone(&bus),
+        Arc::clone(&runtime),
+    );
+
     Ok(AppHandles {
         state: AppState {
             cfg,
@@ -144,6 +153,7 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
             runtime,
             routines,
             quick_tags,
+            telegram,
         },
         pairing_code,
     })

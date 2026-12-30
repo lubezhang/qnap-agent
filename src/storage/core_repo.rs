@@ -3,8 +3,8 @@ use crate::contracts::{
     BotQuickTagsRecord, ComposioAppRecord, ComposioConfigRecord, McpServerRecord, McpToolInfo,
     MediaHubConfigRecord, MemoryGrant, ProviderKind, ProviderRecord, PtSitesConfigRecord, QuickTag,
     Room, RoutineDeliveryMode, RoutineOverlapPolicy, RoutineRecord, RoutineRunRecord,
-    RoutineRunStatus, RoutineSchedule, RoutingMode, Thread, ThreadKind, TransmissionConfigRecord,
-    TurnEvidence, UndoAction, UndoEntry,
+    RoutineRunStatus, RoutineSchedule, RoutingMode, TelegramChannelConfig, Thread, ThreadKind,
+    TransmissionConfigRecord, TurnEvidence, UndoAction, UndoEntry,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -1488,4 +1488,17 @@ pub fn upsert_bot_quick_tags(conn: &Connection, rec: &BotQuickTagsRecord) -> Res
 pub fn delete_bot_quick_tags(conn: &Connection, bot_id: &str) -> Result<()> {
     conn.execute("DELETE FROM bot_quick_tags WHERE bot_id = ?1", params![bot_id])?;
     Ok(())
+}
+
+// --- Native Telegram Messaging Channel ---
+
+pub fn get_telegram_channel_config(conn: &Connection) -> Result<TelegramChannelConfig> {
+    match get_setting(conn, "telegram_channel")? {
+        Some(v) => Ok(serde_json::from_value(v).unwrap_or_default()),
+        None => Ok(TelegramChannelConfig::default()),
+    }
+}
+
+pub fn set_telegram_channel_config(conn: &Connection, cfg: &TelegramChannelConfig) -> Result<()> {
+    set_setting(conn, "telegram_channel", &serde_json::to_value(cfg)?)
 }

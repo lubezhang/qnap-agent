@@ -322,6 +322,7 @@ export interface BootstrapData {
   pressure: SystemPressure;
   tools: ToolSpec[];
   update_status?: UpdateStatus | null;
+  telegram_channel?: TelegramChannelView | null;
   latest_seq: number;
 }
 
@@ -572,4 +573,45 @@ export interface QuickTag {
   prompt: string;
   source: QuickTagSource;
   frequency?: number;
+}
+
+export interface ComposioToolkitCatalogItem {
+  slug: string;
+  name: string;
+  description: string;
+  category: string;
+  logo?: string | null;
+  no_auth: boolean;
+  auth_mode: 'managed_oauth' | 'custom_token' | 'custom_oauth' | 'no_auth' | string;
+  auth_schemes: string[];
+  managed_schemes: string[];
+  connected: boolean;
+  connected_account_id?: string | null;
+}
+
+export interface ComposioToolkitSearchResult {
+  items: ComposioToolkitCatalogItem[];
+  next_cursor?: string | null;
+}
+
+export interface TelegramChannelView {
+  configured: boolean;
+  enabled: boolean;
+  status: 'unconfigured' | 'pairing' | 'connected' | 'paused' | 'error' | string;
+  bot_id?: number | null;
+  bot_username?: string | null;
+  bot_name?: string | null;
+  proxy_url?: string | null;
+  default_bot_id: string;
+  linked: boolean;
+  linked_chat_id?: number | null;
+  linked_username?: string | null;
+  linked_display_name?: string | null;
+  linked_at?: string | null;
+  pairing_code?: string | null;
+  pairing_link?: string | null;
+  pairing_expires_at?: string | null;
+  last_error?: string | null;
+  last_message_at?: string | null;
+  updated_at: string;
 }

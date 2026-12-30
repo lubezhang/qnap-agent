@@ -13,6 +13,7 @@ import {
   showRoutines,
   showToast,
   showUndoDrawer,
+  telegramChannel,
   theme,
   undoEntries,
   updateStatus,
@@ -202,6 +203,42 @@ export function ProfileMenu() {
 
           {/* Primary Workspace Actions */}
           <div class="space-y-0.5">
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeAll();
+                openSettings('messaging');
+              }}
+              class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                class="shrink-0"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="3" y="14" width="7" height="7" rx="1" />
+                <path d="M14 14h3v3h-3zM20 14v3M14 20h7" />
+              </svg>
+              <span class="flex-1 truncate">连接你的手机</span>
+              {telegramChannel.value?.linked && (
+                <span
+                  class="w-2 h-2 rounded-full shrink-0"
+                  style={{ background: 'var(--success)' }}
+                  title="Telegram 已连接"
+                />
+              )}
+            </button>
+
             <button
               type="button"
               role="menuitem"

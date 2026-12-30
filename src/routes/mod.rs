@@ -3,6 +3,7 @@ pub mod handlers;
 use crate::adapters::llm::LlmGateway;
 use crate::adapters::security::SandboxVault;
 use crate::config::AppConfig;
+use crate::integrations::telegram_bot::TelegramBridgeService;
 use crate::orchestrator::broker::ApprovalBroker;
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::MemoryLayers;
@@ -44,6 +45,7 @@ pub struct AppState {
     pub runtime: Arc<RuntimeEngine>,
     pub routines: Arc<RoutineManager>,
     pub quick_tags: Arc<QuickTagManager>,
+    pub telegram: Arc<TelegramBridgeService>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -189,6 +191,10 @@ pub fn build_router(state: AppState) -> Router {
             post(handlers::sync_composio),
         )
         .route(
+            "/api/app-center/composio/toolkits",
+            get(handlers::search_composio_toolkits),
+        )
+        .route(
             "/api/app-center/composio/connect/{toolkit_slug}",
             post(handlers::connect_composio_app),
         )
@@ -199,6 +205,25 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/app-center/composio/apps/{toolkit_slug}/bots",
             patch(handlers::patch_composio_app_bots),
+        )
+        // Native Messaging Channels (Telegram Bot)
+        .route(
+            "/api/messaging/telegram",
+            get(handlers::get_telegram_channel)
+                .patch(handlers::patch_telegram_channel)
+                .delete(handlers::delete_telegram_channel),
+        )
+        .route(
+            "/api/messaging/telegram/configure",
+            post(handlers::configure_telegram_channel),
+        )
+        .route(
+            "/api/messaging/telegram/regenerate-code",
+            post(handlers::regenerate_telegram_code),
+        )
+        .route(
+            "/api/messaging/telegram/test",
+            post(handlers::test_telegram_channel),
         )
         // Auto-Updater & Manual QPKG Upload
         .route("/api/update/status", get(handlers::get_update_status))

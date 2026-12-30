@@ -1021,3 +1021,134 @@ pub struct BotQuickTagsRecord {
     pub analyzed_message_count: u32,
     pub updated_at: DateTime<Utc>,
 }
+
+// --- Composio Dynamic Toolkit Directory ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposioToolkitCatalogItem {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    #[serde(default)]
+    pub logo: Option<String>,
+    #[serde(default)]
+    pub no_auth: bool,
+    /// `managed_oauth` | `custom_token` | `custom_oauth` | `no_auth`
+    pub auth_mode: String,
+    #[serde(default)]
+    pub auth_schemes: Vec<String>,
+    #[serde(default)]
+    pub managed_schemes: Vec<String>,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub connected_account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposioToolkitSearchResult {
+    pub items: Vec<ComposioToolkitCatalogItem>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+// --- Native Telegram Messaging Channel ---
+
+fn default_telegram_bot_id() -> String {
+    "xiaozhi".into()
+}
+
+fn default_telegram_status() -> String {
+    "unconfigured".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramChannelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bot_id: Option<i64>,
+    #[serde(default)]
+    pub bot_username: Option<String>,
+    #[serde(default)]
+    pub bot_name: Option<String>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default = "default_telegram_bot_id")]
+    pub default_bot_id: String,
+    #[serde(default)]
+    pub active_thread_id: Option<String>,
+    #[serde(default)]
+    pub linked_chat_id: Option<i64>,
+    #[serde(default)]
+    pub linked_user_id: Option<i64>,
+    #[serde(default)]
+    pub linked_username: Option<String>,
+    #[serde(default)]
+    pub linked_display_name: Option<String>,
+    #[serde(default)]
+    pub linked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub pairing_code: Option<String>,
+    #[serde(default)]
+    pub pairing_expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_update_id: i64,
+    #[serde(default = "default_telegram_status")]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_message_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for TelegramChannelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_id: None,
+            bot_username: None,
+            bot_name: None,
+            proxy_url: None,
+            default_bot_id: default_telegram_bot_id(),
+            active_thread_id: None,
+            linked_chat_id: None,
+            linked_user_id: None,
+            linked_username: None,
+            linked_display_name: None,
+            linked_at: None,
+            pairing_code: None,
+            pairing_expires_at: None,
+            last_update_id: 0,
+            status: default_telegram_status(),
+            last_error: None,
+            last_message_at: None,
+            updated_at: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramChannelView {
+    pub configured: bool,
+    pub enabled: bool,
+    pub status: String,
+    pub bot_id: Option<i64>,
+    pub bot_username: Option<String>,
+    pub bot_name: Option<String>,
+    pub proxy_url: Option<String>,
+    pub default_bot_id: String,
+    pub linked: bool,
+    pub linked_chat_id: Option<i64>,
+    pub linked_username: Option<String>,
+    pub linked_display_name: Option<String>,
+    pub linked_at: Option<DateTime<Utc>>,
+    pub pairing_code: Option<String>,
+    pub pairing_link: Option<String>,
+    pub pairing_expires_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub last_message_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}

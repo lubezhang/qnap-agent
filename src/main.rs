@@ -52,6 +52,7 @@ fn main() -> Result<()> {
         let _updater_handle = handles.state.updater.spawn_worker();
         let _routines_handle = handles.state.routines.spawn_worker();
         let _quick_tags_handle = handles.state.quick_tags.spawn_worker();
+        let _telegram_handle = handles.state.telegram.spawn_worker();
 
         let router = build_router(handles.state.clone());
         let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port)

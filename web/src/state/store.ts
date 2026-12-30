@@ -12,6 +12,7 @@ import type {
   RoutineRecord,
   RoutineRunRecord,
   SystemPressure,
+  TelegramChannelView,
   Thread,
   ToolSpec,
   UndoEntry,
@@ -26,6 +27,7 @@ export const authState = signal<{
 
 export const appVersion = signal<string>('0.1.0');
 export const updateStatus = signal<UpdateStatus | null>(null);
+export const telegramChannel = signal<TelegramChannelView | null>(null);
 export const providers = signal<ProviderRecord[]>([]);
 export const bots = signal<BotProfile[]>([]);
 export const rooms = signal<Room[]>([]);
@@ -70,7 +72,9 @@ export const toastMessage = signal<{
 
 // UI overlays
 export const showSettings = signal<boolean>(false);
-export const settingsTab = signal<'providers' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit'>('providers');
+export const settingsTab = signal<
+  'providers' | 'messaging' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit'
+>('providers');
 export const showAppCenter = signal<boolean>(false);
 export const appCenterTab = signal<'all' | 'templates' | 'mcp' | 'composio'>('all');
 export const showRoutines = signal<boolean>(false);
@@ -142,7 +146,7 @@ let lastEventSeq = 0;
 let restartWatchTimer: number | null = null;
 
 export function openSettings(
-  tab: 'providers' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit' = 'providers',
+  tab: 'providers' | 'messaging' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit' = 'providers',
 ) {
   settingsTab.value = tab;
   showSettings.value = true;
@@ -333,6 +337,7 @@ export async function loadBootstrap() {
   const data = await api.bootstrap();
   if (data.version) appVersion.value = data.version;
   if (data.update_status !== undefined) updateStatus.value = data.update_status ?? null;
+  if (data.telegram_channel !== undefined) telegramChannel.value = data.telegram_channel ?? null;
   providers.value = data.providers;
   bots.value = data.bots;
   rooms.value = data.rooms;
@@ -460,6 +465,7 @@ export function connectSse() {
     'routine.deleted',
     'routine.run.updated',
     'quick_tags.updated',
+    'telegram.status',
     'update.status',
     'resync_required',
   ];
@@ -895,6 +901,13 @@ function reduceRuntimeEvent(type: string, ev: any) {
           delete next[targetBotId];
         }
         quickTagsByBot.value = next;
+      }
+      break;
+    }
+    case 'telegram.status': {
+      const next = payload as TelegramChannelView;
+      if (next && typeof next.status === 'string') {
+        telegramChannel.value = next;
       }
       break;
     }

@@ -206,6 +206,12 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
                     "update_status".into(),
                     serde_json::to_value(state.updater.status()).unwrap_or(Value::Null),
                 );
+                if let Ok(tg_view) = state.telegram.status_view() {
+                    obj.insert(
+                        "telegram_channel".into(),
+                        serde_json::to_value(tg_view).unwrap_or(Value::Null),
+                    );
+                }
                 obj.insert("latest_seq".into(), json!(state.bus.latest_seq()));
             }
             Json(val).into_response()
@@ -3874,6 +3880,143 @@ pub async fn list_routine_runs(
     let limit = q.limit.unwrap_or(20).clamp(1, 100);
     match state.routines.list_runs(&id, limit) {
         Ok(runs) => Json(json!({ "runs": runs })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// --- Composio Dynamic Toolkit Directory Search ---
+
+#[derive(Deserialize)]
+pub struct ComposioToolkitsQuery {
+    pub search: Option<String>,
+    pub category: Option<String>,
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+pub async fn search_composio_toolkits(
+    State(state): State<AppState>,
+    Query(q): Query<ComposioToolkitsQuery>,
+) -> Response {
+    let Some(key) = state
+        .vault
+        .get_secret(crate::integrations::composio::COMPOSIO_API_KEY_ALIAS)
+        .ok()
+        .flatten()
+    else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "尚未配置 Composio API Key，请先配置密钥后搜索官方应用目录",
+        );
+    };
+    let cfg = state
+        .storage
+        .with_core_read(core_repo::get_composio_config)
+        .unwrap_or_default();
+    let existing = state
+        .storage
+        .with_core_read(core_repo::list_composio_apps)
+        .unwrap_or_default();
+    let limit = q.limit.unwrap_or(30).clamp(1, 100);
+
+    match crate::integrations::composio::search_toolkits(
+        &cfg.base_url,
+        key.as_str(),
+        q.search.as_deref(),
+        q.category.as_deref(),
+        limit,
+        q.cursor.as_deref(),
+        &existing,
+    )
+    .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+// --- Native Telegram Messaging Channel ---
+
+pub async fn get_telegram_channel(State(state): State<AppState>) -> Response {
+    match state.telegram.status_view() {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ConfigureTelegramInput {
+    pub bot_token: String,
+    pub proxy_url: Option<String>,
+    pub default_bot_id: Option<String>,
+}
+
+pub async fn configure_telegram_channel(
+    State(state): State<AppState>,
+    Json(input): Json<ConfigureTelegramInput>,
+) -> Response {
+    match state
+        .telegram
+        .configure_token(
+            &input.bot_token,
+            input.proxy_url.as_deref(),
+            input.default_bot_id.as_deref(),
+        )
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("格式无效") || msg.contains("代理") || msg.contains("不存在") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            json_err(status, msg)
+        }
+    }
+}
+
+pub async fn regenerate_telegram_code(State(state): State<AppState>) -> Response {
+    match state.telegram.regenerate_pairing_code() {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PatchTelegramInput {
+    pub enabled: Option<bool>,
+    pub default_bot_id: Option<String>,
+    pub proxy_url: Option<Option<String>>,
+}
+
+pub async fn patch_telegram_channel(
+    State(state): State<AppState>,
+    Json(input): Json<PatchTelegramInput>,
+) -> Response {
+    match state.telegram.update_settings(
+        crate::integrations::telegram_bot::TelegramUpdateSettings {
+            enabled: input.enabled,
+            default_bot_id: input.default_bot_id,
+            proxy_url: input.proxy_url,
+        },
+    ) {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn test_telegram_channel(State(state): State<AppState>) -> Response {
+    match state.telegram.send_test_message().await {
+        Ok(view) => Json(view).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn delete_telegram_channel(State(state): State<AppState>) -> Response {
+    match state.telegram.disconnect() {
+        Ok(view) => Json(view).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

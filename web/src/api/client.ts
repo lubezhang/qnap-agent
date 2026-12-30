@@ -3,6 +3,7 @@ import type {
   BootstrapData,
   BotProfile,
   ComposioAppRecord,
+  ComposioToolkitSearchResult,
   ImageAttachment,
   JournalEntry,
   McpServerRecord,
@@ -20,6 +21,7 @@ import type {
   RoutineRunRecord,
   RoutineSchedule,
   RoutingMode,
+  TelegramChannelView,
   Thread,
   UndoEntry,
   UpdateConfigInput,
@@ -659,4 +661,55 @@ export const api = {
       `/api/bots/${encodeURIComponent(botId)}/quick-tags/refresh`,
       { method: 'POST', body: JSON.stringify({}) },
     ),
+
+  // Composio dynamic toolkit catalog search
+  searchComposioToolkits: (params: {
+    search?: string;
+    category?: string;
+    limit?: number;
+    cursor?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.search?.trim()) qs.set('search', params.search.trim());
+    if (params.category?.trim()) qs.set('category', params.category.trim());
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.cursor?.trim()) qs.set('cursor', params.cursor.trim());
+    const qStr = qs.toString();
+    return request<ComposioToolkitSearchResult>(
+      `/api/app-center/composio/toolkits${qStr ? `?${qStr}` : ''}`,
+    );
+  },
+
+  // Native Telegram Messaging Channel
+  getTelegramChannel: () => request<TelegramChannelView>('/api/messaging/telegram'),
+  configureTelegramChannel: (input: {
+    bot_token: string;
+    proxy_url?: string;
+    default_bot_id?: string;
+  }) =>
+    request<TelegramChannelView>('/api/messaging/telegram/configure', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  regenerateTelegramCode: () =>
+    request<TelegramChannelView>('/api/messaging/telegram/regenerate-code', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  patchTelegramChannel: (patch: {
+    enabled?: boolean;
+    default_bot_id?: string;
+    proxy_url?: string | null;
+  }) =>
+    request<TelegramChannelView>('/api/messaging/telegram', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  testTelegramChannel: () =>
+    request<TelegramChannelView>('/api/messaging/telegram/test', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  disconnectTelegramChannel: () =>
+    request<TelegramChannelView>('/api/messaging/telegram', { method: 'DELETE' }),
 };
