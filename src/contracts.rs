@@ -1152,3 +1152,253 @@ pub struct TelegramChannelView {
     pub last_message_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
+
+// --- Token Usage Tracking & Spend-Guard Budget ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    Chat,
+    Telegram,
+    Routine,
+    Delegation,
+    QuickTags,
+}
+
+impl UsageSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Telegram => "telegram",
+            Self::Routine => "routine",
+            Self::Delegation => "delegation",
+            Self::QuickTags => "quick_tags",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "telegram" => Self::Telegram,
+            "routine" => Self::Routine,
+            "delegation" => Self::Delegation,
+            "quick_tags" => Self::QuickTags,
+            _ => Self::Chat,
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::Chat => "Web 对话",
+            Self::Telegram => "Telegram 手机",
+            Self::Routine => "定时任务",
+            Self::Delegation => "角色协作",
+            Self::QuickTags => "快捷标签",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmUsageEvent {
+    pub id: String,
+    pub source: UsageSource,
+    pub bot_id: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub assignment_id: Option<String>,
+    #[serde(default)]
+    pub routine_id: Option<String>,
+    pub provider_id: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub estimated: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelPriceOverride {
+    /// Case-insensitive exact model name or substring pattern (e.g. `deepseek-chat`, `gpt-4o`).
+    pub model_pattern: String,
+    /// USD per 1,000,000 input tokens.
+    pub input_per_million: f64,
+    /// USD per 1,000,000 output tokens.
+    pub output_per_million: f64,
+    /// Optional USD per 1,000,000 cached input tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_per_million: Option<f64>,
+}
+
+fn default_usd_to_cny_rate() -> f64 {
+    7.25
+}
+
+fn default_warn_ratio() -> f64 {
+    0.8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageBudgetConfig {
+    /// Master switch for spend-guard enforcement (usage tracking is always active).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Exchange rate used to display approximate CNY alongside USD.
+    #[serde(default = "default_usd_to_cny_rate")]
+    pub usd_to_cny_rate: f64,
+    /// Daily total spend cap in USD across all sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_cost_limit_usd: Option<f64>,
+    /// Monthly total spend cap in USD across all sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_cost_limit_usd: Option<f64>,
+    /// Daily total token cap across all sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_token_limit: Option<u64>,
+    /// Daily spend cap in USD specifically for automated scheduled routines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_daily_cost_limit_usd: Option<f64>,
+    /// Daily LLM step/call cap specifically for automated scheduled routines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_daily_call_limit: Option<u32>,
+    /// Maximum cumulative tokens allowed within a single agent turn (prevents runaway tool loops).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_turn_max_tokens: Option<u64>,
+    /// Fraction in (0.1..=0.99) at which warning alerts trigger (default 0.8 = 80%).
+    #[serde(default = "default_warn_ratio")]
+    pub warn_ratio: f64,
+    /// Skip non-essential background LLM calls (e.g. quick tags) once warning threshold is reached.
+    #[serde(default = "default_true")]
+    pub pause_background_on_warn: bool,
+    /// Optional user-defined per-model pricing overrides (take precedence over built-in table).
+    #[serde(default)]
+    pub price_overrides: Vec<ModelPriceOverride>,
+}
+
+impl Default for UsageBudgetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            usd_to_cny_rate: default_usd_to_cny_rate(),
+            daily_cost_limit_usd: None,
+            monthly_cost_limit_usd: None,
+            daily_token_limit: None,
+            routine_daily_cost_limit_usd: None,
+            routine_daily_call_limit: None,
+            per_turn_max_tokens: None,
+            warn_ratio: default_warn_ratio(),
+            pause_background_on_warn: true,
+            price_overrides: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageWindowStats {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub calls: u64,
+    pub estimated_calls: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageDailyPoint {
+    pub date: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageBotBreakdown {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub bot_emoji: String,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageModelBreakdown {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub model: String,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cost_usd: f64,
+    pub calls: u64,
+    pub priced: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageSourceBreakdown {
+    pub source: UsageSource,
+    pub label: String,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetLimitItem {
+    pub rule: String,
+    pub label: String,
+    pub current: f64,
+    pub limit: f64,
+    pub ratio: f64,
+    pub unit: String,
+    pub status: String, // "ok" | "warning" | "blocked"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageBudgetStatus {
+    /// "ok" | "warning" | "blocked"
+    pub level: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+    pub today_cost_usd: f64,
+    pub today_tokens: u64,
+    pub today_calls: u64,
+    pub month_cost_usd: f64,
+    pub month_tokens: u64,
+    pub routine_today_cost_usd: f64,
+    pub routine_today_calls: u64,
+    pub usd_to_cny_rate: f64,
+    #[serde(default)]
+    pub limits: Vec<BudgetLimitItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageSummary {
+    pub days: u32,
+    pub today: UsageWindowStats,
+    pub this_month: UsageWindowStats,
+    pub period: UsageWindowStats,
+    pub routine_today: UsageWindowStats,
+    pub daily_series: Vec<UsageDailyPoint>,
+    pub by_bot: Vec<UsageBotBreakdown>,
+    pub by_model: Vec<UsageModelBreakdown>,
+    pub by_source: Vec<UsageSourceBreakdown>,
+    pub recent_events: Vec<LlmUsageEvent>,
+    pub budget: UsageBudgetConfig,
+    pub status: UsageBudgetStatus,
+}

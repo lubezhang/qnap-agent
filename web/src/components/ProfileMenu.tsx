@@ -17,6 +17,7 @@ import {
   theme,
   undoEntries,
   updateStatus,
+  usageStatus,
 } from '../state/store';
 
 function isMacPlatform(): boolean {
@@ -55,6 +56,17 @@ export function ProfileMenu() {
   const hasRunningRoutine = routineRuns.value.some((rn) => rn.status === 'running');
   const activeUndoCount = undoEntries.value.filter((u) => !u.reverted).length;
   const lowMem = Boolean(pressure.value?.low_memory);
+  const usage = usageStatus.value;
+  const usageBlocked = usage?.level === 'blocked';
+  const usageWarn = usage?.level === 'warning';
+  const todayUsageBadge =
+    usage && usage.today_cost_usd >= 0.005
+      ? `$${usage.today_cost_usd >= 1 ? usage.today_cost_usd.toFixed(2) : usage.today_cost_usd.toFixed(3)}`
+      : usage && usage.today_tokens > 0
+        ? usage.today_tokens >= 1000
+          ? `${(usage.today_tokens / 1000).toFixed(1)}K`
+          : String(usage.today_tokens)
+        : null;
   const shortcutLabel = isMacPlatform() ? '⌘,' : 'Ctrl+,';
 
   function closeAll() {
@@ -120,11 +132,13 @@ export function ProfileMenu() {
           }`}
           style={
             {
-              background: lowMem
-                ? 'var(--warn)'
-                : hasUpdate || hasRunningRoutine
-                  ? 'var(--composer-send-default)'
-                  : 'var(--accent)',
+              background: usageBlocked
+                ? '#ef4444'
+                : lowMem || usageWarn
+                  ? 'var(--warn)'
+                  : hasUpdate || hasRunningRoutine
+                    ? 'var(--composer-send-default)'
+                    : 'var(--accent)',
               '--tw-ring-color': 'var(--bg-sidebar)',
             } as any
           }
@@ -270,6 +284,61 @@ export function ProfileMenu() {
               >
                 {shortcutLabel}
               </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeAll();
+                openSettings('usage');
+              }}
+              class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                class="shrink-0"
+                style={{
+                  color: usageBlocked
+                    ? '#f87171'
+                    : usageWarn
+                      ? 'var(--warn)'
+                      : 'var(--text-secondary)',
+                }}
+              >
+                <path d="M12 20V10" />
+                <path d="M18 20V4" />
+                <path d="M6 20v-4" />
+              </svg>
+              <span class="flex-1 truncate">用量与预算</span>
+              {usageBlocked ? (
+                <span
+                  class="text-[10px] font-medium px-1.5 py-0.5 rounded-md shrink-0"
+                  style={{
+                    background: 'rgba(239, 68, 68, 0.16)',
+                    color: '#f87171',
+                  }}
+                >
+                  已熔断
+                </span>
+              ) : todayUsageBadge ? (
+                <span
+                  class="text-[11px] font-mono px-1.5 py-0.5 rounded-md shrink-0"
+                  style={{
+                    background: usageWarn ? 'rgba(245, 158, 11, 0.16)' : 'var(--bg-card)',
+                    color: usageWarn ? 'var(--warn)' : 'var(--text-secondary)',
+                  }}
+                >
+                  {todayUsageBadge}
+                </span>
+              ) : null}
             </button>
 
             <button

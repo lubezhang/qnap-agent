@@ -212,6 +212,12 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
                         serde_json::to_value(tg_view).unwrap_or(Value::Null),
                     );
                 }
+                if let Ok(usage_status) = state.usage.get_budget_status() {
+                    obj.insert(
+                        "usage_status".into(),
+                        serde_json::to_value(usage_status).unwrap_or(Value::Null),
+                    );
+                }
                 obj.insert("latest_seq".into(), json!(state.bus.latest_seq()));
             }
             Json(val).into_response()
@@ -4017,6 +4023,81 @@ pub async fn test_telegram_channel(State(state): State<AppState>) -> Response {
 pub async fn delete_telegram_channel(State(state): State<AppState>) -> Response {
     match state.telegram.disconnect() {
         Ok(view) => Json(view).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// --- Token Usage Statistics & Spend-Guard Budget ---
+
+#[derive(Deserialize)]
+pub struct UsageDaysQuery {
+    pub days: Option<u32>,
+}
+
+pub async fn get_usage_summary(
+    State(state): State<AppState>,
+    Query(q): Query<UsageDaysQuery>,
+) -> Response {
+    let days = q.days.unwrap_or(30).clamp(1, 90);
+    match state.usage.get_summary(days) {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn get_usage_budget(State(state): State<AppState>) -> Response {
+    match (state.usage.get_budget_config(), state.usage.get_budget_status()) {
+        (Ok(budget), Ok(status)) => Json(json!({
+            "budget": budget,
+            "status": status,
+        }))
+        .into_response(),
+        (Err(e), _) | (_, Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn put_usage_budget(
+    State(state): State<AppState>,
+    Json(input): Json<crate::contracts::UsageBudgetConfig>,
+) -> Response {
+    match state.usage.update_budget_config(input, "owner") {
+        Ok((budget, status)) => Json(json!({
+            "budget": budget,
+            "status": status,
+        }))
+        .into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn export_usage_csv(
+    State(state): State<AppState>,
+    Query(q): Query<UsageDaysQuery>,
+) -> Response {
+    let days = q.days.unwrap_or(30).clamp(1, 90);
+    match state.usage.export_csv(days) {
+        Ok(csv) => {
+            let filename = format!("qnap-agent-usage-{days}d.csv");
+            let mut resp = axum::response::Response::new(axum::body::Body::from(csv));
+            let headers = resp.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("text/csv; charset=utf-8"),
+            );
+            if let Ok(val) = header::HeaderValue::from_str(&format!(
+                "attachment; filename=\"{filename}\""
+            )) {
+                headers.insert(header::CONTENT_DISPOSITION, val);
+            }
+            resp
+        }
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn clear_usage_history(State(state): State<AppState>) -> Response {
+    match state.usage.clear_history("owner") {
+        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

@@ -5,13 +5,16 @@
 //! - Loop circuit-breakers (`NO_PROGRESS_STRIKES = 2`, `SAME_ERROR_STRIKES = 3`, `MAX_STEPS = 15`)
 //! - Startup reconciliation (`reconcile_on_startup`) recovering pending cards & flagging interrupted turns
 
-use crate::adapters::llm::{LlmGateway, LlmImage, LlmMessage, LlmRequest, LlmRole, LlmStreamDelta, LlmToolCall};
+use crate::adapters::llm::{
+    LlmGateway, LlmImage, LlmMessage, LlmRequest, LlmRole, LlmStreamDelta, LlmToolCall, LlmUsage,
+    estimate_llm_usage,
+};
 use crate::adapters::security::SandboxVault;
 use crate::config::AppConfig;
 use crate::contracts::{
     ApprovalMode, Assignment, AssignmentStatus, Authority, BotProfile, ImageAttachment,
     MessageRecord, MessageRole, PendingRequest, ProviderRecord, QuestionOption, RequestKind,
-    RoutineRecord, Thread, ThreadKind, ToolRisk, ToolSpec, TurnEvidence,
+    RoutineRecord, Thread, ThreadKind, ToolRisk, ToolSpec, TurnEvidence, UsageSource,
 };
 use crate::integrations::{composio, mcp_client};
 use crate::orchestrator::broker::ApprovalBroker;
@@ -24,6 +27,7 @@ use crate::orchestrator::router::{
     RouteDecision, route_direct_message, route_room_message_with_context,
 };
 use crate::orchestrator::undo::UndoManager;
+use crate::orchestrator::usage::{BudgetDecision, RecordUsageInput, UsageTracker};
 use crate::storage::{Storage, core_repo, messages_repo};
 use crate::tools::{
     BotCoordinator, CoordinateBotOutcome, CoordinateRequest, CoordinateResult, RoutineService,
@@ -87,6 +91,7 @@ pub struct RuntimeEngine {
     undo: Arc<UndoManager>,
     bus: Arc<EventBus>,
     pressure: Arc<PressureMonitor>,
+    usage: Arc<UsageTracker>,
     slots: Arc<Semaphore>,
     active_threads: DashMap<String, Arc<ActiveThreadHandle>>,
     routines: std::sync::OnceLock<Arc<dyn RoutineService>>,
@@ -105,6 +110,7 @@ impl RuntimeEngine {
         undo: Arc<UndoManager>,
         bus: Arc<EventBus>,
         pressure: Arc<PressureMonitor>,
+        usage: Arc<UsageTracker>,
     ) -> Arc<Self> {
         Arc::new(Self {
             cfg,
@@ -117,6 +123,7 @@ impl RuntimeEngine {
             undo,
             bus,
             pressure,
+            usage,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
             active_threads: DashMap::new(),
             routines: std::sync::OnceLock::new(),
@@ -957,6 +964,8 @@ impl RuntimeEngine {
                 true,
                 Some(envelope.to_string()),
                 false,
+                UsageSource::Routine,
+                Some(routine.id.clone()),
             )
             .await;
 
@@ -1042,6 +1051,12 @@ impl RuntimeEngine {
             true
         };
 
+        let channel_usage_source = if channel_source.eq_ignore_ascii_case("telegram") {
+            UsageSource::Telegram
+        } else {
+            UsageSource::Chat
+        };
+
         let outcome = self
             .execute_bot_turn_inner(
                 thread.clone(),
@@ -1053,6 +1068,8 @@ impl RuntimeEngine {
                 true,
                 None,
                 false,
+                channel_usage_source,
+                None,
             )
             .await;
 
@@ -1082,6 +1099,8 @@ impl RuntimeEngine {
                 true,
                 None,
                 false,
+                UsageSource::Chat,
+                None,
             )
             .await;
     }
@@ -1098,6 +1117,8 @@ impl RuntimeEngine {
         acquire_slot: bool,
         delegation_envelope: Option<String>,
         suppress_chat_output: bool,
+        usage_source: UsageSource,
+        routine_id: Option<String>,
     ) -> BotTurnOutcome {
         let Ok(Some(bot)) = self.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) else {
             return BotTurnOutcome {
@@ -1278,6 +1299,12 @@ impl RuntimeEngine {
         let mut last_error_text = String::new();
         let mut final_assistant_text = String::new();
         let mut final_reasoning_text = String::new();
+        let mut turn_input_tokens = 0u64;
+        let mut turn_output_tokens = 0u64;
+        let mut turn_cached_tokens = 0u64;
+        let mut turn_total_tokens = 0u64;
+        let mut turn_cost_usd = 0.0f64;
+        let mut turn_usage_estimated = false;
         let assistant_msg_id = Uuid::now_v7().to_string();
 
         for step in 0..MAX_STEPS {
@@ -1297,6 +1324,25 @@ impl RuntimeEngine {
                     status: AssignmentStatus::Cancelled,
                     reply_text: final_assistant_text,
                     error: Some("本轮已被中断取消".into()),
+                };
+            }
+
+            if let BudgetDecision::Block { reason, .. } =
+                self.usage
+                    .check_budget_before_call(usage_source, &bot.id, turn_total_tokens)
+            {
+                self.finish_with_error(
+                    &thread,
+                    &bot,
+                    &mut assignment,
+                    &reason,
+                    suppress_chat_output,
+                );
+                return BotTurnOutcome {
+                    assignment_id: assignment.id,
+                    status: AssignmentStatus::Failed,
+                    reply_text: final_assistant_text,
+                    error: Some(reason),
                 };
             }
 
@@ -1334,6 +1380,7 @@ impl RuntimeEngine {
                 max_tokens: 4096,
                 thinking_level: effective_thinking,
             };
+            let req_for_usage = req.clone();
 
             let (tx, mut rx) = mpsc::channel::<LlmStreamDelta>(64);
             let gateway = Arc::clone(&self.llm);
@@ -1342,6 +1389,7 @@ impl RuntimeEngine {
             let mut step_text = String::new();
             let mut step_reasoning = String::new();
             let mut step_calls: Vec<LlmToolCall> = Vec::new();
+            let mut step_usage: Option<LlmUsage> = None;
 
             while let Some(delta) = rx.recv().await {
                 if active.cancelled.load(Ordering::Acquire) {
@@ -1375,6 +1423,9 @@ impl RuntimeEngine {
                     }
                     LlmStreamDelta::ToolCall(tc) => {
                         step_calls.push(tc);
+                    }
+                    LlmStreamDelta::Usage(u) => {
+                        step_usage = Some(u);
                     }
                     LlmStreamDelta::Done { .. } => {}
                 }
@@ -1425,6 +1476,29 @@ impl RuntimeEngine {
                         reply_text: final_assistant_text,
                         error: Some(err_str),
                     };
+                }
+            }
+
+            let resolved_usage = step_usage.unwrap_or_else(|| {
+                estimate_llm_usage(&req_for_usage, &step_text, &step_reasoning, &step_calls)
+            });
+            if let Ok(recorded) = self.usage.record_usage(RecordUsageInput {
+                source: usage_source,
+                bot_id: bot.id.clone(),
+                thread_id: Some(thread.id.clone()),
+                assignment_id: Some(assignment.id.clone()),
+                routine_id: routine_id.clone(),
+                provider: provider.clone(),
+                model: model.clone(),
+                usage: resolved_usage,
+            }) {
+                turn_input_tokens = turn_input_tokens.saturating_add(recorded.input_tokens);
+                turn_output_tokens = turn_output_tokens.saturating_add(recorded.output_tokens);
+                turn_cached_tokens = turn_cached_tokens.saturating_add(recorded.cached_input_tokens);
+                turn_total_tokens = turn_total_tokens.saturating_add(recorded.total_tokens);
+                turn_cost_usd += recorded.cost_usd;
+                if recorded.estimated {
+                    turn_usage_estimated = true;
                 }
             }
 
@@ -1598,6 +1672,14 @@ impl RuntimeEngine {
                     "model": model,
                     "steps": assignment.evidence.steps,
                     "tool_calls": assignment.evidence.tool_calls,
+                    "usage": {
+                        "input_tokens": turn_input_tokens,
+                        "output_tokens": turn_output_tokens,
+                        "cached_input_tokens": turn_cached_tokens,
+                        "total_tokens": turn_total_tokens,
+                        "cost_usd": turn_cost_usd,
+                        "estimated": turn_usage_estimated,
+                    },
                 }),
                 pending_req_id: None,
                 created_at: Utc::now(),
@@ -1844,6 +1926,8 @@ impl RuntimeEngine {
                             true,
                             Some(env),
                             false,
+                            UsageSource::Delegation,
+                            None,
                         )
                         .await;
                 });
@@ -1887,6 +1971,8 @@ impl RuntimeEngine {
                         false,
                         Some(env),
                         true,
+                        UsageSource::Delegation,
+                        None,
                     )
                     .await;
                 (target_id, target_name, outcome)

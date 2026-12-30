@@ -323,6 +323,7 @@ export interface BootstrapData {
   tools: ToolSpec[];
   update_status?: UpdateStatus | null;
   telegram_channel?: TelegramChannelView | null;
+  usage_status?: UsageBudgetStatus | null;
   latest_seq: number;
 }
 
@@ -614,4 +615,139 @@ export interface TelegramChannelView {
   last_error?: string | null;
   last_message_at?: string | null;
   updated_at: string;
+}
+
+export type UsageSource = 'chat' | 'telegram' | 'routine' | 'delegation' | 'quick_tags';
+
+export interface LlmUsageEvent {
+  id: string;
+  source: UsageSource;
+  bot_id: string;
+  thread_id?: string | null;
+  assignment_id?: string | null;
+  routine_id?: string | null;
+  provider_id: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  cache_creation_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  estimated: boolean;
+  created_at: string;
+}
+
+export interface ModelPriceOverride {
+  model_pattern: string;
+  input_per_million: number;
+  output_per_million: number;
+  cached_input_per_million?: number | null;
+}
+
+export interface UsageBudgetConfig {
+  enabled: boolean;
+  usd_to_cny_rate: number;
+  daily_cost_limit_usd?: number | null;
+  monthly_cost_limit_usd?: number | null;
+  daily_token_limit?: number | null;
+  routine_daily_cost_limit_usd?: number | null;
+  routine_daily_call_limit?: number | null;
+  per_turn_max_tokens?: number | null;
+  warn_ratio: number;
+  pause_background_on_warn: boolean;
+  price_overrides: ModelPriceOverride[];
+}
+
+export interface UsageWindowStats {
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  cache_creation_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  calls: number;
+  estimated_calls: number;
+}
+
+export interface UsageDailyPoint {
+  date: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  calls: number;
+}
+
+export interface UsageBotBreakdown {
+  bot_id: string;
+  bot_name: string;
+  bot_emoji: string;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  calls: number;
+}
+
+export interface UsageModelBreakdown {
+  provider_id: string;
+  provider_name: string;
+  model: string;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  cost_usd: number;
+  calls: number;
+  priced: boolean;
+}
+
+export interface UsageSourceBreakdown {
+  source: UsageSource;
+  label: string;
+  total_tokens: number;
+  cost_usd: number;
+  calls: number;
+}
+
+export interface BudgetLimitItem {
+  rule: string;
+  label: string;
+  current: number;
+  limit: number;
+  ratio: number;
+  unit: 'usd' | 'tokens' | 'calls' | string;
+  status: 'ok' | 'warning' | 'blocked' | string;
+}
+
+export interface UsageBudgetStatus {
+  level: 'ok' | 'warning' | 'blocked' | string;
+  enabled: boolean;
+  message?: string | null;
+  today_cost_usd: number;
+  today_tokens: number;
+  today_calls: number;
+  month_cost_usd: number;
+  month_tokens: number;
+  routine_today_cost_usd: number;
+  routine_today_calls: number;
+  usd_to_cny_rate: number;
+  limits: BudgetLimitItem[];
+}
+
+export interface UsageSummary {
+  days: number;
+  today: UsageWindowStats;
+  this_month: UsageWindowStats;
+  period: UsageWindowStats;
+  routine_today: UsageWindowStats;
+  daily_series: UsageDailyPoint[];
+  by_bot: UsageBotBreakdown[];
+  by_model: UsageModelBreakdown[];
+  by_source: UsageSourceBreakdown[];
+  recent_events: LlmUsageEvent[];
+  budget: UsageBudgetConfig;
+  status: UsageBudgetStatus;
 }

@@ -63,11 +63,44 @@ pub struct LlmRequest {
     pub thinking_level: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+impl LlmUsage {
+    pub fn normalized(mut self) -> Self {
+        if self.total_tokens == 0 {
+            self.total_tokens = self
+                .input_tokens
+                .saturating_add(self.output_tokens)
+                .saturating_add(self.cache_creation_tokens);
+        }
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0 && self.total_tokens == 0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum LlmStreamDelta {
     Text(String),
     Reasoning(String),
     ToolCall(LlmToolCall),
+    Usage(LlmUsage),
     Done { finish_reason: String },
 }
 
@@ -180,6 +213,7 @@ impl HttpLlmGateway {
             "model": req.model,
             "messages": messages,
             "stream": true,
+            "stream_options": { "include_usage": true },
             "max_tokens": req.max_tokens,
         });
 
@@ -218,7 +252,25 @@ impl HttpLlmGateway {
             builder = builder.bearer_auth(key);
         }
 
-        let resp = builder.send().await.context("send OpenAI-compat chat request")?;
+        let mut resp = builder.send().await.context("send OpenAI-compat chat request")?;
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+            let err_text = resp.text().await.unwrap_or_default();
+            if err_text.to_ascii_lowercase().contains("stream_options") {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("stream_options");
+                }
+                let mut retry_builder = self.client.post(&url).json(&body);
+                if let Some(key) = req.api_key.as_deref().filter(|k| !k.is_empty()) {
+                    retry_builder = retry_builder.bearer_auth(key);
+                }
+                resp = retry_builder
+                    .send()
+                    .await
+                    .context("retry OpenAI-compat chat request without stream_options")?;
+            } else {
+                bail!("模型接口返回 HTTP 400 Bad Request: {}", truncate_err(&err_text));
+            }
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             let err_text = resp.text().await.unwrap_or_default();
@@ -235,6 +287,9 @@ impl HttpLlmGateway {
         // Fallback if upstream ignored stream=true and returned plain JSON
         if content_type.contains("application/json") {
             let val: Value = resp.json().await.context("parse non-stream OpenAI JSON")?;
+            if let Some(usage) = parse_openai_usage(&val) {
+                let _ = tx.send(LlmStreamDelta::Usage(usage)).await;
+            }
             if let Some(choice) = val.pointer("/choices/0") {
                 if let Some(reasoning) = choice
                     .pointer("/message/reasoning_content")
@@ -270,6 +325,7 @@ impl HttpLlmGateway {
         let mut buf = String::new();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut finish_reason = "stop".to_string();
+        let mut observed_usage: Option<LlmUsage> = None;
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.context("read OpenAI SSE chunk")?;
@@ -292,6 +348,9 @@ impl HttpLlmGateway {
                 let Ok(val) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
+                if let Some(u) = parse_openai_usage(&val) {
+                    observed_usage = Some(u);
+                }
                 let Some(choice) = val.pointer("/choices/0") else {
                     continue;
                 };
@@ -340,6 +399,10 @@ impl HttpLlmGateway {
                 let arguments: Value = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
                 let _ = tx.send(LlmStreamDelta::ToolCall(LlmToolCall { id, name, arguments })).await;
             }
+        }
+
+        if let Some(u) = observed_usage {
+            let _ = tx.send(LlmStreamDelta::Usage(u)).await;
         }
 
         let _ = tx.send(LlmStreamDelta::Done { finish_reason }).await;
@@ -494,6 +557,8 @@ impl HttpLlmGateway {
         let mut buf = String::new();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut finish_reason = "end_turn".to_string();
+        let mut anthropic_usage = LlmUsage::default();
+        let mut saw_usage = false;
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.context("read Anthropic SSE chunk")?;
@@ -512,6 +577,13 @@ impl HttpLlmGateway {
                 };
                 let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match ev_type {
+                    "message_start" => {
+                        if let Some(u) = val.pointer("/message/usage") {
+                            if merge_anthropic_usage(&mut anthropic_usage, u) {
+                                saw_usage = true;
+                            }
+                        }
+                    }
                     "content_block_start" => {
                         let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                         if val.pointer("/content_block/type").and_then(|v| v.as_str()) == Some("tool_use") {
@@ -548,6 +620,11 @@ impl HttpLlmGateway {
                         if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
                             finish_reason = sr.to_string();
                         }
+                        if let Some(u) = val.get("usage") {
+                            if merge_anthropic_usage(&mut anthropic_usage, u) {
+                                saw_usage = true;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -559,6 +636,12 @@ impl HttpLlmGateway {
                 let arguments: Value = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
                 let _ = tx.send(LlmStreamDelta::ToolCall(LlmToolCall { id, name, arguments })).await;
             }
+        }
+
+        if saw_usage {
+            let _ = tx
+                .send(LlmStreamDelta::Usage(anthropic_usage.normalized()))
+                .await;
         }
 
         let _ = tx.send(LlmStreamDelta::Done { finish_reason }).await;
@@ -710,5 +793,210 @@ fn truncate_err(s: &str) -> String {
     } else {
         let sub: String = trimmed.chars().take(240).collect();
         format!("{sub}…")
+    }
+}
+
+/// Parses OpenAI-compatible (OpenAI / DeepSeek / OpenRouter / Gemini-compat / vLLM) `usage` blocks.
+pub fn parse_openai_usage(val: &Value) -> Option<LlmUsage> {
+    let u = val.get("usage").and_then(|v| v.as_object())?;
+    let input = u
+        .get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = u
+        .get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total = u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cached = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()))
+        .or_else(|| u.get("cache_read_input_tokens").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let cache_creation = u
+        .get("cache_creation_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    let parsed = LlmUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cached_input_tokens: cached.min(input),
+        cache_creation_tokens: cache_creation,
+        total_tokens: total,
+        estimated: false,
+    }
+    .normalized();
+
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+/// Merges Anthropic `message_start.message.usage` and `message_delta.usage` fields.
+pub fn merge_anthropic_usage(acc: &mut LlmUsage, u: &Value) -> bool {
+    let Some(obj) = u.as_object() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(v) = obj.get("input_tokens").and_then(|v| v.as_u64()) {
+        // Anthropic reports non-cached input in `input_tokens`; total input includes cache reads
+        acc.input_tokens = v;
+        changed = true;
+    }
+    if let Some(v) = obj.get("cache_read_input_tokens").and_then(|v| v.as_u64()) {
+        acc.cached_input_tokens = v;
+        changed = true;
+    }
+    if let Some(v) = obj.get("cache_creation_input_tokens").and_then(|v| v.as_u64()) {
+        acc.cache_creation_tokens = v;
+        changed = true;
+    }
+    if let Some(v) = obj.get("output_tokens").and_then(|v| v.as_u64()) {
+        acc.output_tokens = acc.output_tokens.max(v);
+        changed = true;
+    }
+    if changed {
+        // In Anthropic API, total billable input = input_tokens + cache_read_input_tokens + cache_creation_input_tokens
+        let total_input = acc
+            .input_tokens
+            .saturating_add(acc.cached_input_tokens)
+            .saturating_add(acc.cache_creation_tokens);
+        acc.total_tokens = total_input.saturating_add(acc.output_tokens);
+        acc.estimated = false;
+    }
+    changed
+}
+
+/// Conservative local token estimator when an upstream endpoint omits `usage` metadata.
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut non_ascii = 0u64;
+    let mut ascii = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    // ~1 token per 4 ASCII chars; ~0.7 tokens per CJK char (conservative upper-ish bound)
+    let est = ascii.div_ceil(4) + (non_ascii * 7).div_ceil(10);
+    est.max(1)
+}
+
+pub fn estimate_llm_usage(
+    req: &LlmRequest,
+    output_text: &str,
+    output_reasoning: &str,
+    tool_calls: &[LlmToolCall],
+) -> LlmUsage {
+    let mut input_tokens = estimate_text_tokens(&req.system_stable)
+        .saturating_add(estimate_text_tokens(&req.system_volatile));
+    for m in &req.messages {
+        input_tokens = input_tokens
+            .saturating_add(4)
+            .saturating_add(estimate_text_tokens(&m.content));
+        // Rough vision token budget per attached image
+        input_tokens = input_tokens.saturating_add((m.images.len() as u64) * 768);
+        for tc in &m.tool_calls {
+            input_tokens = input_tokens
+                .saturating_add(estimate_text_tokens(&tc.name))
+                .saturating_add(estimate_text_tokens(&tc.arguments.to_string()));
+        }
+    }
+    for t in &req.tools {
+        input_tokens = input_tokens
+            .saturating_add(estimate_text_tokens(&t.name))
+            .saturating_add(estimate_text_tokens(&t.description))
+            .saturating_add(estimate_text_tokens(&t.parameters.to_string()));
+    }
+
+    let mut output_tokens = estimate_text_tokens(output_text)
+        .saturating_add(estimate_text_tokens(output_reasoning));
+    for tc in tool_calls {
+        output_tokens = output_tokens
+            .saturating_add(estimate_text_tokens(&tc.name))
+            .saturating_add(estimate_text_tokens(&tc.arguments.to_string()));
+    }
+
+    LlmUsage {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: input_tokens.saturating_add(output_tokens),
+        estimated: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_openai_stream_final_usage_with_cached_tokens() {
+        let chunk = json!({
+            "id": "chatcmpl-123",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 350,
+                "total_tokens": 1550,
+                "prompt_tokens_details": { "cached_tokens": 800 }
+            }
+        });
+        let u = parse_openai_usage(&chunk).expect("should parse usage");
+        assert_eq!(u.input_tokens, 1200);
+        assert_eq!(u.output_tokens, 350);
+        assert_eq!(u.cached_input_tokens, 800);
+        assert_eq!(u.total_tokens, 1550);
+        assert!(!u.estimated);
+    }
+
+    #[test]
+    fn parses_deepseek_cache_hit_tokens() {
+        let chunk = json!({
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 200,
+                "prompt_cache_hit_tokens": 600
+            }
+        });
+        let u = parse_openai_usage(&chunk).expect("should parse deepseek usage");
+        assert_eq!(u.cached_input_tokens, 600);
+        assert_eq!(u.total_tokens, 1200);
+    }
+
+    #[test]
+    fn merges_anthropic_start_and_delta_usage() {
+        let mut acc = LlmUsage::default();
+        assert!(merge_anthropic_usage(
+            &mut acc,
+            &json!({
+                "input_tokens": 300,
+                "cache_read_input_tokens": 1500,
+                "cache_creation_input_tokens": 200,
+                "output_tokens": 12
+            })
+        ));
+        assert!(merge_anthropic_usage(
+            &mut acc,
+            &json!({ "output_tokens": 410 })
+        ));
+        assert_eq!(acc.input_tokens, 300);
+        assert_eq!(acc.cached_input_tokens, 1500);
+        assert_eq!(acc.cache_creation_tokens, 200);
+        assert_eq!(acc.output_tokens, 410);
+        assert_eq!(acc.total_tokens, 2410);
+        assert!(!acc.estimated);
     }
 }

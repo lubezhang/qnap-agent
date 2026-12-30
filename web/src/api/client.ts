@@ -26,6 +26,9 @@ import type {
   UndoEntry,
   UpdateConfigInput,
   UpdateStatus,
+  UsageBudgetConfig,
+  UsageBudgetStatus,
+  UsageSummary,
 } from '../types';
 
 export class ApiError extends Error {
@@ -712,4 +715,19 @@ export const api = {
     }),
   disconnectTelegramChannel: () =>
     request<TelegramChannelView>('/api/messaging/telegram', { method: 'DELETE' }),
+
+  // Token Usage Statistics & Spend-Guard Budget
+  getUsageSummary: (days = 30) =>
+    request<UsageSummary>(`/api/usage/summary?days=${encodeURIComponent(String(days))}`),
+  getUsageBudget: () =>
+    request<{ budget: UsageBudgetConfig; status: UsageBudgetStatus }>('/api/usage/budget'),
+  putUsageBudget: (budget: UsageBudgetConfig) =>
+    request<{ budget: UsageBudgetConfig; status: UsageBudgetStatus }>('/api/usage/budget', {
+      method: 'PUT',
+      body: JSON.stringify(budget),
+    }),
+  clearUsageHistory: () =>
+    request<{ ok: boolean; deleted: number }>('/api/usage/history', { method: 'DELETE' }),
+  getUsageExportUrl: (days = 30) =>
+    `/api/usage/export.csv?days=${encodeURIComponent(String(days))}`,
 };

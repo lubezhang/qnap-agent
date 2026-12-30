@@ -17,6 +17,7 @@ import type {
   ToolSpec,
   UndoEntry,
   UpdateStatus,
+  UsageBudgetStatus,
 } from '../types';
 
 export const authState = signal<{
@@ -28,6 +29,8 @@ export const authState = signal<{
 export const appVersion = signal<string>('0.1.0');
 export const updateStatus = signal<UpdateStatus | null>(null);
 export const telegramChannel = signal<TelegramChannelView | null>(null);
+export const usageStatus = signal<UsageBudgetStatus | null>(null);
+export const usageRevision = signal<number>(0);
 export const providers = signal<ProviderRecord[]>([]);
 export const bots = signal<BotProfile[]>([]);
 export const rooms = signal<Room[]>([]);
@@ -73,7 +76,7 @@ export const toastMessage = signal<{
 // UI overlays
 export const showSettings = signal<boolean>(false);
 export const settingsTab = signal<
-  'providers' | 'messaging' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit'
+  'providers' | 'usage' | 'messaging' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit'
 >('providers');
 export const showAppCenter = signal<boolean>(false);
 export const appCenterTab = signal<'all' | 'templates' | 'mcp' | 'composio'>('all');
@@ -146,7 +149,15 @@ let lastEventSeq = 0;
 let restartWatchTimer: number | null = null;
 
 export function openSettings(
-  tab: 'providers' | 'messaging' | 'roots' | 'nas' | 'update' | 'appearance' | 'audit' = 'providers',
+  tab:
+    | 'providers'
+    | 'usage'
+    | 'messaging'
+    | 'roots'
+    | 'nas'
+    | 'update'
+    | 'appearance'
+    | 'audit' = 'providers',
 ) {
   settingsTab.value = tab;
   showSettings.value = true;
@@ -338,6 +349,7 @@ export async function loadBootstrap() {
   if (data.version) appVersion.value = data.version;
   if (data.update_status !== undefined) updateStatus.value = data.update_status ?? null;
   if (data.telegram_channel !== undefined) telegramChannel.value = data.telegram_channel ?? null;
+  if (data.usage_status !== undefined) usageStatus.value = data.usage_status ?? null;
   providers.value = data.providers;
   bots.value = data.bots;
   rooms.value = data.rooms;
@@ -466,6 +478,9 @@ export function connectSse() {
     'routine.run.updated',
     'quick_tags.updated',
     'telegram.status',
+    'usage.updated',
+    'usage.budget_updated',
+    'usage.budget_alert',
     'update.status',
     'resync_required',
   ];
@@ -909,6 +924,27 @@ function reduceRuntimeEvent(type: string, ev: any) {
       if (next && typeof next.status === 'string') {
         telegramChannel.value = next;
       }
+      break;
+    }
+    case 'usage.updated':
+    case 'usage.budget_updated': {
+      if (payload?.status && typeof payload.status.level === 'string') {
+        usageStatus.value = payload.status as UsageBudgetStatus;
+      }
+      usageRevision.value += 1;
+      break;
+    }
+    case 'usage.budget_alert': {
+      if (payload?.status && typeof payload.status.level === 'string') {
+        usageStatus.value = payload.status as UsageBudgetStatus;
+      }
+      usageRevision.value += 1;
+      const msg: string = payload?.message || '已触发用量预算提醒';
+      const isBlocked = payload?.level === 'blocked';
+      showToast(msg, isBlocked ? 'error' : 'warn', {
+        label: '查看预算',
+        onAction: () => openSettings('usage'),
+      });
       break;
     }
     case 'update.status': {

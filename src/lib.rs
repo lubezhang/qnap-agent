@@ -28,6 +28,7 @@ use crate::orchestrator::quick_tags::QuickTagManager;
 use crate::orchestrator::routines::{RoutineManager, WeakRoutineService};
 use crate::orchestrator::runtime::RuntimeEngine;
 use crate::orchestrator::undo::UndoManager;
+use crate::orchestrator::usage::UsageTracker;
 use crate::routes::AppState;
 use crate::storage::{Storage, auth};
 use crate::tools::ToolRegistry;
@@ -72,6 +73,7 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
     );
     let tools = ToolRegistry::with_stage1_tools();
     let pressure = PressureMonitor::new();
+    let usage = UsageTracker::new(Arc::clone(&storage), Arc::clone(&bus));
     let updater = UpdaterService::new(
         cfg.clone(),
         Arc::clone(&storage),
@@ -90,6 +92,7 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
         Arc::clone(&undo),
         Arc::clone(&bus),
         Arc::clone(&pressure),
+        Arc::clone(&usage),
     );
 
     let reconciled = runtime.reconcile_on_startup()?;
@@ -120,6 +123,7 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
         Arc::clone(&memory),
         Arc::clone(&bus),
         Arc::clone(&pressure),
+        Arc::clone(&usage),
     );
     let quick_tags_initialized = quick_tags.reconcile_on_startup()?;
     if quick_tags_initialized > 0 {
@@ -149,6 +153,7 @@ pub fn compose_app(cfg: AppConfig, llm_override: Option<Arc<dyn LlmGateway>>) ->
             undo,
             bus,
             pressure,
+            usage,
             updater,
             runtime,
             routines,

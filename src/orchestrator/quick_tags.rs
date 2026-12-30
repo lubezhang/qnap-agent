@@ -13,15 +13,18 @@
 //! Idle-disk safety: When no Bot has new messages or profile changes, periodic sweeps
 //! stay strictly in-memory without touching SQLite.
 
-use crate::adapters::llm::{LlmGateway, LlmMessage, LlmRequest, LlmRole, LlmStreamDelta};
+use crate::adapters::llm::{
+    LlmGateway, LlmMessage, LlmRequest, LlmRole, LlmStreamDelta, LlmUsage, estimate_llm_usage,
+};
 use crate::adapters::security::SandboxVault;
 use crate::contracts::{
     BotProfile, BotQuickTagsRecord, ComposioAppRecord, McpServerRecord, ProviderRecord, QuickTag,
-    QuickTagSource, ThreadKind,
+    QuickTagSource, ThreadKind, UsageSource,
 };
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::{MemoryLayers, sha256_hex};
 use crate::orchestrator::pressure::PressureMonitor;
+use crate::orchestrator::usage::{BudgetDecision, RecordUsageInput, UsageTracker};
 use crate::storage::messages_repo::UserPromptSample;
 use crate::storage::{Storage, core_repo, messages_repo};
 use anyhow::{Result, anyhow};
@@ -140,6 +143,7 @@ pub struct QuickTagManager {
     memory: Arc<MemoryLayers>,
     bus: Arc<EventBus>,
     pressure: Arc<PressureMonitor>,
+    usage: Arc<UsageTracker>,
     activity: DashMap<String, BotActivityState>,
     wake: Notify,
     refresh_lock: Mutex<()>,
@@ -153,6 +157,7 @@ impl QuickTagManager {
         memory: Arc<MemoryLayers>,
         bus: Arc<EventBus>,
         pressure: Arc<PressureMonitor>,
+        usage: Arc<UsageTracker>,
     ) -> Arc<Self> {
         Arc::new(Self {
             storage,
@@ -161,6 +166,7 @@ impl QuickTagManager {
             memory,
             bus,
             pressure,
+            usage,
             activity: DashMap::new(),
             wake: Notify::new(),
             refresh_lock: Mutex::new(()),
@@ -636,6 +642,16 @@ impl QuickTagManager {
             }
         }
 
+        if matches!(
+            self.usage
+                .check_budget_before_call(UsageSource::QuickTags, &snapshot.bot.id, 0),
+            BudgetDecision::Block { .. }
+        ) {
+            return Ok(None);
+        }
+
+        let provider_for_usage = provider.clone();
+        let model_for_usage = model.clone();
         let req = LlmRequest {
             provider,
             api_key,
@@ -654,18 +670,25 @@ impl QuickTagManager {
             max_tokens: 450,
             thinking_level: Some("off".to_string()),
         };
+        let req_for_usage = req.clone();
 
         let (tx, mut rx) = mpsc::channel::<LlmStreamDelta>(32);
         let llm = Arc::clone(&self.llm);
         let stream_task = tokio::spawn(async move { llm.stream_chat(req, tx).await });
 
         let mut raw_text = String::new();
+        let mut observed_usage: Option<LlmUsage> = None;
         while let Some(delta) = rx.recv().await {
-            if let LlmStreamDelta::Text(chunk) = delta {
-                raw_text.push_str(&chunk);
-                if raw_text.len() > 8192 {
-                    break;
+            match delta {
+                LlmStreamDelta::Text(chunk) => {
+                    if raw_text.len() <= 8192 {
+                        raw_text.push_str(&chunk);
+                    }
                 }
+                LlmStreamDelta::Usage(u) => {
+                    observed_usage = Some(u);
+                }
+                _ => {}
             }
         }
         let stream_res = stream_task.await;
@@ -680,6 +703,19 @@ impl QuickTagManager {
                 return Ok(None);
             }
         }
+
+        let resolved_usage = observed_usage
+            .unwrap_or_else(|| estimate_llm_usage(&req_for_usage, &raw_text, "", &[]));
+        let _ = self.usage.record_usage(RecordUsageInput {
+            source: UsageSource::QuickTags,
+            bot_id: snapshot.bot.id.clone(),
+            thread_id: None,
+            assignment_id: None,
+            routine_id: None,
+            provider: provider_for_usage,
+            model: model_for_usage,
+            usage: resolved_usage,
+        });
 
         Ok(parse_llm_quick_tags(&raw_text))
     }

@@ -12,6 +12,7 @@ use crate::orchestrator::quick_tags::QuickTagManager;
 use crate::orchestrator::routines::RoutineManager;
 use crate::orchestrator::runtime::RuntimeEngine;
 use crate::orchestrator::undo::UndoManager;
+use crate::orchestrator::usage::UsageTracker;
 use crate::storage::{Storage, auth};
 use crate::tools::ToolRegistry;
 use crate::updater::UpdaterService;
@@ -41,6 +42,7 @@ pub struct AppState {
     pub undo: Arc<UndoManager>,
     pub bus: Arc<EventBus>,
     pub pressure: Arc<PressureMonitor>,
+    pub usage: Arc<UsageTracker>,
     pub updater: Arc<UpdaterService>,
     pub runtime: Arc<RuntimeEngine>,
     pub routines: Arc<RoutineManager>,
@@ -225,6 +227,14 @@ pub fn build_router(state: AppState) -> Router {
             "/api/messaging/telegram/test",
             post(handlers::test_telegram_channel),
         )
+        // Token Usage Statistics & Spend-Guard Budget
+        .route("/api/usage/summary", get(handlers::get_usage_summary))
+        .route(
+            "/api/usage/budget",
+            get(handlers::get_usage_budget).put(handlers::put_usage_budget),
+        )
+        .route("/api/usage/export.csv", get(handlers::export_usage_csv))
+        .route("/api/usage/history", delete(handlers::clear_usage_history))
         // Auto-Updater & Manual QPKG Upload
         .route("/api/update/status", get(handlers::get_update_status))
         .route("/api/update/config", put(handlers::put_update_config))

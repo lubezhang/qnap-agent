@@ -1,10 +1,11 @@
 use crate::contracts::{
     ApprovalMode, Assignment, AssignmentStatus, AuditEntry, BotGroup, BotProfile,
-    BotQuickTagsRecord, ComposioAppRecord, ComposioConfigRecord, McpServerRecord, McpToolInfo,
-    MediaHubConfigRecord, MemoryGrant, ProviderKind, ProviderRecord, PtSitesConfigRecord, QuickTag,
-    Room, RoutineDeliveryMode, RoutineOverlapPolicy, RoutineRecord, RoutineRunRecord,
-    RoutineRunStatus, RoutineSchedule, RoutingMode, TelegramChannelConfig, Thread, ThreadKind,
-    TransmissionConfigRecord, TurnEvidence, UndoAction, UndoEntry,
+    BotQuickTagsRecord, ComposioAppRecord, ComposioConfigRecord, LlmUsageEvent, McpServerRecord,
+    McpToolInfo, MediaHubConfigRecord, MemoryGrant, ProviderKind, ProviderRecord,
+    PtSitesConfigRecord, QuickTag, Room, RoutineDeliveryMode, RoutineOverlapPolicy, RoutineRecord,
+    RoutineRunRecord, RoutineRunStatus, RoutineSchedule, RoutingMode, TelegramChannelConfig,
+    Thread, ThreadKind, TransmissionConfigRecord, TurnEvidence, UndoAction, UndoEntry,
+    UsageBudgetConfig, UsageSource, UsageWindowStats,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -1501,4 +1502,169 @@ pub fn get_telegram_channel_config(conn: &Connection) -> Result<TelegramChannelC
 
 pub fn set_telegram_channel_config(conn: &Connection, cfg: &TelegramChannelConfig) -> Result<()> {
     set_setting(conn, "telegram_channel", &serde_json::to_value(cfg)?)
+}
+
+// --- Token Usage Ledger & Spend-Guard Budget ---
+
+pub fn get_usage_budget_config(conn: &Connection) -> Result<UsageBudgetConfig> {
+    match get_setting(conn, "usage_budget_config")? {
+        Some(v) => Ok(serde_json::from_value(v).unwrap_or_default()),
+        None => Ok(UsageBudgetConfig::default()),
+    }
+}
+
+pub fn set_usage_budget_config(conn: &Connection, cfg: &UsageBudgetConfig) -> Result<()> {
+    set_setting(conn, "usage_budget_config", &serde_json::to_value(cfg)?)
+}
+
+pub fn insert_llm_usage_event(conn: &Connection, ev: &LlmUsageEvent) -> Result<()> {
+    conn.execute(
+        "INSERT INTO llm_usage_events (
+            id, source, bot_id, thread_id, assignment_id, routine_id,
+            provider_id, model, input_tokens, output_tokens,
+            cached_input_tokens, cache_creation_tokens, total_tokens,
+            cost_usd, estimated, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            ev.id,
+            ev.source.as_str(),
+            ev.bot_id,
+            ev.thread_id,
+            ev.assignment_id,
+            ev.routine_id,
+            ev.provider_id,
+            ev.model,
+            ev.input_tokens as i64,
+            ev.output_tokens as i64,
+            ev.cached_input_tokens as i64,
+            ev.cache_creation_tokens as i64,
+            ev.total_tokens as i64,
+            ev.cost_usd,
+            if ev.estimated { 1 } else { 0 },
+            ev.created_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn map_usage_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LlmUsageEvent> {
+    let source_s: String = r.get(1)?;
+    let created_s: String = r.get(15)?;
+    Ok(LlmUsageEvent {
+        id: r.get(0)?,
+        source: UsageSource::from_str_lossy(&source_s),
+        bot_id: r.get(2)?,
+        thread_id: r.get(3)?,
+        assignment_id: r.get(4)?,
+        routine_id: r.get(5)?,
+        provider_id: r.get(6)?,
+        model: r.get(7)?,
+        input_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+        output_tokens: r.get::<_, i64>(9)?.max(0) as u64,
+        cached_input_tokens: r.get::<_, i64>(10)?.max(0) as u64,
+        cache_creation_tokens: r.get::<_, i64>(11)?.max(0) as u64,
+        total_tokens: r.get::<_, i64>(12)?.max(0) as u64,
+        cost_usd: r.get::<_, f64>(13)?.max(0.0),
+        estimated: r.get::<_, i64>(14)? != 0,
+        created_at: parse_dt(&created_s),
+    })
+}
+
+pub fn list_llm_usage_events_since(
+    conn: &Connection,
+    since_rfc3339: &str,
+    limit: usize,
+) -> Result<Vec<LlmUsageEvent>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, source, bot_id, thread_id, assignment_id, routine_id,
+                provider_id, model, input_tokens, output_tokens,
+                cached_input_tokens, cache_creation_tokens, total_tokens,
+                cost_usd, estimated, created_at
+         FROM llm_usage_events
+         WHERE created_at >= ?1
+         ORDER BY created_at DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![since_rfc3339, limit as i64], map_usage_event_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn sum_usage_since(
+    conn: &Connection,
+    since_rfc3339: &str,
+    source_filter: Option<UsageSource>,
+) -> Result<UsageWindowStats> {
+    let row = if let Some(src) = source_filter {
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cached_input_tokens), 0),
+                COALESCE(SUM(cache_creation_tokens), 0),
+                COALESCE(SUM(total_tokens), 0),
+                COALESCE(SUM(cost_usd), 0.0),
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN estimated != 0 THEN 1 ELSE 0 END), 0)
+             FROM llm_usage_events
+             WHERE created_at >= ?1 AND source = ?2",
+            params![since_rfc3339, src.as_str()],
+            |r| {
+                Ok(UsageWindowStats {
+                    input_tokens: r.get::<_, i64>(0)?.max(0) as u64,
+                    output_tokens: r.get::<_, i64>(1)?.max(0) as u64,
+                    cached_input_tokens: r.get::<_, i64>(2)?.max(0) as u64,
+                    cache_creation_tokens: r.get::<_, i64>(3)?.max(0) as u64,
+                    total_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                    cost_usd: r.get::<_, f64>(5)?.max(0.0),
+                    calls: r.get::<_, i64>(6)?.max(0) as u64,
+                    estimated_calls: r.get::<_, i64>(7)?.max(0) as u64,
+                })
+            },
+        )?
+    } else {
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cached_input_tokens), 0),
+                COALESCE(SUM(cache_creation_tokens), 0),
+                COALESCE(SUM(total_tokens), 0),
+                COALESCE(SUM(cost_usd), 0.0),
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN estimated != 0 THEN 1 ELSE 0 END), 0)
+             FROM llm_usage_events
+             WHERE created_at >= ?1",
+            params![since_rfc3339],
+            |r| {
+                Ok(UsageWindowStats {
+                    input_tokens: r.get::<_, i64>(0)?.max(0) as u64,
+                    output_tokens: r.get::<_, i64>(1)?.max(0) as u64,
+                    cached_input_tokens: r.get::<_, i64>(2)?.max(0) as u64,
+                    cache_creation_tokens: r.get::<_, i64>(3)?.max(0) as u64,
+                    total_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                    cost_usd: r.get::<_, f64>(5)?.max(0.0),
+                    calls: r.get::<_, i64>(6)?.max(0) as u64,
+                    estimated_calls: r.get::<_, i64>(7)?.max(0) as u64,
+                })
+            },
+        )?
+    };
+    Ok(row)
+}
+
+pub fn prune_llm_usage_events_before(conn: &Connection, cutoff_rfc3339: &str) -> Result<usize> {
+    let n = conn.execute(
+        "DELETE FROM llm_usage_events WHERE created_at < ?1",
+        params![cutoff_rfc3339],
+    )?;
+    Ok(n)
+}
+
+pub fn clear_llm_usage_events(conn: &Connection) -> Result<usize> {
+    let n = conn.execute("DELETE FROM llm_usage_events", [])?;
+    Ok(n)
 }

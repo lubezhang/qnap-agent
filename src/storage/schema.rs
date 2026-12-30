@@ -481,6 +481,42 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 10 {
+        // Schema v10: Token usage tracking & spend-guard ledger
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS llm_usage_events (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                thread_id TEXT,
+                assignment_id TEXT,
+                routine_id TEXT,
+                provider_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                estimated INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_llm_usage_created
+                ON llm_usage_events(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_llm_usage_source_created
+                ON llm_usage_events(source, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_llm_usage_bot_created
+                ON llm_usage_events(bot_id, created_at DESC);",
+        )
+        .context("apply core.db schema v10")?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
+            params![now],
+        )?;
+    }
+
     seed_defaults(conn)?;
 
     Ok(())
