@@ -2185,7 +2185,7 @@ impl RuntimeEngine {
         };
         let uploads_dir = self.cfg.uploads_dir();
         let mut out = Vec::new();
-        for item in arr.iter().take(6) {
+        for item in arr.iter().take(9) {
             let Ok(att) = serde_json::from_value::<ImageAttachment>(item.clone()) else {
                 continue;
             };

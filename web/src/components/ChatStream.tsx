@@ -51,6 +51,7 @@ import {
 } from '../state/inputHistory';
 import type { ImageAttachment, QuickTag, ThinkingLevel } from '../types';
 import { BotAvatar } from './BotAvatar';
+import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import { ApprovalOrQuestionCard } from './InlineCards';
 import {
   MentionHighlightedText,
@@ -223,6 +224,82 @@ function renderMarkdown(md: string): string {
   });
 }
 
+function extractReasoningHeadline(reasoning: string): string | null {
+  const lines = reasoning
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+
+  let chosen = lines[lines.length - 1];
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (/^(\*\*|__|#{1,6}\s+)/.test(line)) {
+      chosen = line;
+      break;
+    }
+  }
+
+  const cleaned = chosen
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^[-*+]\s+/, '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/__(.+?)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/[*_]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return null;
+  return cleaned.length > 44 ? `${cleaned.slice(0, 44)}…` : cleaned;
+}
+
+function ReasoningDisclosure({
+  reasoning,
+  className = 'mb-2',
+}: {
+  reasoning: string;
+  className?: string;
+}) {
+  const headline = extractReasoningHeadline(reasoning);
+  return (
+    <details class={`om-reasoning-details group/think ${className}`}>
+      <summary
+        class="inline-flex items-center gap-1.5 max-w-full cursor-pointer select-none text-[11.5px] transition opacity-75 hover:opacity-100"
+        style={{ color: 'var(--text-muted)' }}
+      >
+        <svg
+          width="11"
+          height="11"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          class="om-reasoning-chevron shrink-0 transition-transform duration-150"
+        >
+          <path d="m9 18 6-6-6-6" />
+        </svg>
+        <span class="shrink-0">思考过程</span>
+        {headline && (
+          <span
+            class="truncate opacity-70 group-open/think:hidden"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            · {headline}
+          </span>
+        )}
+      </summary>
+      <div
+        class="mt-1.5 ml-1 pl-2.5 border-l-2 max-h-[240px] overflow-y-auto md-body om-reasoning-md"
+        style={{ borderColor: 'var(--border-strong)' }}
+        dangerouslySetInnerHTML={{ __html: renderMarkdown(reasoning) }}
+      />
+    </details>
+  );
+}
+
 function formatTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
@@ -351,10 +428,18 @@ export function ChatStream() {
   const [sending, setSending] = useState(false);
   const [refreshingQuickTags, setRefreshingQuickTags] = useState(false);
   const [pendingImages, setPendingImages] = useState<PendingImageUpload[]>([]);
+  const pendingImagesRef = useRef<PendingImageUpload[]>([]);
+  pendingImagesRef.current = pendingImages;
+  const [lightboxState, setLightboxState] = useState<
+    | { mode: 'pending'; index: number }
+    | { mode: 'message'; images: LightboxImageItem[]; index: number }
+    | null
+  >(null);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [quotedMessage, setQuotedMessage] = useState<{ id: string; content: string } | null>(null);
   const [editingMessage, setEditingMessage] = useState<{ id: string; content: string } | null>(null);
   const [expandedProgressBot, setExpandedProgressBot] = useState<string | null>(null);
+  const [expandedLiveReasoningBot, setExpandedLiveReasoningBot] = useState<string | null>(null);
   const [progressNow, setProgressNow] = useState(() => Date.now());
   const [applyingStarter, setApplyingStarter] = useState<string | null>(null);
   const [appliedStarterLabel, setAppliedStarterLabel] = useState<string | null>(null);
@@ -547,6 +632,7 @@ export function ChatStream() {
     setFindIdx(0);
     setQuotedMessage(null);
     setEditingMessage(null);
+    setExpandedLiveReasoningBot(null);
     setAppliedStarterLabel(null);
     resetInputHistoryNav();
   }, [tid]);
@@ -1194,103 +1280,155 @@ export function ChatStream() {
     }
   }
 
+  const MAX_PENDING_IMAGES = 9;
+
+  function isImageFile(f: File): boolean {
+    if (f.type && f.type.startsWith('image/')) return true;
+    return /\.(png|jpe?g|webp|gif)$/i.test(f.name || '');
+  }
+
   async function handleImageFiles(files: FileList | File[]) {
-    const list = Array.from(files).filter((f) => f.type.startsWith('image/'));
+    const list = Array.from(files).filter(isImageFile);
     if (list.length === 0) return;
 
-    const maxAllowed = 6;
-    const availableSlots = Math.max(0, maxAllowed - pendingImages.length);
+    const currentCount = pendingImagesRef.current.length;
+    const availableSlots = Math.max(0, MAX_PENDING_IMAGES - currentCount);
     if (availableSlots <= 0) {
-      showToast(`单条消息最多附加 ${maxAllowed} 张图片`, 'warn');
+      showToast(`单条消息最多附加 ${MAX_PENDING_IMAGES} 张图片`, 'warn');
       return;
     }
 
+    if (list.length > availableSlots) {
+      showToast(`单条消息最多附加 ${MAX_PENDING_IMAGES} 张图片，已截取前 ${availableSlots} 张`, 'warn');
+    }
+
     const accepted = list.slice(0, availableSlots);
-    for (const file of accepted) {
+    const queued: Array<{ file: File; entry: PendingImageUpload }> = [];
+    for (let i = 0; i < accepted.length; i += 1) {
+      const file = accepted[i];
       if (file.size > 15 * 1024 * 1024) {
         showToast(`图片「${file.name || '剪贴板图片'}」超过 15 MB 上限`, 'warn');
         continue;
       }
-      const localId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const localId = `img-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
       const previewUrl = URL.createObjectURL(file);
-      const filename = file.name || `pasted-${Date.now()}.png`;
-      setPendingImages((prev) => [
-        ...prev,
-        {
+      const ext = file.type?.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+      const filename =
+        file.name && file.name !== 'image.png'
+          ? file.name
+          : `pasted-${Date.now()}-${currentCount + queued.length + 1}.${ext}`;
+      queued.push({
+        file,
+        entry: {
           localId,
           previewUrl,
           filename,
           size: file.size,
           status: 'uploading',
         },
-      ]);
-
-      try {
-        const uploaded = await api.uploadImage(file);
-        setPendingImages((prev) =>
-          prev.map((item) =>
-            item.localId === localId
-              ? {
-                  ...item,
-                  status: 'ready',
-                  size: uploaded.size,
-                  filename: uploaded.filename,
-                  attachment: uploaded,
-                }
-              : item,
-          ),
-        );
-      } catch (err: any) {
-        const msg = err?.message || '上传失败';
-        setPendingImages((prev) =>
-          prev.map((item) =>
-            item.localId === localId
-              ? {
-                  ...item,
-                  status: 'error',
-                  error: msg,
-                }
-              : item,
-          ),
-        );
-        showToast(msg, 'error');
-      }
+      });
     }
+
+    if (queued.length === 0) return;
+
+    // Synchronously reserve slots before parallel upload so rapid consecutive Ctrl+V never drops images
+    const nextPending = [...pendingImagesRef.current, ...queued.map((q) => q.entry)];
+    pendingImagesRef.current = nextPending;
+    setPendingImages(nextPending);
+
+    await Promise.all(
+      queued.map(async ({ file, entry }) => {
+        try {
+          const uploaded = await api.uploadImage(file);
+          setPendingImages((prev) =>
+            prev.map((item) =>
+              item.localId === entry.localId
+                ? {
+                    ...item,
+                    status: 'ready',
+                    size: uploaded.size,
+                    filename: uploaded.filename,
+                    attachment: uploaded,
+                  }
+                : item,
+            ),
+          );
+        } catch (err: any) {
+          const msg = err?.message || '上传失败';
+          setPendingImages((prev) =>
+            prev.map((item) =>
+              item.localId === entry.localId
+                ? {
+                    ...item,
+                    status: 'error',
+                    error: msg,
+                  }
+                : item,
+            ),
+          );
+          showToast(msg, 'error');
+        }
+      }),
+    );
   }
 
   function removePendingImage(localId: string) {
     setPendingImages((prev) => {
       const hit = prev.find((x) => x.localId === localId);
       if (hit) URL.revokeObjectURL(hit.previewUrl);
-      return prev.filter((x) => x.localId !== localId);
+      const next = prev.filter((x) => x.localId !== localId);
+      pendingImagesRef.current = next;
+      return next;
     });
   }
 
-  function handleComposerPaste(e: ClipboardEvent) {
-    const dt = e.clipboardData;
-    if (!dt) return;
+  function extractClipboardImages(dt: DataTransfer | null): File[] {
+    if (!dt) return [];
     const pastedImages: File[] = [];
     if (dt.items) {
       for (let i = 0; i < dt.items.length; i += 1) {
         const item = dt.items[i];
-        if (item.kind === 'file' && item.type.startsWith('image/')) {
+        if (item.kind === 'file' && (item.type.startsWith('image/') || item.type === '')) {
           const f = item.getAsFile();
-          if (f) pastedImages.push(f);
+          if (f && isImageFile(f)) pastedImages.push(f);
         }
       }
     }
     if (pastedImages.length === 0 && dt.files) {
       for (let i = 0; i < dt.files.length; i += 1) {
-        if (dt.files[i].type.startsWith('image/')) {
+        if (isImageFile(dt.files[i])) {
           pastedImages.push(dt.files[i]);
         }
       }
     }
+    return pastedImages;
+  }
+
+  function handleComposerPaste(e: ClipboardEvent) {
+    const pastedImages = extractClipboardImages(e.clipboardData);
     if (pastedImages.length > 0) {
       e.preventDefault();
       void handleImageFiles(pastedImages);
     }
   }
+
+  // Allow Ctrl/Cmd+V pasting one or multiple images even when composer textarea isn't focused
+  useEffect(() => {
+    function onWindowPaste(e: ClipboardEvent) {
+      if (!tid || lightboxState) return;
+      const target = e.target as HTMLElement | null;
+      if (target === inputRef.current) return; // handled by handleComposerPaste
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || target?.isContentEditable) return;
+      const pastedImages = extractClipboardImages(e.clipboardData);
+      if (pastedImages.length > 0) {
+        e.preventDefault();
+        void handleImageFiles(pastedImages);
+      }
+    }
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [tid, lightboxState]);
 
   const uploadingImagesCount = pendingImages.filter((x) => x.status === 'uploading').length;
   const readyAttachments: ImageAttachment[] = pendingImages
@@ -1392,6 +1530,10 @@ export function ChatStream() {
     setQuotedMessage(null);
     setEditingMessage(null);
     setPendingImages([]);
+    pendingImagesRef.current = [];
+    if (lightboxState?.mode === 'pending') {
+      setLightboxState(null);
+    }
     setSending(true);
     try {
       const res = await api.submitTurn(tid, finalContent, undefined, atts);
@@ -1414,6 +1556,7 @@ export function ChatStream() {
       setQuotedMessage(quoteSnapshot);
       setEditingMessage(editSnapshot);
       setPendingImages(prevPending);
+      pendingImagesRef.current = prevPending;
       showToast(err?.message || '发送失败', 'error');
     } finally {
       setSending(false);
@@ -2128,42 +2271,45 @@ export function ChatStream() {
                         outlineOffset: '2px',
                       }}
                     >
-                      {m.reasoning && (
-                        <details class="mb-2 text-xs">
-                          <summary class="cursor-pointer select-none" style={{ color: 'var(--text-muted)' }}>
-                            思考过程
-                          </summary>
-                          <div
-                            class="mt-1.5 p-2.5 rounded-xl whitespace-pre-wrap leading-relaxed"
-                            style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
-                          >
-                            {m.reasoning}
-                          </div>
-                        </details>
-                      )}
+                      {m.reasoning && <ReasoningDisclosure reasoning={m.reasoning} />}
 
-                      {Array.isArray(m.metadata?.attachments) && m.metadata.attachments.length > 0 && (
-                        <div class={`flex flex-wrap gap-2 ${m.content ? 'mb-2' : ''}`}>
-                          {(m.metadata.attachments as ImageAttachment[]).map((att) => (
-                            <a
-                              key={att.id}
-                              href={att.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              class="block rounded-xl overflow-hidden border transition hover:opacity-90"
-                              style={{ borderColor: 'rgba(255,255,255,0.14)' }}
-                              title={`${att.filename} (${formatBytes(att.size)}) — 点击查看原图`}
-                            >
-                              <img
-                                src={att.url}
-                                alt={att.filename}
-                                class="max-w-[240px] max-h-[200px] object-cover block"
-                                loading="lazy"
-                              />
-                            </a>
-                          ))}
-                        </div>
-                      )}
+                      {Array.isArray(m.metadata?.attachments) && m.metadata.attachments.length > 0 && (() => {
+                        const atts = m.metadata.attachments as ImageAttachment[];
+                        const items: LightboxImageItem[] = atts.map((a) => ({
+                          id: a.id,
+                          src: a.url,
+                          filename: a.filename,
+                          size: a.size,
+                          openUrl: a.url,
+                        }));
+                        return (
+                          <div class={`flex flex-wrap gap-2 ${m.content ? 'mb-2' : ''}`}>
+                            {atts.map((att, attIdx) => (
+                              <button
+                                key={att.id}
+                                type="button"
+                                onClick={() =>
+                                  setLightboxState({
+                                    mode: 'message',
+                                    images: items,
+                                    index: attIdx,
+                                  })
+                                }
+                                class="group/msg-img relative block rounded-xl overflow-hidden border transition hover:opacity-95 cursor-zoom-in p-0 bg-transparent"
+                                style={{ borderColor: 'rgba(255,255,255,0.14)' }}
+                                title={`${att.filename} (${formatBytes(att.size)}) — 点击放大预览`}
+                              >
+                                <img
+                                  src={att.url}
+                                  alt={att.filename}
+                                  class="max-w-[240px] max-h-[200px] object-cover block transition-transform duration-150 group-hover/msg-img:scale-[1.02]"
+                                  loading="lazy"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        );
+                      })()}
 
                       {m.content && (isUser && !m.content.includes('```') && !m.content.trimStart().startsWith('> ') ? (
                         <div class="text-[14px] leading-[1.62] whitespace-pre-wrap break-words">
@@ -2218,58 +2364,64 @@ export function ChatStream() {
             );
           })}
 
-          {/* Live Streaming Draft Bubbles */}
-          {activeDrafts.map((d) => {
-            const senderBot = bots.value.find((b) => b.id === d.bot_id);
-            return (
-              <div key={d.message_id} class="flex flex-col items-start">
-                {senderBot && (room || senderBot.id !== bot?.id) && (
-                  <div class="flex items-center gap-1.5 mb-1 ml-1 text-[11px] font-medium">
-                    <BotAvatar
-                      emoji={senderBot.emoji}
-                      color={senderBot.color}
-                      size="xs"
-                      isChief={senderBot.id === 'xiaozhi'}
-                    />
-                    <span style={{ color: senderBot.color }}>{senderBot.name}</span>
-                  </div>
-                )}
-                <div class="w-full flex items-end justify-start">
-                  <div
-                    class="w-fit min-w-0 max-w-[88%] sm:max-w-[82%] rounded-[18px] px-4 py-2.5"
-                    style={{
-                      background: 'var(--bg-bubble-bot)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    {d.reasoning && (
-                      <details open class="mb-2 text-xs">
-                        <summary class="cursor-pointer" style={{ color: 'var(--text-muted)' }}>
-                          思考中...
-                        </summary>
-                        <div
-                          class="mt-1.5 p-2.5 rounded-xl whitespace-pre-wrap"
-                          style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)' }}
-                        >
-                          {d.reasoning}
-                        </div>
-                      </details>
-                    )}
+          {/* Live Streaming Draft Bubbles (only once real answer text starts arriving) */}
+          {activeDrafts
+            .filter((d) => d.text.trim().length > 0)
+            .map((d) => {
+              const senderBot = bots.value.find((b) => b.id === d.bot_id);
+              return (
+                <div key={d.message_id} class="flex flex-col items-start">
+                  {senderBot && (room || senderBot.id !== bot?.id) && (
+                    <div class="flex items-center gap-1.5 mb-1 ml-1 text-[11px] font-medium">
+                      <BotAvatar
+                        emoji={senderBot.emoji}
+                        color={senderBot.color}
+                        size="xs"
+                        isChief={senderBot.id === 'xiaozhi'}
+                      />
+                      <span style={{ color: senderBot.color }}>{senderBot.name}</span>
+                    </div>
+                  )}
+                  <div class="w-full flex items-end justify-start">
                     <div
-                      class="md-body text-[14px]"
-                      dangerouslySetInnerHTML={{ __html: renderMarkdown(d.text || '…') }}
-                    />
+                      class="w-fit min-w-0 max-w-[88%] sm:max-w-[82%] rounded-[18px] px-4 py-2.5"
+                      style={{
+                        background: 'var(--bg-bubble-bot)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      {d.reasoning && <ReasoningDisclosure reasoning={d.reasoning} />}
+                      <div
+                        class="md-body text-[14px]"
+                        dangerouslySetInnerHTML={{ __html: renderMarkdown(d.text) }}
+                      />
+                    </div>
                   </div>
                 </div>
-                <div class="text-[11px] mt-1 ml-1" style={{ color: 'var(--accent)' }}>
-                  {d.text.trim().length > 0 ? '正在输出...' : '正在思考...'}
-                </div>
-              </div>
-            );
-          })}
+              );
+            })}
 
-          {/* Bot Live Processing Status & Progress Indicator */}
-          {activeProgressList
+          {/* Bot Live Processing Status & Lightweight Thinking Indicator */}
+          {(() => {
+            const list = [...activeProgressList];
+            for (const d of activeDrafts) {
+              if (
+                d.text.trim().length === 0 &&
+                d.reasoning.trim().length > 0 &&
+                !list.some((p) => p.bot_id === d.bot_id)
+              ) {
+                list.push({
+                  bot_id: d.bot_id,
+                  phase: 'thinking',
+                  currentTool: null,
+                  completedTools: [],
+                  step: 1,
+                  startedAt: Date.now(),
+                });
+              }
+            }
+            return list;
+          })()
             .filter((p) => {
               // Hide standalone indicator once this bot already has non-empty streaming text visible
               const hasStreamingText = activeDrafts.some(
@@ -2280,6 +2432,9 @@ export function ChatStream() {
             .map((p) => {
               const targetBot = bots.value.find((b) => b.id === p.bot_id) || bot;
               const elapsedSec = Math.max(0, Math.floor((progressNow - p.startedAt) / 1000));
+              const liveDraft = activeDrafts.find((d) => d.bot_id === p.bot_id);
+              const liveReasoning = liveDraft?.reasoning?.trim() || '';
+              const liveHeadline = liveReasoning ? extractReasoningHeadline(liveReasoning) : null;
               const statusText =
                 p.phase === 'queued'
                   ? '排队等待执行中'
@@ -2291,17 +2446,20 @@ export function ChatStream() {
                         : `正在执行 · ${friendlyToolName(p.currentTool)}`
                       : p.phase === 'writing'
                         ? '正在撰写回复'
-                        : p.completedTools.length > 0
-                          ? '正在整理结果并思考'
-                          : '正在仔细思考';
+                        : liveHeadline
+                          ? `思考中 · ${liveHeadline}`
+                          : p.completedTools.length > 0
+                            ? '正在整理结果并思考'
+                            : '思考中';
               const showBotName = Boolean(
                 targetBot && (room || activeProgressList.length > 1 || targetBot.id !== bot?.id),
               );
               const isExpanded = expandedProgressBot === p.bot_id;
+              const isReasoningExpanded = expandedLiveReasoningBot === p.bot_id;
 
               return (
                 <div key={`progress-${p.bot_id}`} class="flex flex-col items-start py-1.5">
-                  <div class="flex items-center gap-2.5 flex-wrap">
+                  <div class="flex items-center gap-2.5 flex-wrap max-w-full">
                     <div class="om-avatar-breathe shrink-0">
                       <BotAvatar
                         emoji={targetBot?.emoji}
@@ -2319,9 +2477,40 @@ export function ChatStream() {
                           {targetBot?.name}
                         </span>
                       )}
-                      <span class="om-status-shimmer text-[13.5px] font-medium tracking-tight">
-                        {statusText}
-                      </span>
+                      {liveReasoning ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedLiveReasoningBot(isReasoningExpanded ? null : p.bot_id)
+                          }
+                          class="inline-flex items-center gap-1 min-w-0 max-w-full text-left cursor-pointer group/live-think"
+                          title={isReasoningExpanded ? '收起思考过程' : '展开查看思考过程'}
+                        >
+                          <span class="om-status-shimmer text-[13px] font-medium tracking-tight truncate">
+                            {statusText}
+                          </span>
+                          <svg
+                            width="11"
+                            height="11"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            class={`shrink-0 transition-transform duration-150 opacity-60 group-hover/live-think:opacity-100 ${
+                              isReasoningExpanded ? 'rotate-90' : ''
+                            }`}
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <path d="m9 18 6-6-6-6" />
+                          </svg>
+                        </button>
+                      ) : (
+                        <span class="om-status-shimmer text-[13px] font-medium tracking-tight">
+                          {statusText}
+                        </span>
+                      )}
 
                       <div
                         class="inline-flex items-center gap-1.5 text-[11px] font-mono"
@@ -2360,6 +2549,14 @@ export function ChatStream() {
                       </div>
                     </div>
                   </div>
+
+                  {isReasoningExpanded && liveReasoning && (
+                    <div
+                      class="mt-1.5 ml-9 pl-2.5 border-l-2 max-w-[82%] max-h-[200px] overflow-y-auto md-body om-reasoning-md"
+                      style={{ borderColor: 'var(--border-strong)' }}
+                      dangerouslySetInnerHTML={{ __html: renderMarkdown(liveReasoning) }}
+                    />
+                  )}
 
                   {isExpanded && p.completedTools.length > 0 && (
                     <div
@@ -2477,7 +2674,9 @@ export function ChatStream() {
             <button
               type="button"
               onClick={() => scrollToLatest('smooth')}
-              class="absolute bottom-full right-0 mb-2.5 z-20 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium shadow-lg cursor-pointer transition hover:opacity-100 opacity-95"
+              class={`absolute bottom-full right-0 z-30 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium shadow-lg cursor-pointer transition hover:opacity-100 opacity-95 ${
+                pendingImages.length > 0 ? 'mb-[176px]' : 'mb-2.5'
+              }`}
               style={{
                 background: 'var(--bg-modal)',
                 borderColor: 'var(--border-strong)',
@@ -2692,107 +2891,175 @@ export function ChatStream() {
             </div>
           )}
 
-          {/* Image Attachment Preview Tray above composer */}
+          {/* Floating Image Attachment Preview Tray hovering over the message stream */}
           {pendingImages.length > 0 && (
-            <div class="flex flex-wrap items-start gap-2.5 mb-2.5 px-1">
-              {pendingImages.map((img) => (
+            <div class="pointer-events-none absolute bottom-full left-0 right-0 mb-2.5 z-20 px-0.5 flex flex-col items-start gap-1.5">
+              {pendingImages.length > 1 && (
                 <div
-                  key={img.localId}
-                  class="group relative w-[144px] rounded-2xl border p-2 transition"
+                  class="pointer-events-auto inline-flex items-center gap-2.5 px-2.5 py-1 rounded-full border text-[11px] shadow-lg backdrop-blur-md select-none"
                   style={{
-                    background: 'var(--bg-card)',
-                    borderColor:
-                      img.status === 'error' ? 'var(--danger)' : 'var(--border-subtle)',
+                    background: 'var(--bg-modal)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
                   }}
                 >
+                  <span>
+                    已添加 {pendingImages.length} / {MAX_PENDING_IMAGES} 张 · 点击预览
+                  </span>
                   <button
                     type="button"
-                    onClick={() => removePendingImage(img.localId)}
-                    class="absolute -top-2 -right-2 w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer shadow-md opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition z-10"
+                    onClick={() => {
+                      for (const p of pendingImages) URL.revokeObjectURL(p.previewUrl);
+                      setPendingImages([]);
+                      pendingImagesRef.current = [];
+                      if (lightboxState?.mode === 'pending') setLightboxState(null);
+                    }}
+                    class="hover:underline cursor-pointer"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    清空全部
+                  </button>
+                </div>
+              )}
+
+              <div class="pointer-events-auto max-w-full flex items-start gap-2.5 overflow-x-auto pt-2.5 pb-1 px-0.5 om-quick-tags-bar">
+                {pendingImages.map((img, idx) => (
+                  <div
+                    key={img.localId}
+                    onClick={() => setLightboxState({ mode: 'pending', index: idx })}
+                    class="group relative w-[144px] shrink-0 rounded-2xl border p-2 transition cursor-zoom-in shadow-2xl hover:border-[var(--border-strong)]"
+                    style={{
+                      background: 'var(--bg-card)',
+                      borderColor:
+                        img.status === 'error' ? 'var(--danger)' : 'var(--border-subtle)',
+                    }}
+                    title="点击弹窗预览大图"
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removePendingImage(img.localId);
+                      }}
+                      class="absolute -top-2 -right-2 w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer shadow-md opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition z-10"
+                      style={{
+                        background: 'var(--bg-modal)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }}
+                      title="移除图片"
+                      aria-label="移除图片"
+                    >
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
+                        <path d="M18 6 6 18M6 6l12 12" />
+                      </svg>
+                    </button>
+
+                    <div
+                      class="relative w-full h-[76px] rounded-xl overflow-hidden flex items-center justify-center"
+                      style={{ background: 'var(--bg-app)' }}
+                    >
+                      <img
+                        src={img.previewUrl}
+                        alt={img.filename}
+                        class={`w-full h-full object-cover block transition-transform duration-150 group-hover:scale-[1.03] ${
+                          img.status === 'uploading' ? 'opacity-65' : ''
+                        }`}
+                      />
+                      <div class="pointer-events-none absolute inset-0 bg-black/0 group-hover:bg-black/25 transition flex items-center justify-center">
+                        <span class="opacity-0 group-hover:opacity-100 transition w-7 h-7 rounded-full bg-black/65 text-white inline-flex items-center justify-center">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <circle cx="11" cy="11" r="7" />
+                            <path d="m21 21-4.3-4.3" />
+                            <path d="M11 8v6M8 11h6" />
+                          </svg>
+                        </span>
+                      </div>
+                      {img.status === 'uploading' && (
+                        <div class="absolute bottom-1.5 right-1.5 w-6 h-6 rounded-full bg-black/75 flex items-center justify-center">
+                          <svg
+                            class="animate-spin text-white"
+                            width="13"
+                            height="13"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                          >
+                            <circle
+                              cx="12"
+                              cy="12"
+                              r="9"
+                              stroke="currentColor"
+                              strokeWidth="2.6"
+                              strokeOpacity="0.28"
+                            />
+                            <path
+                              d="M21 12a9 9 0 0 0-9-9"
+                              stroke="currentColor"
+                              strokeWidth="2.6"
+                              strokeLinecap="round"
+                            />
+                          </svg>
+                        </div>
+                      )}
+                    </div>
+
+                    <div
+                      class="mt-2 text-[11px] truncate"
+                      style={{
+                        color: img.status === 'error' ? 'var(--danger)' : 'var(--text-secondary)',
+                      }}
+                      title={img.error || img.filename}
+                    >
+                      {img.status === 'uploading'
+                        ? '正在上传...'
+                        : img.status === 'error'
+                          ? '上传失败'
+                          : formatBytes(img.size)}
+                    </div>
+
+                    <div class="mt-1 flex items-center justify-between gap-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                      <div class="flex items-center gap-1.5">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" class="shrink-0">
+                          <rect x="3" y="4" width="18" height="16" rx="2" />
+                          <circle cx="8.5" cy="9.5" r="1.5" />
+                          <path d="m21 15-4.5-4.5L7 20" />
+                        </svg>
+                        <span
+                          class="px-1.5 py-0.5 rounded-md border leading-none"
+                          style={{
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          图片
+                        </span>
+                      </div>
+                      {pendingImages.length > 1 && (
+                        <span class="font-mono opacity-75">#{idx + 1}</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+
+                {pendingImages.length < MAX_PENDING_IMAGES && (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    class="w-8 h-8 self-center shrink-0 rounded-full border inline-flex items-center justify-center cursor-pointer shadow-lg transition opacity-70 hover:opacity-100"
                     style={{
                       background: 'var(--bg-modal)',
                       borderColor: 'var(--border-strong)',
-                      color: 'var(--text-primary)',
+                      color: 'var(--text-secondary)',
                     }}
-                    title="移除图片"
-                    aria-label="移除图片"
+                    title={`继续添加图片 (${pendingImages.length}/${MAX_PENDING_IMAGES}，支持多选、拖拽或继续粘贴)`}
+                    aria-label="继续添加图片"
                   >
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
-                      <path d="M18 6 6 18M6 6l12 12" />
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                      <path d="M12 5v14M5 12h14" />
                     </svg>
                   </button>
-
-                  <div
-                    class="relative w-full h-[76px] rounded-xl overflow-hidden flex items-center justify-center"
-                    style={{ background: 'var(--bg-app)' }}
-                  >
-                    <img
-                      src={img.previewUrl}
-                      alt={img.filename}
-                      class={`w-full h-full object-cover block ${
-                        img.status === 'uploading' ? 'opacity-65' : ''
-                      }`}
-                    />
-                    {img.status === 'uploading' && (
-                      <div class="absolute bottom-1.5 right-1.5 w-6 h-6 rounded-full bg-black/75 flex items-center justify-center">
-                        <svg
-                          class="animate-spin text-white"
-                          width="13"
-                          height="13"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                        >
-                          <circle
-                            cx="12"
-                            cy="12"
-                            r="9"
-                            stroke="currentColor"
-                            strokeWidth="2.6"
-                            strokeOpacity="0.28"
-                          />
-                          <path
-                            d="M21 12a9 9 0 0 0-9-9"
-                            stroke="currentColor"
-                            strokeWidth="2.6"
-                            strokeLinecap="round"
-                          />
-                        </svg>
-                      </div>
-                    )}
-                  </div>
-
-                  <div
-                    class="mt-2 text-[11px] truncate"
-                    style={{
-                      color: img.status === 'error' ? 'var(--danger)' : 'var(--text-secondary)',
-                    }}
-                    title={img.error || img.filename}
-                  >
-                    {img.status === 'uploading'
-                      ? '正在上传...'
-                      : img.status === 'error'
-                        ? '上传失败'
-                        : formatBytes(img.size)}
-                  </div>
-
-                  <div class="mt-1 flex items-center gap-1.5 text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" class="shrink-0">
-                      <rect x="3" y="4" width="18" height="16" rx="2" />
-                      <circle cx="8.5" cy="9.5" r="1.5" />
-                      <path d="m21 15-4.5-4.5L7 20" />
-                    </svg>
-                    <span
-                      class="px-1.5 py-0.5 rounded-md border leading-none"
-                      style={{
-                        borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-secondary)',
-                      }}
-                    >
-                      图片
-                    </span>
-                  </div>
-                </div>
-              ))}
+                )}
+              </div>
             </div>
           )}
 
@@ -3287,6 +3554,32 @@ export function ChatStream() {
           </div>
         </form>
       </div>
+      {lightboxState && (
+        <ImageLightbox
+          images={
+            lightboxState.mode === 'pending'
+              ? pendingImages.map((p) => ({
+                  id: p.localId,
+                  src: p.previewUrl,
+                  filename: p.filename,
+                  size: p.size,
+                  status: p.status,
+                  openUrl: p.attachment?.url || p.previewUrl,
+                }))
+              : lightboxState.images
+          }
+          index={lightboxState.index}
+          onChangeIndex={(nextIndex) =>
+            setLightboxState((prev) => (prev ? { ...prev, index: nextIndex } : null))
+          }
+          onClose={() => setLightboxState(null)}
+          onRemove={
+            lightboxState.mode === 'pending'
+              ? (localId) => removePendingImage(localId)
+              : undefined
+          }
+        />
+      )}
     </main>
   );
 }

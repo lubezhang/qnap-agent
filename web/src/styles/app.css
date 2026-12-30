@@ -599,3 +599,32 @@ html[data-theme="daylight"] .om-profile-menu {
 .om-quick-tag-chip:active:not(:disabled) {
   transform: scale(0.97);
 }
+
+/* Lightweight reasoning disclosure */
+.om-reasoning-details > summary {
+  list-style: none;
+}
+.om-reasoning-details > summary::-webkit-details-marker {
+  display: none;
+}
+.om-reasoning-details[open] .om-reasoning-chevron {
+  transform: rotate(90deg);
+}
+.om-reasoning-md {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.om-reasoning-md p {
+  margin: 0.25rem 0;
+}
+.om-reasoning-md p:first-child {
+  margin-top: 0;
+}
+.om-reasoning-md p:last-child {
+  margin-bottom: 0;
+}
+.om-reasoning-md strong {
+  color: var(--text-primary);
+  font-weight: 500;
+}
