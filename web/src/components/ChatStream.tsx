@@ -31,6 +31,14 @@ import {
   streamingDrafts,
   threads,
 } from '../state/store';
+import {
+  buildComposerHistory,
+  getHistoryScopeKey,
+  isCaretOnFirstVisualLine,
+  isCaretOnLastVisualLine,
+  loadScopeHistory,
+  recordInputHistory,
+} from '../state/inputHistory';
 import type { ApprovalMode, ImageAttachment, ThinkingLevel } from '../types';
 import { BotAvatar } from './BotAvatar';
 import { ApprovalOrQuestionCard } from './InlineCards';
@@ -337,6 +345,16 @@ export function ChatStream() {
   const mentionBoxRef = useRef<HTMLDivElement>(null);
   const mentionItemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const msgNodesRef = useRef<Record<string, HTMLDivElement | null>>({});
+  const historyIdxRef = useRef(-1);
+  const historyDraftRef = useRef('');
+  const historyPureNavRef = useRef(false);
+  const historySnapshotRef = useRef<string[]>([]);
+  const sessionSentByThreadRef = useRef<Record<string, string[]>>({});
+  const historyScopeKey = getHistoryScopeKey({
+    roomId: room?.id ?? thread?.room_id ?? null,
+    botId: room ? null : (bot?.id ?? thread?.bot_id ?? null),
+    threadId: tid,
+  });
 
   const activeDrafts = tid
     ? Object.entries(streamingDrafts.value)
@@ -392,6 +410,7 @@ export function ChatStream() {
     setQuotedMessage(null);
     setEditingMessage(null);
     setAppliedStarterLabel(null);
+    resetInputHistoryNav();
   }, [tid]);
 
   // OpenMausBot-style Cmd/Ctrl+F in-chat search bar
@@ -823,7 +842,101 @@ export function ChatStream() {
     return `${found.name} · ${modelName}`;
   })();
 
+  function resetInputHistoryNav() {
+    historyIdxRef.current = -1;
+    historyDraftRef.current = '';
+    historyPureNavRef.current = false;
+    historySnapshotRef.current = [];
+  }
+
+  function applyHistoryValue(nextVal: string, pureNav: boolean) {
+    setInput(nextVal);
+    setCaretPos(nextVal.length);
+    const trig = detectMentionAt(nextVal, nextVal.length);
+    setDismissedMentionAt(trig ? trig.atPos : null);
+    historyPureNavRef.current = pureNav;
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextVal.length, nextVal.length);
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+  }
+
+  function handleInputHistoryKeyDown(e: KeyboardEvent): boolean {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') {
+      if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        historyPureNavRef.current = false;
+      }
+      return false;
+    }
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+    const ta = inputRef.current;
+    if (!ta) return false;
+    if (
+      (e as any).isComposing ||
+      e.keyCode === 229 ||
+      ta.parentElement?.dataset.composing === 'true'
+    ) {
+      return false;
+    }
+    if ((ta.selectionStart ?? 0) !== (ta.selectionEnd ?? 0)) {
+      return false;
+    }
+
+    if (e.key === 'ArrowUp') {
+      const canTrigger = historyPureNavRef.current || isCaretOnFirstVisualLine(ta);
+      if (!canTrigger) return false;
+
+      if (historyIdxRef.current === -1) {
+        const entries = buildComposerHistory({
+          scopeHistory: loadScopeHistory(historyScopeKey),
+          threadMessages: messages,
+          sessionSent: tid ? sessionSentByThreadRef.current[tid] : undefined,
+        });
+        if (entries.length === 0) return false;
+        e.preventDefault();
+        historyDraftRef.current = input;
+        historySnapshotRef.current = entries;
+        historyIdxRef.current = 0;
+        applyHistoryValue(entries[0], true);
+        return true;
+      }
+
+      const snapshot = historySnapshotRef.current;
+      if (snapshot.length === 0) return false;
+      e.preventDefault();
+      if (historyIdxRef.current < snapshot.length - 1) {
+        const nextIdx = historyIdxRef.current + 1;
+        historyIdxRef.current = nextIdx;
+        applyHistoryValue(snapshot[nextIdx], true);
+      }
+      return true;
+    }
+
+    // ArrowDown: only intercept while browsing history
+    if (historyIdxRef.current === -1) return false;
+    const canTrigger = historyPureNavRef.current || isCaretOnLastVisualLine(ta);
+    if (!canTrigger) return false;
+
+    e.preventDefault();
+    const snapshot = historySnapshotRef.current;
+    if (historyIdxRef.current > 0) {
+      const nextIdx = historyIdxRef.current - 1;
+      historyIdxRef.current = nextIdx;
+      applyHistoryValue(snapshot[nextIdx], true);
+    } else {
+      const draft = historyDraftRef.current;
+      resetInputHistoryNav();
+      applyHistoryValue(draft, false);
+    }
+    return true;
+  }
+
   function syncComposerValue(val: string, caret: number) {
+    resetInputHistoryNav();
     setInput(val);
     setCaretPos(caret);
     const trig = detectMentionAt(val, caret);
@@ -853,6 +966,7 @@ export function ChatStream() {
       nextCaret = nextText.length;
       insertedAtPos = input.length + sep.length;
     }
+    resetInputHistoryNav();
     setInput(nextText);
     setCaretPos(nextCaret);
     setDismissedMentionAt(insertedAtPos);
@@ -876,6 +990,7 @@ export function ChatStream() {
     const inserted = needsSpace ? ' @' : '@';
     const nextText = `${before}${inserted}${after}`;
     const nextCaret = before.length + inserted.length;
+    resetInputHistoryNav();
     setInput(nextText);
     setCaretPos(nextCaret);
     setDismissedMentionAt(null);
@@ -1045,6 +1160,7 @@ export function ChatStream() {
   }
 
   function startEditUserMessage(id: string, content: string) {
+    resetInputHistoryNav();
     setQuotedMessage(null);
     setEditingMessage({ id, content });
     setInput(content);
@@ -1088,6 +1204,7 @@ export function ChatStream() {
         : rawText;
 
     const prevPending = pendingImages;
+    resetInputHistoryNav();
     setInput('');
     setCaretPos(0);
     setDismissedMentionAt(null);
@@ -1098,6 +1215,11 @@ export function ChatStream() {
     setSending(true);
     try {
       const res = await api.submitTurn(tid, finalContent, undefined, atts);
+      if (rawText) {
+        recordInputHistory(historyScopeKey, rawText);
+        const prevSent = sessionSentByThreadRef.current[tid] || [];
+        sessionSentByThreadRef.current[tid] = [...prevSent.filter((s) => s !== rawText), rawText].slice(-80);
+      }
       for (const p of prevPending) {
         URL.revokeObjectURL(p.previewUrl);
       }
@@ -2219,6 +2341,7 @@ export function ChatStream() {
                 type="button"
                 onClick={() => {
                   if (editingMessage) {
+                    resetInputHistoryNav();
                     setEditingMessage(null);
                     setInput('');
                   }
@@ -2499,7 +2622,10 @@ export function ChatStream() {
               targets={mentionHighlightTargets}
               onMultilineChange={setComposerMultiline}
               onValueChange={(val, caret) => syncComposerValue(val, caret)}
-              onCaretChange={(caret) => setCaretPos(caret)}
+              onCaretChange={(caret) => {
+                setCaretPos(caret);
+                historyPureNavRef.current = false;
+              }}
               onPaste={handleComposerPaste}
               onKeyDown={(e) => {
                 if (mentionOpen) {
@@ -2526,6 +2652,9 @@ export function ChatStream() {
                     }
                     return;
                   }
+                }
+                if (handleInputHistoryKeyDown(e)) {
+                  return;
                 }
                 if (e.key === 'Enter' && !e.shiftKey && !(e as any).isComposing) {
                   e.preventDefault();
