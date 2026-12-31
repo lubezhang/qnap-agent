@@ -72,3 +72,27 @@
 - **需求目录命名**：每项功能或调研在 `docs/requirements/<requirement-dir>/` 下独立建目录，格式为 `YYYY-MM-DD-` + **最多 3 个全小写英文单词（kebab-case）**，禁止中文或非 ASCII 字符（允许常用缩写，如 `qpkg`、`api`、`mvp`、`pt`、`mcp`、`auth`）。
 - **需求目录内文件命名**：省略重复日期前缀，使用全小写英文 kebab-case 且最多 3 词（不含扩展名），推荐语义后缀：`*-design.md`、`*-plan.md`、`*-api.md` / `*-contract.md`、`*-analysis.md`、`*-verify.md`。
 - **资源与相对路径**：需求截图与静态资源随需求目录存放；文档内所有链接与资源引用一律使用**相对路径**（如 `./stage1-plan.md`、`../../architecture/system-architecture.md`），**严禁硬编码本机绝对路径**（`file:///` 或 `/Users/...`）。移动或重命名文档时须同步检查并修复受影响的相对链接。
+
+## 6. 近期线上与实测问题复盘（工程防坑清单）
+
+> 以下条目均来自真实 NAS 运行、外部站点联调与多 Bot 协作中暴露的缺陷，新增同类功能或修改相关链路时必须逐项核对，避免重复踩坑。
+
+### 6.1 多 Bot 协作与 MCP 职责边界
+- **等待模式（`reply="wait"`）严禁重复发言与信号量死锁**：`coordinate_bots` 默认等待队友返回时，被委派子回合必须同时设置 `acquire_slot = false`（防止父子协程互等 `MAX_CONCURRENT_TURNS` 槽位死锁）与 `suppress_chat_output = true`（保留 `turn.started`、`item.*`、`assignment.updated` 与安全审批卡事件以显示实时协作进度，但静默子 Bot 的 `content.delta` 流式气泡及独立 `Assistant`/`System` 聊天消息，仅写入 `Activity` 审计条目并由发起方主 Bot 统一汇总）；仅 `reply="none"` 单向移交模式由子 Bot 独立向用户输出完整回复。
+- **权限与审批降级必须跨 Bot 传播**：`consult=true` 必须强制降级目标 Bot 为 `Authority::InfoOnly`；`Ask` 审批模式必须随委派链向下传递，严禁通过跨 Bot 委派或 Agent 建 Bot 绕过调用方的工具/目录/审批子集约束。
+- **MCP 职责解耦与敏感载荷零泄露交接**：只读检索型 MCP（如 `builtin-pt-sites`）严禁越界直调下载器；跨 MCP/跨 Bot 移交含 passkey 的 `.torrent` 等敏感数据时，必须在宿主内存中暂存带 TTL 的不透明句柄（如 `pt-export://<uuid>`），绝不把明文 passkey 或带密钥的下载链接暴露给 LLM 或聊天流。
+- **新增/重命名内置工具必须配幂等 Schema 迁移**：向默认工具集新增核心工具（如 `coordinate_bots`）或重命名既有工具（如 `pt_sites_export_to_transmission` → `pt_sites_torrent_info`）时，必须同步编写 SQLite Schema 迁移为已有活跃 Bot 自动升级 `allowed_tools_json`，不能只更新新建 Bot 默认值。
+
+### 6.2 HTTP 接口、凭据与外部网络稳定性
+- **Axum 0.8 无参/可选 Body POST 端点防 HTTP 400**：前端 `request()` 默认发送 `Content-Type: application/json`，后端若使用 `Option<Json<T>>` 解析空 body 会直接返回 `400 Bad Request`。对可选请求体端点统一使用 `axum::body::Bytes` 宽容解析，前端无参 POST 同步显式传 `{}`。
+- **`vault.bin` 凭据别名与浏览器粘贴清洗**：Vault 别名严禁含冒号 `:` 等特殊字符，统一使用下划线（如 `pt_site_cookie_<site_id>`、`pt_proxy_node_secrets`）；浏览器多行粘贴的 Cookie/Token 必须自动清洗 `\r`/`\n`/`\t`、BOM、零宽字符、`Cookie:` 前缀并百分号编码非 ASCII 字节，Preact 输入框使用小写 `spellcheck={false}`（`spellCheck` 会触发 TS2322）。
+- **Cloudflare CDN / 代理访问与流稳定性**：经 CDN 或代理访问外部站点时，按需禁用空闲连接池（`pool_max_idle_per_host(0)`）防半开连接重置；二进制下载强制 `Accept-Encoding: identity`，响应流读取中断时自动切 `identity` 重试 1 次；对外报错必须递归展开 `Error::source()` 错误链，禁止吞掉底层超时/TLS/DNS 原因。
+- **Rust 异步与安全解析边界**：`scraper::Html`、`url::form_urlencoded::Serializer` 等非 `Send` 类型必须在独立词法块内于 `.await` 前释放；多字节中文切片禁止按字节下标硬切；Bencode 长度解析使用 `checked_add` 防整数溢出；SSE 流须先缓冲原始字节再按帧边界解码 UTF-8。
+
+### 6.3 网页爬虫解析与数据模型健壮性
+- **严禁用苛刻整串正则丢弃带后缀的网页数值**：PT 站点页面单元格常附带 `[使用]`、`（每小时 +x）` 等辅助文案（如 `12,345.6 [使用]`），或将数字放在 `<a href="mybonus.php">使用</a>: 12,345.6` 之后；解析应采取「特定链接/DOM 图标锚点优先 + 宽松前缀数值提取」策略。
+- **按字段独立回退，而非全空才回退**：站点详情页与顶部状态栏（`#info_block` / `.statusbar`）往往各自承载不同字段（例如详情页做种栏是 AJAX 折叠按钮，真实做种数只在顶部状态栏 `arrowup` 图标旁）；必须对每个缺失字段独立从详情页与首页状态栏补齐。
+- **语义态显式表达与防误抓**：
+  - JSON 无法序列化 `f64::INFINITY`，当站点下载量为 0 展示 `Inf.` / `∞` 时，在保留 `ratio: Option<f64>` 兼容的同时须提供 `ratio_display: Some("∞")`，避免以 `null` 误报为「未返回」；
+  - 图标旁数字提取（如 `↑` / `arrowup`）必须校验后缀单位，绝不能把 `↑ 6.00 GiB` 上传量误识别为做种数 `6`；
+  - 促销标签仅从明确徽章/图标元素解析，禁止扫描标题或简介正文（避免把《Free Guy》等标题中的 `Free`/`50%`/`2x` 误判为优惠）。

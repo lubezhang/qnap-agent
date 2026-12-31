@@ -187,7 +187,7 @@ impl Tool for PtSitesAccountTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "pt_sites_account".into(),
-            description: "验证指定 PT 站点的 Cookie 有效性，并返回当前账号统计（用户名、等级、上传量、下载量、分享率、魔力值等）。".into(),
+            description: "验证指定 PT 站点的 Cookie/Token 有效性，并返回当前账号统计（用户名、等级、上传量、下载量、分享率/无限分享率展示、魔力值、做种数）。当 ratio 为 null 且 ratio_display 为 \"∞\" 时表示下载量为 0 时的无限分享率，而非字段缺失。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -218,6 +218,7 @@ impl Tool for PtSitesAccountTool {
             "downloaded_bytes": info.downloaded_bytes,
             "downloaded_human": info.downloaded_bytes.map(format_bytes),
             "ratio": info.ratio,
+            "ratio_display": info.ratio_display,
             "bonus": info.bonus,
             "seeding_count": info.seeding_count,
             "sampled_at": info.sampled_at,

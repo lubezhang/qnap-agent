@@ -937,6 +937,8 @@ pub struct AccountInfo {
     pub uploaded_bytes: Option<u64>,
     pub downloaded_bytes: Option<u64>,
     pub ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio_display: Option<String>,
     pub bonus: Option<f64>,
     pub seeding_count: Option<u64>,
     pub sampled_at: String,
@@ -1067,6 +1069,293 @@ fn parse_float(raw: &str) -> Option<f64> {
         return None;
     }
     cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Extract a leading finite float from a cell that may carry trailing UI badges
+/// like `"12,345.6 [使用]"` or `"12,345.6 （每小时 +3.5）"`.
+fn parse_leading_float(raw: &str) -> Option<f64> {
+    let cleaned = raw.replace(',', "");
+    let trimmed = cleaned.trim();
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^(\d+(?:\.\d+)?)(?:\s|$|[^\w.%])").unwrap());
+    let caps = re.captures(trimmed)?;
+    caps.get(1)?.as_str().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn is_infinite_ratio_text(raw: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:\s*[:：]?\s*)(?:inf\.?|infinity|∞|无限|無限)(?:\s|$|[()\[\]])")
+            .unwrap()
+    });
+    re.is_match(raw.trim())
+}
+
+/// Parse a standalone non-negative count from an inline status fragment, rejecting
+/// byte quantities like `"6.00 GiB"` or decimals so upload stats after `↑` are never
+/// misread as seeding counts.
+fn parse_count_without_unit(raw: &str) -> Option<u64> {
+    let cleaned = raw.replace(',', "");
+    let trimmed = cleaned.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ':' | '：' | '[' | ']' | '(' | ')' | '↑' | '+')
+    });
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^(\d+)(?:\s*([A-Za-z.]+))?").unwrap()
+    });
+    let caps = re.captures(trimmed)?;
+    let digits = caps.get(1)?.as_str();
+    let after = &trimmed[digits.len()..];
+    // Reject decimal numbers (e.g. "6.00 GiB")
+    if after.starts_with('.') {
+        return None;
+    }
+    if let Some(word) = caps.get(2).map(|m| m.as_str().to_ascii_lowercase()) {
+        // Reject byte/rate units immediately following the number
+        if matches!(
+            word.as_str(),
+            "b" | "kb"
+                | "mb"
+                | "gb"
+                | "tb"
+                | "pb"
+                | "eb"
+                | "kib"
+                | "mib"
+                | "gib"
+                | "tib"
+                | "pib"
+                | "eib"
+                | "kb/s"
+                | "mb/s"
+                | "gb/s"
+        ) {
+            return None;
+        }
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn is_leech_indicator(el: ElementRef<'_>) -> bool {
+    let cls = el.value().attr("class").unwrap_or("").to_ascii_lowercase();
+    let alt = el.value().attr("alt").unwrap_or("").to_ascii_lowercase();
+    let title = el.value().attr("title").unwrap_or("").to_ascii_lowercase();
+    let src = el.value().attr("src").unwrap_or("").to_ascii_lowercase();
+    let href = el.value().attr("href").unwrap_or("").to_ascii_lowercase();
+    let text = element_text(el).to_ascii_lowercase();
+    cls.contains("arrowdown")
+        || cls.contains("arrow-down")
+        || cls.contains("leech")
+        || src.contains("arrowdown")
+        || alt.contains("leech")
+        || alt.contains("download")
+        || title.contains("leech")
+        || title.contains("下载")
+        || title.contains("下載")
+        || href.contains("leech")
+        || text.contains('↓')
+}
+
+fn extract_bonus_from_scope(root: ElementRef<'_>, origin_url: &Url) -> Option<f64> {
+    if let Ok(a_sel) = Selector::parse("a[href]") {
+        for a in root.select(&a_sel) {
+            let Some(href) = a.value().attr("href") else {
+                continue;
+            };
+            let Some(url) = local_url(href, origin_url) else {
+                continue;
+            };
+            let path_lower = url.path().to_ascii_lowercase();
+            let is_bonus_link = matches!(
+                path_lower.as_str(),
+                "/mybonus.php" | "/bonus.php" | "/seedbonus.php" | "/mybonus" | "/bonus"
+            ) || path_lower.ends_with("/mybonus.php")
+                || path_lower.ends_with("/bonus.php");
+            if !is_bonus_link {
+                continue;
+            }
+            // 1. Number directly inside `<a href="mybonus.php">967,800.2</a>`
+            let link_txt = element_text(a);
+            if let Some(v) = parse_leading_float(&link_txt) {
+                return Some(v);
+            }
+            // 2. NexusPHP pattern: `魔力值 [<a href="mybonus.php">使用</a>]: 12,345.6`
+            //    or `<a href="mybonus.php">魔力值</a>: 12,345.6`
+            let mut after_buf = String::new();
+            let mut sib = a.next_sibling();
+            for _ in 0..4 {
+                let Some(node) = sib else { break };
+                if let Some(txt) = node.value().as_text() {
+                    after_buf.push_str(txt);
+                } else if let Some(el) = ElementRef::wrap(node) {
+                    if matches!(el.value().name(), "br" | "tr" | "div" | "table") {
+                        break;
+                    }
+                    after_buf.push(' ');
+                    after_buf.push_str(&element_text(el));
+                }
+                let trimmed_after = after_buf.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ']' | ')' | '】' | '）' | ':' | '：')
+                });
+                if let Some(v) = parse_leading_float(trimmed_after) {
+                    return Some(v);
+                }
+                sib = node.next_sibling();
+            }
+            // 3. Reversed pattern: `12,345.6 [<a href="mybonus.php">使用</a>]`
+            let mut before_buf = String::new();
+            let mut prev = a.prev_sibling();
+            for _ in 0..3 {
+                let Some(node) = prev else { break };
+                if let Some(txt) = node.value().as_text() {
+                    before_buf = format!("{}{}", &**txt, before_buf);
+                } else if let Some(el) = ElementRef::wrap(node) {
+                    if matches!(el.value().name(), "br" | "tr" | "div" | "table") {
+                        break;
+                    }
+                    before_buf = format!("{} {}", element_text(el), before_buf);
+                }
+                let cleaned_before = before_buf
+                    .trim_end_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '[' | '(' | '【' | '（' | ':' | '：')
+                    })
+                    .replace(',', "");
+                static TRAIL_NUM_RE: OnceLock<Regex> = OnceLock::new();
+                let re = TRAIL_NUM_RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)$").unwrap());
+                if let Some(caps) = re.captures(&cleaned_before)
+                    && let Ok(v) = caps[1].parse::<f64>()
+                    && v.is_finite()
+                {
+                    return Some(v);
+                }
+                prev = node.prev_sibling();
+            }
+        }
+    }
+
+    static BONUS_INLINE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = BONUS_INLINE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:魔力值?|魔法值?|做种积分|做種積分|保种积分|保種積分|Seed\s*Bonus|Karma(?:\s+Points)?|Bonus(?:\s+Points)?)\s*(?:[\[\(【（][^\]\)】）]{0,24}[\]\)】）])?\s*[:：]?\s*([\d,]+(?:\.\d+)?)",
+        )
+        .unwrap()
+    });
+    let text = element_text(root);
+    if let Some(caps) = re.captures(&text)
+        && let Some(v) = parse_float(&caps[1])
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn extract_seeding_from_scope(root: ElementRef<'_>, origin_url: &Url) -> Option<u64> {
+    // 1. DOM icon / link indicators commonly used in NexusPHP `#info_block` and TBDev status bars:
+    //    `当前活动：<img class="arrowup" alt="Torrents seeding" title="当前做种" /> 12 <img class="arrowdown" /> 0`
+    let indicator_sel = Selector::parse(
+        "img.arrowup, img[src*=\"arrowup\" i], img[alt*=\"seeding\" i], img[title*=\"做种\"], img[title*=\"做種\"], img[title*=\"seeding\" i], \
+         i.fa-arrow-up, i[title*=\"做种\"], i[title*=\"做種\"], i[title*=\"seeding\" i], \
+         span[title*=\"做种\"], span[title*=\"做種\"], span[title*=\"seeding\" i], \
+         a[title*=\"做种\"], a[title*=\"做種\"], a[title*=\"seeding\" i], a[href*=\"seeding\" i]",
+    )
+    .ok()?;
+
+    for el in root.select(&indicator_sel) {
+        let alt = el.value().attr("alt").unwrap_or("").to_ascii_lowercase();
+        let title = el.value().attr("title").unwrap_or("").to_ascii_lowercase();
+        // Skip upload-volume icons (e.g. `title="Uploaded"` / `title="上传量"`)
+        if alt.contains("upload")
+            || title.contains("upload")
+            || title.contains("上传")
+            || title.contains("上傳")
+        {
+            continue;
+        }
+        // If this is a link to another user or unrelated page, verify it stays on origin
+        if let Some(href) = el.value().attr("href")
+            && !href.trim().starts_with('#')
+            && !href.trim().to_ascii_lowercase().starts_with("javascript:")
+            && local_url(href, origin_url).is_none()
+        {
+            continue;
+        }
+        // Check text inside the element itself (e.g. `<a href="...seeding">12</a>`)
+        let self_txt = element_text(el);
+        if let Some(n) = parse_count_without_unit(&self_txt) {
+            return Some(n);
+        }
+        // Otherwise inspect immediate following sibling nodes before hitting a leech indicator
+        let mut after_buf = String::new();
+        let mut sib = el.next_sibling();
+        for _ in 0..4 {
+            let Some(node) = sib else { break };
+            if let Some(txt) = node.value().as_text() {
+                if txt.contains('↓') {
+                    let before_down = txt.split('↓').next().unwrap_or("");
+                    after_buf.push_str(before_down);
+                    if let Some(n) = parse_count_without_unit(&after_buf) {
+                        return Some(n);
+                    }
+                    break;
+                }
+                after_buf.push_str(txt);
+            } else if let Some(next_el) = ElementRef::wrap(node) {
+                if is_leech_indicator(next_el)
+                    || matches!(next_el.value().name(), "br" | "tr" | "div" | "table")
+                {
+                    break;
+                }
+                after_buf.push(' ');
+                after_buf.push_str(&element_text(next_el));
+            }
+            if !after_buf.trim().is_empty() {
+                if let Some(n) = parse_count_without_unit(&after_buf) {
+                    return Some(n);
+                }
+                // Encountered non-numeric text (e.g. "6.00 GiB" or label), stop scanning this icon
+                break;
+            }
+            sib = node.next_sibling();
+        }
+    }
+
+    // 2. Inline text fallbacks (guarded against byte units)
+    let text = element_text(root);
+    static SEED_LABEL_RE: OnceLock<Regex> = OnceLock::new();
+    let seed_label_re = SEED_LABEL_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:当前做种|當前做種|做种数|做種數|正在做种|Currently\s+Seeding|Seeding(?:\s+Torrents)?)\s*[:：]?\s*(\d+(?:\s*[A-Za-z.]+)?)",
+        )
+        .unwrap()
+    });
+    if let Some(caps) = seed_label_re.captures(&text)
+        && let Some(n) = parse_count_without_unit(&caps[1])
+    {
+        return Some(n);
+    }
+
+    static ACTIVE_RE: OnceLock<Regex> = OnceLock::new();
+    let active_re = ACTIVE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:当前活动|當前活動|Active(?:\s+Torrents)?)\s*[:：]?\s*(?:↑\s*)?(\d+(?:\s*[A-Za-z.]+)?)",
+        )
+        .unwrap()
+    });
+    if let Some(caps) = active_re.captures(&text)
+        && let Some(n) = parse_count_without_unit(&caps[1])
+    {
+        return Some(n);
+    }
+
+    static ARROWS_RE: OnceLock<Regex> = OnceLock::new();
+    let arrows_re = ARROWS_RE.get_or_init(|| Regex::new(r"↑\s*(\d+(?:\s*[A-Za-z.]+)?)\s*↓\s*\d+").unwrap());
+    if let Some(caps) = arrows_re.captures(&text)
+        && let Some(n) = parse_count_without_unit(&caps[1])
+    {
+        return Some(n);
+    }
+
+    None
 }
 
 pub fn parse_bytes(raw: &str) -> Option<u64> {
@@ -1427,10 +1716,14 @@ pub fn parse_account_html(
     let up_re = Regex::new(r"(?i)^(?:上传量|上傳量|上传|上傳|Uploaded)\s*[:：]?$").unwrap();
     let down_re = Regex::new(r"(?i)^(?:下载量|下載量|下载|下載|Downloaded)\s*[:：]?$").unwrap();
     let ratio_re = Regex::new(r"(?i)^(?:分享率|Ratio|Share Ratio)\s*[:：]?$").unwrap();
-    let bonus_re =
-        Regex::new(r"(?i)^(?:魔力值?|做种积分|做種積分|Karma Points|Bonus(?: Points)?)\s*[:：]?$")
-            .unwrap();
-    let seed_re = Regex::new(r"(?i)^(?:当前做种|當前做種|做种数|做種數|Seeding)\s*[:：]?$").unwrap();
+    let bonus_re = Regex::new(
+        r"(?i)^(?:魔力值?|魔力|魔法值?|做种积分|做種積分|保种积分|保種積分|积分|積分|Seed\s*Bonus|Karma(?:\s+Points)?|Bonus(?:\s+Points)?|Magic|Points)\s*[:：]?$",
+    )
+    .unwrap();
+    let seed_re = Regex::new(
+        r"(?i)^(?:当前做种|當前做種|做种数|做種數|正在做种|当前活动|當前活動|Currently\s+Seeding|Seeding(?:\s+Torrents)?|Active\s+Torrents)\s*[:：]?$",
+    )
+    .unwrap();
 
     let extract_cell = |rule: Option<&str>, re: &Regex| -> Option<ElementRef<'_>> {
         if let Some(expr) = rule.filter(|s| !s.trim().is_empty())
@@ -1463,87 +1756,156 @@ pub fn parse_account_html(
         extract_cell(site.rules.uploaded.as_deref(), &up_re).and_then(|c| parse_bytes(&cell_raw(c)));
     let mut downloaded_bytes = extract_cell(site.rules.downloaded.as_deref(), &down_re)
         .and_then(|c| parse_bytes(&cell_raw(c)));
-    let mut ratio =
-        extract_cell(site.rules.ratio.as_deref(), &ratio_re).and_then(|c| parse_float(&cell_raw(c)));
+    let ratio_cell_raw = extract_cell(site.rules.ratio.as_deref(), &ratio_re).map(cell_raw);
+    let mut ratio = ratio_cell_raw
+        .as_deref()
+        .and_then(|s| parse_float(s).or_else(|| parse_leading_float(s)));
+    let mut ratio_display = if ratio.is_none()
+        && ratio_cell_raw
+            .as_deref()
+            .is_some_and(is_infinite_ratio_text)
+    {
+        Some("∞".to_string())
+    } else {
+        None
+    };
     let mut bonus = extract_cell(site.rules.bonus.as_deref(), &bonus_re).and_then(|c| {
-        if let Ok(a_sel) = Selector::parse("a[href]") {
-            for a in c.select(&a_sel) {
+        extract_bonus_from_scope(c, &origin_url)
+            .or_else(|| parse_leading_float(&cell_raw(c)))
+    });
+    let mut seeding_count = extract_cell(None, &seed_re).and_then(|c| {
+        if let Some(n) = extract_seeding_from_scope(c, &origin_url) {
+            return Some(n);
+        }
+        // If the cell renders an inline seeding torrent table (common on TBDev / some NexusPHP),
+        // count distinct torrent detail links inside that cell.
+        if let Ok(link_sel) = Selector::parse("a[href*=\"details.php?id=\"]") {
+            let mut ids = HashSet::new();
+            for a in c.select(&link_sel) {
                 if let Some(href) = a.value().attr("href")
-                    && local_url(href, &origin_url).is_some_and(|u| u.path() == "/mybonus.php")
-                    && let Some(val) = parse_float(&element_text(a))
+                    && let Some(u) = local_url(href, &origin_url)
+                    && let Some((_, id)) = u.query_pairs().find(|(k, _)| k == "id")
+                    && !id.is_empty()
                 {
-                    return Some(val);
+                    ids.insert(id.into_owned());
                 }
             }
+            if !ids.is_empty() {
+                return Some(ids.len() as u64);
+            }
         }
-        parse_float(&cell_raw(c))
+        parse_count_without_unit(&cell_raw(c))
     });
-    let seeding_count =
-        extract_cell(None, &seed_re).and_then(|c| parse_integer(&cell_raw(c)));
 
-    // Fallback for NexusPHP combined transfer cell and TBDev header/status bar
+    // Fallback across detail_html and home_html status bars / combined transfer cells
+    // to fill ANY missing field individually (e.g. bonus or seeding_count shown in `#info_block`).
+    let status_bar_sel =
+        Selector::parse("#info_block, #userinfo, #statusbar, .statusbar, header, nav").unwrap();
     let combined_sel =
-        Selector::parse("td.rowfollow, #info_block, nav, header, .statusbar, table, body").unwrap();
+        Selector::parse("td.rowfollow, #info_block, #userinfo, #statusbar, .statusbar, nav, header, table, body")
+            .unwrap();
     let up_inline =
         Regex::new(r"(?i)(?:上传量|上傳量|Uploaded)\s*[:：]?\s*([\d,.]+\s*[KMGTPE]?i?B)\b").unwrap();
     let down_inline =
         Regex::new(r"(?i)(?:下载量|下載量|Downloaded)\s*[:：]?\s*([\d,.]+\s*[KMGTPE]?i?B)\b")
             .unwrap();
-    let ratio_inline = Regex::new(r"(?i)(?:分享率|Share Ratio|Ratio)\s*[:：]?\s*([\d,.]+)").unwrap();
+    let ratio_inline =
+        Regex::new(r"(?i)(?:分享率|Share Ratio|Ratio)\s*[:：]?\s*([\d,.]+)").unwrap();
+    let ratio_inf_inline =
+        Regex::new(r"(?i)(?:分享率|Share Ratio|Ratio)\s*[:：]?\s*(inf\.?|infinity|∞|无限|無限)")
+            .unwrap();
 
-    for node in doc.select(&combined_sel) {
-        let text = element_text(node);
-        if uploaded_bytes.is_none()
-            && let Some(caps) = up_inline.captures(&text)
-        {
-            uploaded_bytes = parse_bytes(&caps[1]);
+    let scan_doc_fallbacks = |target_doc: &Html,
+                              uploaded_bytes: &mut Option<u64>,
+                              downloaded_bytes: &mut Option<u64>,
+                              ratio: &mut Option<f64>,
+                              ratio_display: &mut Option<String>,
+                              bonus: &mut Option<f64>,
+                              seeding_count: &mut Option<u64>| {
+        // First scan focused status bars for bonus & seeding_count to avoid noisy page body matches
+        for bar in target_doc.select(&status_bar_sel) {
+            if bonus.is_none() {
+                *bonus = extract_bonus_from_scope(bar, &origin_url);
+            }
+            if seeding_count.is_none() {
+                *seeding_count = extract_seeding_from_scope(bar, &origin_url);
+            }
         }
-        if downloaded_bytes.is_none()
-            && let Some(caps) = down_inline.captures(&text)
-        {
-            downloaded_bytes = parse_bytes(&caps[1]);
+        for node in target_doc.select(&combined_sel) {
+            let text = element_text(node);
+            if uploaded_bytes.is_none()
+                && let Some(caps) = up_inline.captures(&text)
+            {
+                *uploaded_bytes = parse_bytes(&caps[1]);
+            }
+            if downloaded_bytes.is_none()
+                && let Some(caps) = down_inline.captures(&text)
+            {
+                *downloaded_bytes = parse_bytes(&caps[1]);
+            }
+            if ratio.is_none() {
+                if let Some(caps) = ratio_inline.captures(&text) {
+                    *ratio = parse_float(&caps[1]);
+                } else if ratio_display.is_none() && ratio_inf_inline.is_match(&text) {
+                    *ratio_display = Some("∞".to_string());
+                }
+            }
+            if bonus.is_none() {
+                *bonus = extract_bonus_from_scope(node, &origin_url);
+            }
+            if seeding_count.is_none() {
+                *seeding_count = extract_seeding_from_scope(node, &origin_url);
+            }
         }
-        if ratio.is_none()
-            && let Some(caps) = ratio_inline.captures(&text)
-        {
-            ratio = parse_float(&caps[1]);
+    };
+
+    scan_doc_fallbacks(
+        &doc,
+        &mut uploaded_bytes,
+        &mut downloaded_bytes,
+        &mut ratio,
+        &mut ratio_display,
+        &mut bonus,
+        &mut seeding_count,
+    );
+
+    if uploaded_bytes.is_none()
+        || downloaded_bytes.is_none()
+        || (ratio.is_none() && ratio_display.is_none())
+        || bonus.is_none()
+        || seeding_count.is_none()
+    {
+        if let Ok(home_doc) = parse_checked_html(home_html) {
+            scan_doc_fallbacks(
+                &home_doc,
+                &mut uploaded_bytes,
+                &mut downloaded_bytes,
+                &mut ratio,
+                &mut ratio_display,
+                &mut bonus,
+                &mut seeding_count,
+            );
         }
+    }
+
+    // If downloaded is 0 B while uploaded > 0 B and ratio was non-numeric (e.g. "Inf." / "---"),
+    // expose semantic infinite ratio display instead of looking like a missing field.
+    if ratio.is_none()
+        && ratio_display.is_none()
+        && downloaded_bytes == Some(0)
+        && uploaded_bytes.is_some_and(|u| u > 0)
+    {
+        ratio_display = Some("∞".to_string());
     }
 
     if level.is_none()
         && uploaded_bytes.is_none()
         && downloaded_bytes.is_none()
         && ratio.is_none()
+        && ratio_display.is_none()
         && bonus.is_none()
     {
-        // Still allow if home_html had info_block stats
-        let home_doc = parse_checked_html(home_html)?;
-        for node in home_doc.select(&combined_sel) {
-            let text = element_text(node);
-            if uploaded_bytes.is_none()
-                && let Some(caps) = up_inline.captures(&text)
-            {
-                uploaded_bytes = parse_bytes(&caps[1]);
-            }
-            if downloaded_bytes.is_none()
-                && let Some(caps) = down_inline.captures(&text)
-            {
-                downloaded_bytes = parse_bytes(&caps[1]);
-            }
-            if ratio.is_none()
-                && let Some(caps) = ratio_inline.captures(&text)
-            {
-                ratio = parse_float(&caps[1]);
-            }
-        }
-        if level.is_none()
-            && uploaded_bytes.is_none()
-            && downloaded_bytes.is_none()
-            && ratio.is_none()
-            && bonus.is_none()
-        {
-            bail!("账号详情页面布局无法识别，请检查站点规则配置");
-        }
+        bail!("账号详情页面布局无法识别，请检查站点规则配置");
     }
 
     let _ = (&mut level, &mut bonus);
@@ -1556,6 +1918,7 @@ pub fn parse_account_html(
         uploaded_bytes,
         downloaded_bytes,
         ratio,
+        ratio_display,
         bonus,
         seeding_count,
         sampled_at: Utc::now().to_rfc3339(),
@@ -2459,13 +2822,34 @@ async fn fetch_unit3d_account(site: &PtSiteRecord, token: &str) -> Result<Accoun
         });
         let ratio = root.get("ratio").and_then(|v| {
             v.as_f64()
+                .filter(|f| f.is_finite())
                 .or_else(|| v.as_str().and_then(parse_float))
         });
+        let mut ratio_display = if ratio.is_none()
+            && root
+                .get("ratio")
+                .and_then(|v| v.as_str())
+                .is_some_and(is_infinite_ratio_text)
+        {
+            Some("∞".to_string())
+        } else {
+            None
+        };
+        if ratio.is_none()
+            && ratio_display.is_none()
+            && downloaded_bytes == Some(0)
+            && uploaded_bytes.is_some_and(|u| u > 0)
+        {
+            ratio_display = Some("∞".to_string());
+        }
         let bonus = root
             .get("seedbonus")
             .or_else(|| root.get("bonus"))
             .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(parse_float)));
-        let seeding_count = root.get("seeding").and_then(|v| v.as_u64());
+        let seeding_count = root.get("seeding").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(parse_count_without_unit))
+        });
         let account_id = root
             .get("id")
             .and_then(|v| {
@@ -2483,6 +2867,7 @@ async fn fetch_unit3d_account(site: &PtSiteRecord, token: &str) -> Result<Accoun
             uploaded_bytes,
             downloaded_bytes,
             ratio,
+            ratio_display,
             bonus,
             seeding_count,
             sampled_at: Utc::now().to_rfc3339(),
@@ -2499,6 +2884,7 @@ async fn fetch_unit3d_account(site: &PtSiteRecord, token: &str) -> Result<Accoun
         uploaded_bytes: None,
         downloaded_bytes: None,
         ratio: None,
+        ratio_display: None,
         bonus: None,
         seeding_count: None,
         sampled_at: Utc::now().to_rfc3339(),
@@ -3240,5 +3626,108 @@ mod tests {
         assert_eq!(detail.download_factor, None);
         assert_eq!(detail.upload_factor, None);
         assert_eq!(detail.promotion, None);
+    }
+
+    #[test]
+    fn parse_account_extracts_nexusphp_info_block_bonus_and_seeding() {
+        let site = PtSiteRecord {
+            id: "novahd".into(),
+            name: "NovaHD".into(),
+            profile: "novahd".into(),
+            origin: "https://pt.novahd.top".into(),
+            expected_account_id: None,
+            user_agent: None,
+            proxy_url: None,
+            proxy_node_id: None,
+            rules: Default::default(),
+            enabled: true,
+            allow_export: true,
+            status: "connected".into(),
+            last_account_id: None,
+            last_username: None,
+            last_error: None,
+            last_checked_at: None,
+        };
+        let home_html = r#"
+        <html><body>
+          <div id="info_block">
+            欢迎回来, <a href="userdetails.php?id=14543">lubezhang</a>
+            [<a href="logout.php">退出</a>]
+            魔力值 [<a href="mybonus.php">使用</a>]: 12,345.6
+            分享率: 2.374 上传量: 330.32 GiB 下载量: 139.13 GiB
+            当前活动：<img class="arrowup" alt="Torrents seeding" title="当前做种" src="pic/trans.gif" /> 18
+            <img class="arrowdown" alt="Torrents leeching" title="当前下载" src="pic/trans.gif" /> 2
+          </div>
+        </body></html>"#;
+        // Simulate NexusPHP userdetails where seeding cell is an AJAX toggle without count
+        // and bonus is omitted from the table (only present in #info_block)
+        let detail_html = r#"
+        <html><body>
+          <table>
+            <tr><td class="rowhead">等级</td><td class="rowfollow">Elite User</td></tr>
+            <tr><td class="rowhead">传输</td><td class="rowfollow">分享率: 2.374 上传量: 330.32 GiB 下载量: 139.13 GiB</td></tr>
+            <tr><td class="rowhead">当前做种</td><td class="rowfollow"><a href="javascript:klappe_news('a1')">查看当前做种</a></td></tr>
+          </table>
+        </body></html>"#;
+
+        let acc = parse_account_html(home_html, detail_html, &site, "c_secure_pass=demo").unwrap();
+        assert_eq!(acc.account_id, "14543");
+        assert_eq!(acc.username.as_deref(), Some("lubezhang"));
+        assert_eq!(acc.level.as_deref(), Some("Elite User"));
+        assert_eq!(acc.ratio, Some(2.374));
+        assert_eq!(acc.ratio_display, None);
+        assert_eq!(acc.bonus, Some(12345.6));
+        assert_eq!(acc.seeding_count, Some(18));
+    }
+
+    #[test]
+    fn parse_account_handles_tbdev_infinite_ratio_and_seeding_without_unit_confusion() {
+        let site = PtSiteRecord {
+            id: "retrotoon".into(),
+            name: "RetroToon".into(),
+            profile: "tbdev".into(),
+            origin: "https://retrotoon.world".into(),
+            expected_account_id: None,
+            user_agent: None,
+            proxy_url: None,
+            proxy_node_id: None,
+            rules: Default::default(),
+            enabled: true,
+            allow_export: true,
+            status: "connected".into(),
+            last_account_id: None,
+            last_username: None,
+            last_error: None,
+            last_checked_at: None,
+        };
+        let home_html = r#"
+        <html><body>
+          <div class="statusbar">
+            Welcome <a href="/userdetails.php?id=88">lubezhang</a>
+            <a data-post="/logout.php">Logout</a>
+            <span>Ratio: Inf.</span>
+            <span>↑ 6.00 GiB ↓ 0 B</span>
+            <span>Bonus: 36.4</span>
+            <span>Active Torrents: <a href="/userdetails.php?id=88&amp;seeding=1" title="Seeding">3</a> / 0</span>
+          </div>
+        </body></html>"#;
+        let detail_html = r#"
+        <html><body>
+          <table>
+            <tr><td>Class</td><td>Toon</td></tr>
+            <tr><td>Uploaded</td><td>6.00 GiB</td></tr>
+            <tr><td>Downloaded</td><td>0 B</td></tr>
+            <tr><td>Share Ratio</td><td>Inf.</td></tr>
+            <tr><td>Bonus Points</td><td>36.4 [Spend]</td></tr>
+          </table>
+        </body></html>"#;
+
+        let acc = parse_account_html(home_html, detail_html, &site, "uid=88").unwrap();
+        assert_eq!(acc.level.as_deref(), Some("Toon"));
+        assert_eq!(acc.downloaded_bytes, Some(0));
+        assert_eq!(acc.ratio, None);
+        assert_eq!(acc.ratio_display.as_deref(), Some("∞"));
+        assert_eq!(acc.bonus, Some(36.4));
+        assert_eq!(acc.seeding_count, Some(3));
     }
 }
