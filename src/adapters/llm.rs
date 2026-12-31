@@ -257,29 +257,53 @@ impl HttpLlmGateway {
             body["tools"] = Value::Array(tools_val);
         }
 
-        let mut builder = self.client.post(&url).json(&body);
-        if let Some(key) = req.api_key.as_deref().filter(|k| !k.is_empty()) {
-            builder = builder.bearer_auth(key);
-        }
+        let mut resp = {
+            let mut builder = self.client.post(&url).json(&body);
+            if let Some(key) = req.api_key.as_deref().filter(|k| !k.is_empty()) {
+                builder = builder.bearer_auth(key);
+            }
+            builder.send().await.context("send OpenAI-compat chat request")?
+        };
 
-        let mut resp = builder.send().await.context("send OpenAI-compat chat request")?;
-        if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+        // Graceful 400 fallback for OpenAI-compatible gateways & reasoning models (o1/o3/o4-mini/GPT-5/DeepSeek):
+        // - drop `stream_options` if unsupported
+        // - rewrite `max_tokens` -> `max_completion_tokens` when required by reasoning models
+        // - drop `reasoning_effort` (especially `"none"`) when rejected by gateway
+        for _ in 0..3 {
+            if resp.status() != reqwest::StatusCode::BAD_REQUEST {
+                break;
+            }
             let err_text = resp.text().await.unwrap_or_default();
-            if err_text.to_ascii_lowercase().contains("stream_options") {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("stream_options");
+            let err_lower = err_text.to_ascii_lowercase();
+            let mut patched = false;
+            if let Some(obj) = body.as_object_mut() {
+                if err_lower.contains("stream_options") && obj.remove("stream_options").is_some() {
+                    patched = true;
                 }
-                let mut retry_builder = self.client.post(&url).json(&body);
-                if let Some(key) = req.api_key.as_deref().filter(|k| !k.is_empty()) {
-                    retry_builder = retry_builder.bearer_auth(key);
+                if err_lower.contains("max_completion_tokens")
+                    && let Some(mt) = obj.remove("max_tokens")
+                {
+                    obj.insert("max_completion_tokens".into(), mt);
+                    patched = true;
                 }
-                resp = retry_builder
-                    .send()
-                    .await
-                    .context("retry OpenAI-compat chat request without stream_options")?;
-            } else {
+                if (err_lower.contains("reasoning_effort")
+                    || (err_lower.contains("reasoning") && err_lower.contains("none")))
+                    && obj.remove("reasoning_effort").is_some()
+                {
+                    patched = true;
+                }
+            }
+            if !patched {
                 bail!("模型接口返回 HTTP 400 Bad Request: {}", truncate_err(&err_text));
             }
+            let mut retry_builder = self.client.post(&url).json(&body);
+            if let Some(key) = req.api_key.as_deref().filter(|k| !k.is_empty()) {
+                retry_builder = retry_builder.bearer_auth(key);
+            }
+            resp = retry_builder
+                .send()
+                .await
+                .context("retry OpenAI-compat chat request after 400 downgrade")?;
         }
         if !resp.status().is_success() {
             let status = resp.status();
@@ -956,12 +980,7 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
     est.max(1)
 }
 
-pub fn estimate_llm_usage(
-    req: &LlmRequest,
-    output_text: &str,
-    output_reasoning: &str,
-    tool_calls: &[LlmToolCall],
-) -> LlmUsage {
+pub fn estimate_request_input_tokens(req: &LlmRequest) -> u64 {
     let mut input_tokens = estimate_text_tokens(&req.system_stable)
         .saturating_add(estimate_text_tokens(&req.system_volatile));
     for m in &req.messages {
@@ -982,7 +1001,15 @@ pub fn estimate_llm_usage(
             .saturating_add(estimate_text_tokens(&t.description))
             .saturating_add(estimate_text_tokens(&t.parameters.to_string()));
     }
+    input_tokens
+}
 
+pub fn estimate_llm_usage_with_input(
+    input_tokens: u64,
+    output_text: &str,
+    output_reasoning: &str,
+    tool_calls: &[LlmToolCall],
+) -> LlmUsage {
     let mut output_tokens = estimate_text_tokens(output_text)
         .saturating_add(estimate_text_tokens(output_reasoning));
     for tc in tool_calls {
@@ -999,6 +1026,16 @@ pub fn estimate_llm_usage(
         total_tokens: input_tokens.saturating_add(output_tokens),
         estimated: true,
     }
+}
+
+pub fn estimate_llm_usage(
+    req: &LlmRequest,
+    output_text: &str,
+    output_reasoning: &str,
+    tool_calls: &[LlmToolCall],
+) -> LlmUsage {
+    let input_tokens = estimate_request_input_tokens(req);
+    estimate_llm_usage_with_input(input_tokens, output_text, output_reasoning, tool_calls)
 }
 
 /// Splits SSE lines on raw `b'\n'` boundaries BEFORE decoding UTF-8 so multi-byte CJK/Emoji

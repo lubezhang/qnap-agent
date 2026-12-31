@@ -164,6 +164,7 @@ pub fn merge_with_catalog(stored: Vec<ComposioAppRecord>) -> Vec<ComposioAppReco
 fn build_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build Composio HTTP client")
 }

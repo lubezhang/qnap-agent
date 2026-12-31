@@ -125,7 +125,17 @@ pub fn complete_pairing(conn: &Connection, pairing_code: &str, new_password: &st
     if new_password.len() < 8 {
         bail!("密码长度至少需要 8 位");
     }
+    let pw_hash = hash_password(new_password);
+    complete_pairing_with_hash(conn, pairing_code, &pw_hash)
+}
 
+/// Finalizes pairing using a precomputed PBKDF2 password hash so the expensive KDF never runs
+/// while holding the SQLite write lock or a tokio worker thread.
+pub fn complete_pairing_with_hash(
+    conn: &Connection,
+    pairing_code: &str,
+    pw_hash: &str,
+) -> Result<String> {
     let row: Option<(i64, String)> = conn
         .query_row(
             "SELECT initialized, pairing_code_hash FROM admin_auth WHERE id = 1",
@@ -146,7 +156,6 @@ pub fn complete_pairing(conn: &Connection, pairing_code: &str, new_password: &st
         bail!("配对码不正确");
     }
 
-    let pw_hash = hash_password(new_password);
     let now = Utc::now().to_rfc3339();
     // Invalidate pairing code immediately upon verification
     conn.execute(
@@ -157,17 +166,19 @@ pub fn complete_pairing(conn: &Connection, pairing_code: &str, new_password: &st
     create_session(conn, "admin-initial")
 }
 
-pub fn login_with_password(conn: &Connection, password: &str, label: &str) -> std::result::Result<String, LoginError> {
-    let row: Option<(i64, String, i64, Option<String>)> = conn
+/// Fast read-only pre-check returning the stored password hash so PBKDF2 verification can run
+/// in `spawn_blocking` outside the SQLite lock.
+pub fn prepare_password_login(conn: &Connection) -> std::result::Result<String, LoginError> {
+    let row: Option<(i64, String, Option<String>)> = conn
         .query_row(
-            "SELECT initialized, password_hash, failed_attempts, locked_until FROM admin_auth WHERE id = 1",
+            "SELECT initialized, password_hash, locked_until FROM admin_auth WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| LoginError::Internal(e.to_string()))?;
 
-    let Some((initialized, pw_hash, failed_attempts, locked_until_str)) = row else {
+    let Some((initialized, pw_hash, locked_until_str)) = row else {
         return Err(LoginError::NotInitialized);
     };
     if initialized == 0 {
@@ -185,7 +196,43 @@ pub fn login_with_password(conn: &Connection, password: &str, label: &str) -> st
         }
     }
 
-    if !verify_password(password, &pw_hash) {
+    Ok(pw_hash)
+}
+
+/// Records login verification outcome under the SQLite write lock (updates backoff or issues session).
+pub fn finalize_password_login(
+    conn: &Connection,
+    verified: bool,
+    label: &str,
+) -> std::result::Result<String, LoginError> {
+    let row: Option<(i64, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT initialized, failed_attempts, locked_until FROM admin_auth WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| LoginError::Internal(e.to_string()))?;
+
+    let Some((initialized, failed_attempts, locked_until_str)) = row else {
+        return Err(LoginError::NotInitialized);
+    };
+    if initialized == 0 {
+        return Err(LoginError::NotInitialized);
+    }
+
+    let now = Utc::now();
+    if let Some(locked_str) = locked_until_str
+        && let Ok(locked_dt) = DateTime::parse_from_rfc3339(&locked_str)
+    {
+        let locked_utc = locked_dt.with_timezone(&Utc);
+        if locked_utc > now {
+            let secs = (locked_utc - now).num_seconds().max(1);
+            return Err(LoginError::Locked { retry_after_secs: secs });
+        }
+    }
+
+    if !verified {
         let next_attempts = failed_attempts + 1;
         // Exponential backoff starting at 3rd failure: 15s, 30s, 60s, 120s, max 900s
         let locked_until = if next_attempts >= 3 {
@@ -214,6 +261,12 @@ pub fn login_with_password(conn: &Connection, password: &str, label: &str) -> st
     );
 
     create_session(conn, label).map_err(|e| LoginError::Internal(e.to_string()))
+}
+
+pub fn login_with_password(conn: &Connection, password: &str, label: &str) -> std::result::Result<String, LoginError> {
+    let pw_hash = prepare_password_login(conn)?;
+    let matched = verify_password(password, &pw_hash);
+    finalize_password_login(conn, matched, label)
 }
 
 pub fn create_session(conn: &Connection, label: &str) -> Result<String> {

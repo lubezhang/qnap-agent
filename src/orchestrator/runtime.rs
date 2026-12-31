@@ -7,7 +7,7 @@
 
 use crate::adapters::llm::{
     LlmGateway, LlmImage, LlmMessage, LlmRequest, LlmRole, LlmStreamDelta, LlmToolCall, LlmUsage,
-    estimate_llm_usage, estimate_text_tokens,
+    estimate_llm_usage_with_input, estimate_request_input_tokens, estimate_text_tokens,
 };
 use crate::adapters::security::SandboxVault;
 use crate::config::AppConfig;
@@ -78,7 +78,23 @@ pub enum SubmitError {
 
 struct ActiveThreadHandle {
     cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
     asides: std::sync::Mutex<Vec<String>>,
+}
+
+impl ActiveThreadHandle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
+            asides: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+    }
 }
 
 pub struct RuntimeEngine {
@@ -364,12 +380,37 @@ impl RuntimeEngine {
             }
         };
 
-        let active_handle = Arc::new(ActiveThreadHandle {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            asides: std::sync::Mutex::new(Vec::new()),
-        });
-        self.active_threads
-            .insert(thread_id.to_string(), Arc::clone(&active_handle));
+        // Atomically claim the active slot via DashMap::entry to prevent TOCTOU double-turn race
+        let active_handle = ActiveThreadHandle::new();
+        match self.active_threads.entry(thread_id.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(occ) => {
+                let queued_count = {
+                    let mut g = occ.get().asides.lock().unwrap_or_else(|e| e.into_inner());
+                    g.push(effective_prompt);
+                    g.len()
+                };
+                self.bus.emit(
+                    "steer.queued",
+                    Some(thread_id.to_string()),
+                    thread.bot_id.clone(),
+                    json!({
+                        "message": user_msg,
+                        "queued_count": queued_count,
+                    }),
+                );
+                let resp = json!({
+                    "mode": "steered",
+                    "thread_id": thread_id,
+                    "message": user_msg,
+                    "queued_count": queued_count,
+                });
+                self.record_receipt(send_id, thread_id, &resp);
+                return Ok(resp);
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(Arc::clone(&active_handle));
+            }
+        }
 
         let rt = Arc::clone(self);
         let tid = thread_id.to_string();
@@ -405,7 +446,7 @@ impl RuntimeEngine {
     pub fn interrupt_thread(&self, thread_id: &str) -> bool {
         let mut interrupted = false;
         if let Some(handle) = self.active_threads.get(thread_id) {
-            handle.cancelled.store(true, Ordering::Release);
+            handle.cancel();
             interrupted = true;
         }
         self.broker.cancel_thread(thread_id);
@@ -884,10 +925,7 @@ impl RuntimeEngine {
                 .storage
                 .with_core_read(|c| core_repo::get_thread(c, &thread_id))
             {
-                let ah = Arc::new(ActiveThreadHandle {
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                    asides: std::sync::Mutex::new(Vec::new()),
-                });
+                let ah = ActiveThreadHandle::new();
                 self.active_threads.insert(thread_id.clone(), Arc::clone(&ah));
                 let mut handles = Vec::new();
                 for bid in outcome.selected {
@@ -958,16 +996,13 @@ impl RuntimeEngine {
             }),
         );
 
-        let active_handle = Arc::new(ActiveThreadHandle {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            asides: std::sync::Mutex::new(Vec::new()),
-        });
-        let registered_active = if self.active_threads.contains_key(&thread.id) {
-            false
-        } else {
-            self.active_threads
-                .insert(thread.id.clone(), Arc::clone(&active_handle));
-            true
+        let active_handle = ActiveThreadHandle::new();
+        let registered_active = match self.active_threads.entry(thread.id.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => false,
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(Arc::clone(&active_handle));
+                true
+            }
         };
 
         let outcome = self
@@ -1057,16 +1092,13 @@ impl RuntimeEngine {
             }),
         );
 
-        let active_handle = Arc::new(ActiveThreadHandle {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            asides: std::sync::Mutex::new(Vec::new()),
-        });
-        let registered_active = if self.active_threads.contains_key(&thread.id) {
-            false
-        } else {
-            self.active_threads
-                .insert(thread.id.clone(), Arc::clone(&active_handle));
-            true
+        let active_handle = ActiveThreadHandle::new();
+        let registered_active = match self.active_threads.entry(thread.id.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => false,
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(Arc::clone(&active_handle));
+                true
+            }
         };
 
         let channel_usage_source = if channel_source.eq_ignore_ascii_case("telegram") {
@@ -1449,7 +1481,8 @@ impl RuntimeEngine {
                 max_tokens: 4096,
                 thinking_level: effective_thinking,
             };
-            let req_for_usage = req.clone();
+            // Pre-compute input token estimate BEFORE moving `req` to avoid cloning multi-MB base64 images
+            let estimated_input_tokens = estimate_request_input_tokens(&req);
 
             let (tx, mut rx) = mpsc::channel::<LlmStreamDelta>(64);
             let gateway = Arc::clone(&self.llm);
@@ -1461,11 +1494,22 @@ impl RuntimeEngine {
             let mut step_calls: Vec<LlmToolCall> = Vec::new();
             let mut step_usage: Option<LlmUsage> = None;
 
-            while let Some(delta) = rx.recv().await {
+            loop {
                 if active.cancelled.load(Ordering::Acquire) {
                     stream_task.abort();
                     break;
                 }
+                let maybe_delta = tokio::select! {
+                    biased;
+                    _ = active.cancel_notify.notified() => {
+                        stream_task.abort();
+                        break;
+                    }
+                    d = rx.recv() => d,
+                };
+                let Some(delta) = maybe_delta else {
+                    break;
+                };
                 match delta {
                     LlmStreamDelta::Text(t) => {
                         step_text.push_str(&t);
@@ -1553,7 +1597,12 @@ impl RuntimeEngine {
             }
 
             let resolved_usage = step_usage.unwrap_or_else(|| {
-                estimate_llm_usage(&req_for_usage, &step_text, &step_reasoning, &step_calls)
+                estimate_llm_usage_with_input(
+                    estimated_input_tokens,
+                    &step_text,
+                    &step_reasoning,
+                    &step_calls,
+                )
             });
             if let Ok(recorded) = self.usage.record_usage(RecordUsageInput {
                 source: usage_source,
@@ -1702,6 +1751,26 @@ impl RuntimeEngine {
                 }
                 break;
             }
+        }
+
+        // Always re-check cancellation after exiting the step loop so an interrupted turn is never marked Completed
+        if active.cancelled.load(Ordering::Acquire) {
+            assignment.status = AssignmentStatus::Cancelled;
+            assignment.updated_at = Utc::now();
+            self.save_and_emit_assignment(&assignment);
+            self.bus.flush_deltas();
+            self.bus.emit(
+                "turn.completed",
+                Some(thread.id.clone()),
+                Some(bot.id.clone()),
+                json!({ "assignment_id": assignment.id, "cancelled": true }),
+            );
+            return BotTurnOutcome {
+                assignment_id: assignment.id,
+                status: AssignmentStatus::Cancelled,
+                reply_text: final_assistant_text,
+                error: Some("本轮已被中断取消".into()),
+            };
         }
 
         let redacted_content = self.vault.redact_text(&final_assistant_text);
@@ -2001,12 +2070,7 @@ impl RuntimeEngine {
             .active_threads
             .get(&thread.id)
             .map(|r| Arc::clone(r.value()))
-            .unwrap_or_else(|| {
-                Arc::new(ActiveThreadHandle {
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                    asides: std::sync::Mutex::new(Vec::new()),
-                })
-            });
+            .unwrap_or_else(ActiveThreadHandle::new);
 
         // 7. Dispatch 1 tokio task per target bot (1 Bot = 1 tokio coroutine)
         if !req.wait_for_reply {
@@ -2292,12 +2356,13 @@ impl RuntimeEngine {
                 continue;
             }
             let path = uploads_dir.join(&att.id);
+            let actual_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(att.size);
             let mut block = format!(
-                "- 附件 `{}`（类型：`{}`, 大小：{} bytes, 路径：`{}`）",
+                "- 附件 `{}`（类型：`{}`, 大小：{} bytes, 引用：`{}`）",
                 att.filename,
                 att.mime_type,
-                att.size,
-                path.display()
+                actual_size,
+                att.url
             );
 
             let ext = path
@@ -2334,11 +2399,12 @@ impl RuntimeEngine {
                         | "ini"
                         | "conf"
                 );
-            if is_text_like && att.size <= MAX_INLINE_TEXT_BYTES as u64 {
+            if is_text_like && actual_size <= MAX_INLINE_TEXT_BYTES as u64 {
                 if let Ok(bytes) = std::fs::read(&path) {
                     if let Ok(text) = String::from_utf8(bytes) {
-                        let snippet: String = text.chars().take(MAX_INLINE_CHARS).collect();
-                        let truncated = text.chars().count() > MAX_INLINE_CHARS;
+                        let redacted = self.vault.redact_text(&text);
+                        let snippet: String = redacted.chars().take(MAX_INLINE_CHARS).collect();
+                        let truncated = redacted.chars().count() > MAX_INLINE_CHARS;
                         block.push_str("\n```\n");
                         block.push_str(&snippet);
                         if truncated {

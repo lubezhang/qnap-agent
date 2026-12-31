@@ -12,6 +12,7 @@ const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 fn build_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build MCP HTTP client")
 }

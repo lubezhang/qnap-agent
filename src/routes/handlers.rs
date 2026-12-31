@@ -75,9 +75,19 @@ pub struct PairInput {
 }
 
 pub async fn auth_pair(State(state): State<AppState>, Json(body): Json<PairInput>) -> Response {
+    if body.password.len() < 8 {
+        return json_err(StatusCode::BAD_REQUEST, "密码长度至少需要 8 位");
+    }
+    // Offload 120k-iter PBKDF2 off tokio worker threads & outside SQLite write lock
+    let pw_plain = body.password.clone();
+    let pw_hash = match tokio::task::spawn_blocking(move || auth::hash_password(&pw_plain)).await {
+        Ok(h) => h,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
     match state
         .storage
-        .with_core_write(|c| auth::complete_pairing(c, &body.pairing_code, &body.password))
+        .with_core_write(|c| auth::complete_pairing_with_hash(c, &body.pairing_code, &pw_hash))
     {
         Ok(token) => {
             let _ = state.storage.with_core_write(|c| {
@@ -100,15 +110,59 @@ pub struct LoginInput {
 }
 
 pub async fn auth_login(State(state): State<AppState>, Json(body): Json<LoginInput>) -> Response {
-    let label = body.label.as_deref().unwrap_or("web-session");
+    let label = body.label.as_deref().unwrap_or("web-session").to_string();
+
+    // Step 1: fast read-only check under lock (returns stored hash or NotInitialized/Locked)
+    let pre = state
+        .storage
+        .with_core_read(|c| Ok(auth::prepare_password_login(c)));
+    let stored_hash = match pre {
+        Ok(Ok(h)) => h,
+        Ok(Err(auth::LoginError::NotInitialized)) => {
+            return json_err(StatusCode::BAD_REQUEST, "系统尚未配对初始化");
+        }
+        Ok(Err(auth::LoginError::Locked { retry_after_secs })) => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": format!("连续密码错误次数过多，请在 {retry_after_secs} 秒后重试"),
+                    "retry_after_secs": retry_after_secs,
+                })),
+            )
+                .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+            return resp;
+        }
+        Ok(Err(auth::LoginError::InvalidCredentials)) => {
+            return json_err(StatusCode::UNAUTHORIZED, "管理员密码错误");
+        }
+        Ok(Err(auth::LoginError::Internal(e))) => {
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    // Step 2: run 120k-iter PBKDF2 off tokio worker threads without holding SQLite lock
+    let pw_plain = body.password.clone();
+    let verified =
+        match tokio::task::spawn_blocking(move || auth::verify_password(&pw_plain, &stored_hash))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+
+    // Step 3: atomically record failure backoff or create session under write lock
     let res = state
         .storage
-        .with_core_write(|c| Ok(auth::login_with_password(c, &body.password, label)));
+        .with_core_write(|c| Ok(auth::finalize_password_login(c, verified, &label)));
 
     match res {
         Ok(Ok(token)) => {
             let _ = state.storage.with_core_write(|c| {
-                core_repo::append_audit(c, "owner", "auth.login", "admin", "ok", label)?;
+                core_repo::append_audit(c, "owner", "auth.login", "admin", "ok", &label)?;
                 Ok(())
             });
             let mut resp = Json(json!({ "ok": true, "token": token })).into_response();
@@ -263,9 +317,11 @@ fn async_stream_events(
     rx: tokio::sync::broadcast::Receiver<crate::contracts::RuntimeEvent>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let mut initial_events: Vec<Event> = Vec::new();
+    let mut init_max_seq: u64 = 0;
     match replay {
         Some(ReplayOutcome::Events(evs)) => {
             for ev in evs {
+                init_max_seq = init_max_seq.max(ev.seq);
                 if let Ok(data) = serde_json::to_string(&ev) {
                     initial_events.push(
                         Event::default()
@@ -280,6 +336,7 @@ fn async_stream_events(
             oldest_seq,
             latest_seq,
         }) => {
+            init_max_seq = latest_seq;
             initial_events.push(
                 Event::default().event("resync_required").data(
                     json!({
@@ -295,22 +352,26 @@ fn async_stream_events(
     }
 
     let init_stream = futures_util::stream::iter(initial_events.into_iter().map(Ok));
-    let live_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+    let live_stream = futures_util::stream::unfold((rx, init_max_seq), |(mut rx, last_sent)| async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
+                    if ev.seq <= last_sent {
+                        continue;
+                    }
+                    let next_sent = ev.seq;
                     let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                     let sse_ev = Event::default()
                         .id(ev.seq.to_string())
                         .event(ev.event_type)
                         .data(data);
-                    return Some((Ok(sse_ev), rx));
+                    return Some((Ok(sse_ev), (rx, next_sent)));
                 }
                 Err(RecvError::Lagged(skipped)) => {
                     let sse_ev = Event::default().event("resync_required").data(
                         json!({ "reason": "lagged", "skipped": skipped }).to_string(),
                     );
-                    return Some((Ok(sse_ev), rx));
+                    return Some((Ok(sse_ev), (rx, last_sent)));
                 }
                 Err(RecvError::Closed) => return None,
             }
@@ -586,6 +647,16 @@ pub async fn put_roots(
 
     if let Err(e) = state.storage.with_core_write(|c| {
         core_repo::set_allowed_roots(c, &validated)?;
+        // Cascade revocation: prune any removed root from every bot's allowed_roots
+        let all_bots = core_repo::list_bots(c)?;
+        for mut bot in all_bots {
+            let orig_len = bot.allowed_roots.len();
+            bot.allowed_roots.retain(|r| validated.contains(r));
+            if bot.allowed_roots.len() != orig_len {
+                bot.updated_at = Utc::now();
+                core_repo::upsert_bot(c, &bot)?;
+            }
+        }
         core_repo::append_audit(
             c,
             "owner",
@@ -1777,11 +1848,18 @@ pub async fn upload_image(
 
     let id = format!("{}.{ext}", Uuid::now_v7().simple());
     let uploads_dir = state.cfg.uploads_dir();
-    if let Err(e) = std::fs::create_dir_all(&uploads_dir) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
     let dst = uploads_dir.join(&id);
-    if let Err(e) = std::fs::write(&dst, &body) {
+    let data = body.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        std::fs::create_dir_all(&uploads_dir)?;
+        std::fs::write(&dst, &data)?;
+        set_upload_file_mode_0600(&dst);
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .and_then(|r| r)
+    {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
 
@@ -1829,11 +1907,18 @@ pub async fn upload_file(
 
     let id = format!("{}.{ext}", Uuid::now_v7().simple());
     let uploads_dir = state.cfg.uploads_dir();
-    if let Err(e) = std::fs::create_dir_all(&uploads_dir) {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
     let dst = uploads_dir.join(&id);
-    if let Err(e) = std::fs::write(&dst, &body) {
+    let data = body.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        std::fs::create_dir_all(&uploads_dir)?;
+        std::fs::write(&dst, &data)?;
+        set_upload_file_mode_0600(&dst);
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .and_then(|r| r)
+    {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
 
@@ -1845,6 +1930,34 @@ pub async fn upload_file(
         url: format!("/api/uploads/{id}"),
     };
     (StatusCode::CREATED, Json(att)).into_response()
+}
+
+fn set_upload_file_mode_0600(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// RFC 5987 percent-encoding for `filename*=UTF-8''...` (encodes space as `%20`, never `+`).
+fn encode_rfc5987_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for &b in input.as_bytes() {
+        let is_attr_char = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if is_attr_char {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
 }
 
 pub async fn get_uploaded_image(
@@ -1861,9 +1974,10 @@ pub async fn get_uploaded_image(
         return json_err(StatusCode::BAD_REQUEST, "无效的附件 ID");
     }
     let path = state.cfg.uploads_dir().join(&id);
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(file) = tokio::fs::File::open(&path).await else {
         return json_err(StatusCode::NOT_FOUND, "未找到该附件");
     };
+    let file_len = file.metadata().await.ok().map(|m| m.len());
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -1875,7 +1989,7 @@ pub async fn get_uploaded_image(
         "webp" => "image/webp",
         "gif" => "image/gif",
         "pdf" => "application/pdf",
-        "txt" | "log" | "md" | "csv" | "json" | "yaml" | "yml" | "toml" | "xml" => {
+        "txt" | "log" | "md" | "csv" | "json" | "yaml" | "yml" | "toml" => {
             "text/plain; charset=utf-8"
         }
         _ => mime_guess::from_ext(&ext)
@@ -1883,14 +1997,22 @@ pub async fn get_uploaded_image(
             .unwrap_or("application/octet-stream"),
     };
 
-    let force_attachment = matches!(
+    // Strict allowlist for inline rendering (blocks SVG/SVGZ/HTML/XHTML/XHT/MHTML/JS same-origin XSS)
+    let inline_allowed = matches!(
         ext.as_str(),
-        "html" | "htm" | "xhtml" | "svg" | "js" | "mjs" | "cjs"
-    ) || matches!(q.download.as_deref(), Some("1" | "true" | "yes"));
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "pdf" | "txt" | "log" | "md" | "csv" | "json" | "yaml" | "yml" | "toml"
+    );
+    let force_attachment = !inline_allowed
+        || matches!(q.download.as_deref(), Some("1" | "true" | "yes"));
 
     let mut resp_headers = HeaderMap::new();
     if let Ok(v) = header::HeaderValue::from_str(mime) {
         resp_headers.insert(header::CONTENT_TYPE, v);
+    }
+    if let Some(len) = file_len
+        && let Ok(v) = header::HeaderValue::from_str(&len.to_string())
+    {
+        resp_headers.insert(header::CONTENT_LENGTH, v);
     }
     resp_headers.insert(
         header::CACHE_CONTROL,
@@ -1916,7 +2038,7 @@ pub async fn get_uploaded_image(
                 }
             })
             .collect();
-        let encoded_utf8: String = url::form_urlencoded::byte_serialize(dl_name.as_bytes()).collect();
+        let encoded_utf8 = encode_rfc5987_value(&dl_name);
         let cd = format!(
             "attachment; filename=\"{}\"; filename*=UTF-8''{}",
             ascii_fallback.replace('"', "_"),
@@ -1927,7 +2049,9 @@ pub async fn get_uploaded_image(
         }
     }
 
-    (StatusCode::OK, resp_headers, bytes).into_response()
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+    let body = axum::body::Body::from_stream(stream);
+    (StatusCode::OK, resp_headers, body).into_response()
 }
 
 pub async fn interrupt_turn(

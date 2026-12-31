@@ -51,13 +51,14 @@ export function onUnauthorized(cb: () => void) {
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const { headers: extraHeaders, ...restInit } = init || {};
   const resp = await fetch(url, {
     credentials: 'include',
+    ...restInit,
     headers: {
       'Content-Type': 'application/json',
-      ...(init?.headers || {}),
+      ...(extraHeaders || {}),
     },
-    ...init,
   });
 
   const text = await resp.text();
@@ -286,12 +287,17 @@ export const api = {
     request<GlobalSearchResult>(
       `/api/search?q=${encodeURIComponent(q)}&limit=${encodeURIComponent(String(limit))}`,
     ),
-  uploadAttachment: async (file: File): Promise<ImageAttachment> => {
+  uploadAttachment: async (
+    file: File,
+    opts?: { filename?: string; signal?: AbortSignal },
+  ): Promise<ImageAttachment> => {
     const qs = new URLSearchParams();
-    if (file.name) qs.set('filename', file.name);
+    const effectiveName = opts?.filename || file.name;
+    if (effectiveName) qs.set('filename', effectiveName);
     const resp = await fetch(`/api/uploads/file?${qs.toString()}`, {
       method: 'POST',
       credentials: 'include',
+      signal: opts?.signal,
       headers: {
         'Content-Type': file.type || 'application/octet-stream',
       },

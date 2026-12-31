@@ -1275,15 +1275,23 @@ export function ChatStream() {
     }
   }
 
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+
   async function uploadSinglePending(entry: PendingAttachment) {
+    const controller = new AbortController();
+    uploadControllersRef.current.set(entry.localId, controller);
     try {
-      const uploaded = await api.uploadAttachment(entry.file);
-      setPendingAttachments((prev) =>
-        prev.map((item) =>
+      const uploaded = await api.uploadAttachment(entry.file, {
+        filename: entry.filename,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      setPendingAttachments((prev) => {
+        const next = prev.map((item) =>
           item.localId === entry.localId
             ? {
                 ...item,
-                status: 'ready',
+                status: 'ready' as const,
                 size: uploaded.size,
                 filename: uploaded.filename,
                 mimeType: uploaded.mime_type,
@@ -1291,22 +1299,29 @@ export function ChatStream() {
                 error: undefined,
               }
             : item,
-        ),
-      );
+        );
+        pendingAttachmentsRef.current = next;
+        return next;
+      });
     } catch (err: any) {
+      if (controller.signal.aborted || err?.name === 'AbortError') return;
       const msg = err?.message || '上传失败';
-      setPendingAttachments((prev) =>
-        prev.map((item) =>
+      setPendingAttachments((prev) => {
+        const next = prev.map((item) =>
           item.localId === entry.localId
             ? {
                 ...item,
-                status: 'error',
+                status: 'error' as const,
                 error: msg,
               }
             : item,
-        ),
-      );
+        );
+        pendingAttachmentsRef.current = next;
+        return next;
+      });
       showToast(msg, 'error');
+    } finally {
+      uploadControllersRef.current.delete(entry.localId);
     }
   }
 
@@ -1365,26 +1380,47 @@ export function ChatStream() {
 
     if (queued.length === 0) return;
 
-    // Synchronously reserve slots before parallel upload so rapid consecutive Ctrl+V / drops never lose items
+    // Synchronously reserve slots before bounded-concurrency upload (max 2 concurrent to protect 2GB NAS RAM)
     const nextPending = [...pendingAttachmentsRef.current, ...queued];
     pendingAttachmentsRef.current = nextPending;
     setPendingAttachments(nextPending);
 
-    await Promise.all(queued.map((entry) => uploadSinglePending(entry)));
+    const MAX_CONCURRENT_UPLOADS = 2;
+    let cursor = 0;
+    const workers = Array.from(
+      { length: Math.min(MAX_CONCURRENT_UPLOADS, queued.length) },
+      async () => {
+        while (cursor < queued.length) {
+          const idx = cursor;
+          cursor += 1;
+          const item = queued[idx];
+          if (!pendingAttachmentsRef.current.some((p) => p.localId === item.localId)) {
+            continue;
+          }
+          await uploadSinglePending(item);
+        }
+      },
+    );
+    await Promise.all(workers);
   }
 
   function retryPendingAttachment(localId: string) {
     const target = pendingAttachmentsRef.current.find((x) => x.localId === localId);
     if (!target || target.status !== 'error') return;
-    setPendingAttachments((prev) =>
-      prev.map((item) =>
-        item.localId === localId ? { ...item, status: 'uploading', error: undefined } : item,
-      ),
+    const updated = pendingAttachmentsRef.current.map((item) =>
+      item.localId === localId ? { ...item, status: 'uploading' as const, error: undefined } : item,
     );
+    pendingAttachmentsRef.current = updated;
+    setPendingAttachments(updated);
     void uploadSinglePending(target);
   }
 
   function removePendingAttachment(localId: string) {
+    const ctrl = uploadControllersRef.current.get(localId);
+    if (ctrl) {
+      ctrl.abort();
+      uploadControllersRef.current.delete(localId);
+    }
     setPendingAttachments((prev) => {
       const hit = prev.find((x) => x.localId === localId);
       if (hit?.previewUrl) URL.revokeObjectURL(hit.previewUrl);
@@ -1395,6 +1431,10 @@ export function ChatStream() {
   }
 
   function clearAllPendingAttachments() {
+    for (const ctrl of uploadControllersRef.current.values()) {
+      ctrl.abort();
+    }
+    uploadControllersRef.current.clear();
     for (const p of pendingAttachmentsRef.current) {
       if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
     }

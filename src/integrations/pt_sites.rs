@@ -849,7 +849,17 @@ async fn fetch_site_bytes_inner(
             bail!("站点 Cookie 已失效或无权访问（HTTP 401）");
         }
         if status == 403 {
-            let snippet = resp.text().await.unwrap_or_default();
+            // Bounded stream read (<= 64 KB) to prevent 403 error-body OOM on 2GB NAS
+            let mut err_buf = Vec::new();
+            let mut err_stream = resp.bytes_stream();
+            while let Some(Ok(c)) = err_stream.next().await {
+                let remaining = (64 * 1024usize).saturating_sub(err_buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                err_buf.extend_from_slice(&c[..c.len().min(remaining)]);
+            }
+            let snippet = String::from_utf8_lossy(&err_buf);
             let head: String = snippet.chars().take(512).collect();
             if head.to_ascii_lowercase().contains("captcha")
                 || head.to_ascii_lowercase().contains("challenge")
@@ -2579,6 +2589,7 @@ pub fn validate_subscription_url(raw: &str) -> Result<(String, String)> {
     if trimmed.is_empty() {
         bail!("Clash 订阅链接不能为空");
     }
+    crate::orchestrator::safety_floor::validate_outbound_url(trimmed)?;
     let parsed = Url::parse(trimmed).with_context(|| "无效的 Clash 订阅链接格式")?;
     let host = parsed
         .host_str()
@@ -2589,10 +2600,6 @@ pub fn validate_subscription_url(raw: &str) -> Result<(String, String)> {
         "https" => {}
         "http" if is_loopback => {}
         _ => bail!("Clash 订阅链接必须使用 https://（仅本机回环地址允许 http://）"),
-    }
-    let lower = host.to_ascii_lowercase();
-    if lower == "metadata.google.internal" || lower == "169.254.169.254" {
-        bail!("拒绝访问云元数据地址");
     }
     Ok((trimmed.to_string(), host))
 }
@@ -2723,11 +2730,18 @@ pub fn parse_clash_subscription_yaml(
         let has_auth = !username.is_empty() || !password.is_empty();
 
         let auth_part = if has_auth {
-            let u: String =
-                url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
-            let p: String =
-                url::form_urlencoded::byte_serialize(password.as_bytes()).collect();
-            format!("{u}:{p}@")
+            let pct_encode = |s: &str| -> String {
+                let mut out = String::with_capacity(s.len());
+                for &b in s.as_bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                        out.push(b as char);
+                    } else {
+                        out.push_str(&format!("%{:02X}", b));
+                    }
+                }
+                out
+            };
+            format!("{}:{}@", pct_encode(&username), pct_encode(&password))
         } else {
             String::new()
         };
@@ -2779,6 +2793,7 @@ pub async fn fetch_clash_subscription(sub_url: &str) -> Result<ParsedClashSubscr
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(20))
         .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build subscription HTTP client")?;
 
@@ -2843,21 +2858,27 @@ async fn probe_single_proxy_node(
     }
 }
 
-/// Concurrently measures latency (max 8 in-flight) for all nodes and sorts fastest-first.
+/// Concurrently measures latency (max 8 in-flight, capped at 100 nodes) and sorts fastest-first.
 pub async fn test_proxy_nodes_latency(
     nodes: &mut Vec<PtProxyNodeRecord>,
     secrets: &HashMap<String, String>,
     test_url: Option<&str>,
 ) {
-    let target = test_url
+    let candidate = test_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_PROXY_TEST_URL)
-        .to_string();
+        .unwrap_or(DEFAULT_PROXY_TEST_URL);
+    let target = if crate::orchestrator::safety_floor::validate_outbound_url(candidate).is_ok() {
+        candidate.to_string()
+    } else {
+        DEFAULT_PROXY_TEST_URL.to_string()
+    };
 
+    const MAX_TESTED_NODES: usize = 100;
     let jobs: Vec<(usize, Option<String>)> = nodes
         .iter()
         .enumerate()
+        .take(MAX_TESTED_NODES)
         .map(|(idx, n)| (idx, secrets.get(&n.id).cloned()))
         .collect();
 

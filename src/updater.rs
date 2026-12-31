@@ -1024,7 +1024,16 @@ impl UpdaterService {
             return Err(self.fail_install(actor, &release.version, e));
         }
 
-        if let Some(checksum_url) = &release.checksum_url {
+        let Some(checksum_url) = &release.checksum_url else {
+            let _ = std::fs::remove_file(&part_path);
+            guard.finished = true;
+            return Err(self.fail_install(
+                actor,
+                &release.version,
+                anyhow!("该 GitHub Release 缺少 SHA256SUMS.txt 校验文件，已拒绝安装以保障安装包完整性"),
+            ));
+        };
+        {
             let checksum_timeout = self.response_timeout().min(Duration::from_secs(45));
             let checksum_client = build_http_client(
                 cfg.http_proxy.as_deref(),

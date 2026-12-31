@@ -5,10 +5,51 @@
 //! - Basic SSRF guard for outbound URLs
 
 use anyhow::{Result, bail};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
+const FORBIDDEN_SYSTEM_PREFIXES: &[&str] = &[
+    "/",
+    "/etc",
+    "/private/etc",
+    "/tmp",
+    "/private/tmp",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/sbin",
+    "/bin",
+    "/usr",
+    "/var/run",
+    "/var/tmp",
+    "/var/log",
+    "/private/var/run",
+    "/private/var/tmp",
+    "/private/var/log",
+];
+
+fn reject_forbidden_root_candidate(candidate: &Path, data_dir_candidate: &Path) -> Result<()> {
+    for f in FORBIDDEN_SYSTEM_PREFIXES {
+        let fp = Path::new(f);
+        if candidate == fp || (*f != "/" && candidate.starts_with(fp)) {
+            bail!("安全红线禁止挂载系统敏感目录: {}", candidate.display());
+        }
+    }
+    if candidate == data_dir_candidate
+        || candidate.starts_with(data_dir_candidate)
+        || data_dir_candidate.starts_with(candidate)
+    {
+        bail!(
+            "安全红线禁止挂载 Agent 自身数据目录或其父目录: {}",
+            candidate.display()
+        );
+    }
+    Ok(())
+}
+
 /// Checks if a directory path is permitted to be registered as a global whitelisted shared root.
+/// Supports QNAP QTS's standard `/share/<ShareName>` symlinks pointing to `/share/CACHEDEV*_DATA/<ShareName>`
+/// while canonicalizing existing targets so symlinks to `/etc`, `/proc`, `/tmp`, or `data_dir` are blocked.
 pub fn validate_whitelist_root(root: &Path, data_dir: &Path) -> Result<PathBuf> {
     if !root.is_absolute() {
         bail!("白名单目录必须是绝对路径: {}", root.display());
@@ -19,31 +60,13 @@ pub fn validate_whitelist_root(root: &Path, data_dir: &Path) -> Result<PathBuf> 
 
     let normalized = normalize_lexical(root);
     let norm_data = normalize_lexical(data_dir);
+    reject_forbidden_root_candidate(&normalized, &norm_data)?;
 
-    let forbidden = [
-        "/",
-        "/etc",
-        "/tmp",
-        "/private/tmp",
-        "/proc",
-        "/sys",
-        "/dev",
-        "/sbin",
-        "/bin",
-        "/usr",
-        "/var/run",
-        "/var/tmp",
-        "/var/log",
-    ];
-    for f in forbidden {
-        let fp = Path::new(f);
-        if normalized == fp || (f != "/" && normalized.starts_with(fp)) {
-            bail!("安全红线禁止挂载系统敏感目录: {}", normalized.display());
-        }
-    }
-
-    if normalized == norm_data || normalized.starts_with(&norm_data) || norm_data.starts_with(&normalized) {
-        bail!("安全红线禁止挂载 Agent 自身数据目录或其父目录: {}", normalized.display());
+    // Also validate canonical target when the path already exists (allows legal QTS /share/* symlinks
+    // while blocking symlinks that resolve into /etc, /proc, /sys, /tmp, or Agent data_dir).
+    let canon_data = std::fs::canonicalize(&norm_data).unwrap_or_else(|_| norm_data.clone());
+    if let Ok(canon_root) = std::fs::canonicalize(&normalized) {
+        reject_forbidden_root_candidate(&canon_root, &canon_data)?;
     }
 
     Ok(normalized)
@@ -164,8 +187,28 @@ pub fn check_sensitive_path(path: &Path, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
+    v4.is_link_local() || v4.is_unspecified()
+}
+
+fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
+    if v6.is_unspecified() {
+        return true;
+    }
+    // Block link-local IPv6 (`fe80::/10`)
+    if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // Block IPv4-mapped IPv6 targeting blocked IPv4 ranges (e.g. `::ffff:169.254.169.254`)
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    false
+}
+
 /// Basic SSRF guard for outbound provider / webhook URLs.
-/// Allows private LAN IPs (needed for Ollama/vLLM on home LAN) while blocking cloud metadata & non-HTTP schemes.
+/// Allows private LAN IPs (needed for Ollama/vLLM on home LAN) while blocking cloud metadata,
+/// link-local/unspecified IPv4 & IPv6 (including IPv4-mapped IPv6), and non-HTTP schemes.
 pub fn validate_outbound_url(raw_url: &str) -> Result<()> {
     let parsed = url::Url::parse(raw_url)
         .map_err(|e| anyhow::anyhow!("非法 URL: {e}"))?;
@@ -173,22 +216,38 @@ pub fn validate_outbound_url(raw_url: &str) -> Result<()> {
         "http" | "https" => {}
         other => bail!("禁止的协议方案: {other}"),
     }
-    if let Some(host) = parsed.host_str() {
-        let lower = host.to_ascii_lowercase();
-        if lower == "metadata.google.internal" || lower == "169.254.169.254" {
-            bail!("403: SSRF 拦截云元数据地址: {host}");
-        }
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            match ip {
-                IpAddr::V4(v4) if v4.is_link_local() || v4.is_unspecified() => {
-                    bail!("403: SSRF 拦截链路本地或未指定地址: {v4}");
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            if lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+                || lower == "169.254.169.254"
+            {
+                bail!("403: SSRF 拦截云元数据地址: {domain}");
+            }
+            if let Ok(ip) = lower.parse::<IpAddr>() {
+                match ip {
+                    IpAddr::V4(v4) if is_blocked_ipv4(v4) => {
+                        bail!("403: SSRF 拦截链路本地或未指定地址: {v4}");
+                    }
+                    IpAddr::V6(v6) if is_blocked_ipv6(v6) => {
+                        bail!("403: SSRF 拦截受限 IPv6 地址: {v6}");
+                    }
+                    _ => {}
                 }
-                IpAddr::V6(v6) if v6.is_unspecified() => {
-                    bail!("403: SSRF 拦截未指定 IPv6 地址: {v6}");
-                }
-                _ => {}
             }
         }
+        Some(url::Host::Ipv4(v4)) => {
+            if is_blocked_ipv4(v4) {
+                bail!("403: SSRF 拦截链路本地或未指定地址: {v4}");
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if is_blocked_ipv6(v6) {
+                bail!("403: SSRF 拦截受限 IPv6 地址: {v6}");
+            }
+        }
+        None => bail!("非法 URL: 缺少主机名"),
     }
     Ok(())
 }
@@ -247,6 +306,33 @@ mod tests {
             let ok_file = share_dir.join("notes.txt");
             std::fs::write(&ok_file, "hello").unwrap();
             assert!(resolve_in_whitelist(&ok_file.to_string_lossy(), &roots, &data_dir).is_ok());
+
+            // Symlink root pointing to `/etc` or `data_dir` must be rejected by validate_whitelist_root,
+            // while a symlink root pointing to a legal share dir (like QTS `/share/Public -> /share/CACHEDEV1_DATA/Public`) succeeds
+            let root_to_etc = tmp.path().join("sneaky-etc-root");
+            symlink("/etc", &root_to_etc).unwrap();
+            assert!(validate_whitelist_root(&root_to_etc, &data_dir).is_err());
+
+            let root_to_data = tmp.path().join("sneaky-data-root");
+            symlink(&data_dir, &root_to_data).unwrap();
+            assert!(validate_whitelist_root(&root_to_data, &data_dir).is_err());
+
+            let legal_qts_share_link = tmp.path().join("Public");
+            symlink(&share_dir, &legal_qts_share_link).unwrap();
+            assert!(validate_whitelist_root(&legal_qts_share_link, &data_dir).is_ok());
         }
+    }
+
+    #[test]
+    fn outbound_url_blocks_ipv6_unspecified_link_local_and_mapped_metadata() {
+        assert!(validate_outbound_url("http://[::]:8080/").is_err());
+        assert!(validate_outbound_url("http://[fe80::1]/").is_err());
+        assert!(validate_outbound_url("http://[::ffff:169.254.169.254]/latest/meta-data/").is_err());
+        assert!(validate_outbound_url("http://[::ffff:0.0.0.0]/").is_err());
+        assert!(validate_outbound_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_outbound_url("file:///etc/passwd").is_err());
+        // LAN & loopback remain allowed for local Ollama/Transmission/MediaHub
+        assert!(validate_outbound_url("http://192.168.1.10:11434/v1").is_ok());
+        assert!(validate_outbound_url("http://[::1]:8620/api").is_ok());
     }
 }

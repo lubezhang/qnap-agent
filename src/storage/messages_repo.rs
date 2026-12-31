@@ -795,3 +795,36 @@ pub fn search_memory_fts(
     }
     Ok(out)
 }
+
+/// Collects all upload IDs currently referenced by persisted message attachments so background GC
+/// only removes unreferenced orphan files under `${DATA_DIR}/uploads/`.
+pub fn list_referenced_upload_ids(conn: &Connection) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT metadata_json FROM messages WHERE metadata_json LIKE '%/api/uploads/%'",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut ids = std::collections::HashSet::new();
+    for row in rows {
+        let raw = row?;
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(arr) = val.get("attachments").and_then(|v| v.as_array())
+        {
+            for att in arr {
+                if let Some(id) = att.get("id").and_then(|v| v.as_str())
+                    && !id.is_empty()
+                {
+                    ids.insert(id.to_string());
+                }
+                if let Some(url) = att.get("url").and_then(|v| v.as_str())
+                    && let Some(tail) = url.strip_prefix("/api/uploads/")
+                {
+                    let clean = tail.split('?').next().unwrap_or(tail);
+                    if !clean.is_empty() {
+                        ids.insert(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(ids)
+}

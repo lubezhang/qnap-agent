@@ -205,6 +205,44 @@ async fn chat_attachments_upload_security_and_llm_routing_e2e() {
         "HTML uploads must force attachment disposition to prevent same-origin XSS, got: {cd}"
     );
 
+    // 2b. SVGZ & spaced filenames: must force attachment AND RFC 5987 `%20` (never `+`)
+    let (st, svgz_att) = upload_raw(
+        &app,
+        "/api/uploads/file?filename=vector%20icon.svgz",
+        &cookie,
+        "image/svg+xml",
+        b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let svgz_url = svgz_att["url"].as_str().unwrap();
+    let svgz_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("{svgz_url}?name=vector%20icon.svgz"))
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svgz_resp.status(), StatusCode::OK);
+    let svgz_cd = svgz_resp
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        svgz_cd.starts_with("attachment;"),
+        "SVGZ must never render inline, got: {svgz_cd}"
+    );
+    assert!(
+        svgz_cd.contains("filename*=UTF-8''vector%20icon.svgz"),
+        "RFC 5987 must encode spaces as %20, got: {svgz_cd}"
+    );
+
     // 3. Upload binary Office & Archive attachments (.xls, .docx, .zip, .pdf)
     let (st, xls_att) = upload_raw(
         &app,

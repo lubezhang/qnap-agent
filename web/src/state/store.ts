@@ -740,8 +740,28 @@ export function connectSse() {
     });
   }
 
+  let lastAuthProbeAt = 0;
   es.onerror = () => {
-    // Native EventSource auto-reconnects carrying Last-Event-ID
+    // Native EventSource cannot expose HTTP 401 status; probe auth status with throttling
+    // so an expired session transitions cleanly to the login screen instead of spinning silently.
+    const now = Date.now();
+    if (now - lastAuthProbeAt < 5000) return;
+    lastAuthProbeAt = now;
+    void api
+      .authStatus()
+      .then((status) => {
+        if (!status.authenticated) {
+          disconnectSse();
+          authState.value = {
+            checked: true,
+            initialized: status.initialized,
+            authenticated: false,
+          };
+        }
+      })
+      .catch(() => {
+        // Network still unreachable; let EventSource keep reconnecting
+      });
   };
 }
 
@@ -804,7 +824,13 @@ function clearStreamingDrafts(threadId: string, botId?: string, messageId?: stri
 
 function reduceRuntimeEvent(type: string, ev: any) {
   if (type === 'resync_required') {
+    // Reset stale high-water cursor (e.g., after server restart) before reloading state
+    const latestSeq = Number(ev?.latest_seq ?? ev?.payload?.latest_seq ?? 0);
+    lastEventSeq = Number.isFinite(latestSeq) && latestSeq >= 0 ? latestSeq : 0;
     void loadBootstrap();
+    if (activeThreadId.value) {
+      void loadThreadMessages(activeThreadId.value);
+    }
     return;
   }
 
@@ -1055,7 +1081,11 @@ function reduceRuntimeEvent(type: string, ev: any) {
           next.status === 'cancelled'
         ) {
           clearBotProgress(next.thread_id, next.bot_id);
-          clearStreamingDrafts(next.thread_id, next.bot_id);
+          // For `completed`, defer clearing streamingDrafts to the immediately following `turn.completed`
+          // event so the streaming bubble never flickers out before the persisted message arrives.
+          if (next.status !== 'completed') {
+            clearStreamingDrafts(next.thread_id, next.bot_id);
+          }
           const remaining = Object.keys(botProgressByThread.value[next.thread_id] || {}).length;
           if (remaining === 0) {
             runningThreads.value = { ...runningThreads.value, [next.thread_id]: false };

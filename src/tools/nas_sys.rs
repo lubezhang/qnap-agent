@@ -5,7 +5,7 @@
 use crate::contracts::{ToolRisk, ToolSpec};
 use crate::orchestrator::pressure::{LOW_MEMORY_THRESHOLD_MB, sample_system_pressure};
 use crate::tools::{Tool, ToolContext, ToolOutput};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -139,40 +139,104 @@ fn stat_volume(_mount_point: &str) -> Option<VolumeStat> {
     None
 }
 
-/// Attempts QTS `hal_app` or `smartctl`; degrades smoothly to `unavailable` when absent.
-pub fn collect_disk_smart() -> DiskHealthReport {
-    // 1. QNAP QTS native `hal_app`
-    if Path::new("/sbin/hal_app").exists() {
-        if let Ok(out) = Command::new("/sbin/hal_app")
-            .args(["--pd_enum", "enc_id=0"])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return DiskHealthReport {
-                    status: "ok".into(),
-                    source: "hal_app".into(),
-                    detail: json!({ "raw": text }),
-                };
+fn run_cmd_with_timeout(program: &str, args: &[&str], timeout: std::time::Duration) -> Option<std::process::Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
     }
+}
 
-    // 2. Fallback to `smartctl --scan`
-    if let Ok(scan) = Command::new("smartctl").arg("--scan").output()
+fn is_safe_dev_path(dev: &str) -> bool {
+    dev.starts_with("/dev/")
+        && dev.len() <= 64
+        && !dev.contains("..")
+        && dev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
+}
+
+fn is_safe_smartctl_type(dev_type: &str) -> bool {
+    !dev_type.is_empty()
+        && dev_type.len() <= 32
+        && dev_type
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b',' | b'+' | b'-' | b'_'))
+}
+
+/// Attempts QTS `hal_app` or `smartctl` with strict timeouts & `-n standby` (never wakes sleeping HDDs).
+pub fn collect_disk_smart() -> DiskHealthReport {
+    let cmd_timeout = std::time::Duration::from_secs(8);
+
+    // 1. QNAP QTS native `hal_app`
+    if Path::new("/sbin/hal_app").exists()
+        && let Some(out) = run_cmd_with_timeout("/sbin/hal_app", &["--pd_enum", "enc_id=0"], cmd_timeout)
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return DiskHealthReport {
+            status: "ok".into(),
+            source: "hal_app".into(),
+            detail: json!({ "raw": text }),
+        };
+    }
+
+    // 2. Fallback to `smartctl --scan` (preserving `-d <type>` and using `-n standby` + `--`)
+    if let Some(scan) = run_cmd_with_timeout("smartctl", &["--scan"], cmd_timeout)
         && scan.status.success()
     {
         let stdout = String::from_utf8_lossy(&scan.stdout);
         let mut devices = Vec::new();
         for line in stdout.lines().take(8) {
-            if let Some(dev) = line.split_whitespace().next() {
-                let health = Command::new("smartctl")
-                    .args(["-H", "-A", dev])
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).chars().take(1200).collect::<String>());
-                devices.push(json!({ "device": dev, "output": health }));
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            let Some(&dev) = tokens.first() else {
+                continue;
+            };
+            if !is_safe_dev_path(dev) {
+                continue;
             }
+            let dev_type = tokens
+                .windows(2)
+                .find(|w| w[0] == "-d")
+                .map(|w| w[1])
+                .filter(|t| is_safe_smartctl_type(t));
+
+            let mut args: Vec<&str> = vec!["-n", "standby", "-H", "-A"];
+            if let Some(dt) = dev_type {
+                args.push("-d");
+                args.push(dt);
+            }
+            args.push("--");
+            args.push(dev);
+
+            let health = run_cmd_with_timeout("smartctl", &args, cmd_timeout).map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .chars()
+                    .take(1200)
+                    .collect::<String>()
+            });
+            devices.push(json!({ "device": dev, "type": dev_type, "output": health }));
         }
         if !devices.is_empty() {
             return DiskHealthReport {
@@ -187,7 +251,7 @@ pub fn collect_disk_smart() -> DiskHealthReport {
         status: "unavailable".into(),
         source: "none".into(),
         detail: json!({
-            "reason": "未检测到 QTS hal_app 或 smartctl 命令（或权限受限），已优雅降级"
+            "reason": "未检测到 QTS hal_app 或 smartctl 命令（或权限受限/响应超时），已优雅降级"
         }),
     }
 }
@@ -316,34 +380,38 @@ impl Tool for QpkgInspectTool {
             .and_then(|v| v.as_str())
             .map(|s| s.to_ascii_lowercase());
 
-        let path = Path::new("/etc/config/qpkg.conf");
-        if !path.exists() {
-            return Ok(ToolOutput::plain(
-                serde_json::to_string_pretty(&json!({
+        let result_json = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let path = Path::new("/etc/config/qpkg.conf");
+            if !path.exists() {
+                return Ok(json!({
                     "status": "unavailable",
                     "reason": "/etc/config/qpkg.conf 不存在（当前可能运行在非 QNAP QTS 宿主机上）",
                     "qpkgs": []
-                }))?,
-            ));
-        }
+                }));
+            }
 
-        let raw = std::fs::read_to_string(path)?;
-        let mut list = parse_qpkg_conf(&raw);
-        if let Some(f) = filter {
-            list.retain(|e| {
-                e.name.to_ascii_lowercase().contains(&f)
-                    || e.display_name
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .contains(&f)
-            });
-        }
-        Ok(ToolOutput::plain(serde_json::to_string_pretty(&json!({
-            "status": "ok",
-            "count": list.len(),
-            "qpkgs": list
-        }))?))
+            let raw = std::fs::read_to_string(path)?;
+            let mut list = parse_qpkg_conf(&raw);
+            if let Some(f) = filter {
+                list.retain(|e| {
+                    e.name.to_ascii_lowercase().contains(&f)
+                        || e.display_name
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&f)
+                });
+            }
+            Ok(json!({
+                "status": "ok",
+                "count": list.len(),
+                "qpkgs": list
+            }))
+        })
+        .await
+        .context("qpkg_inspect blocking task failed")??;
+
+        Ok(ToolOutput::plain(serde_json::to_string_pretty(&result_json)?))
     }
 }
 

@@ -212,7 +212,22 @@ export function formatAttachmentBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export function isSafeAttachmentUrl(raw: string): boolean {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'blob:';
+  } catch {
+    return false;
+  }
+}
+
 export function buildAttachmentOpenUrl(att: ChatAttachment, forceDownload = false): string {
+  if (!isSafeAttachmentUrl(att.url)) {
+    return '#';
+  }
   const ext = extractFileExtension(att.filename);
   const inlinePreviewable = isImageAttachment(att) || ext === 'pdf';
   if (!forceDownload && inlinePreviewable) {

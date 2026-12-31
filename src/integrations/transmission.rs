@@ -80,6 +80,7 @@ pub fn normalize_endpoint(raw_url: &str, raw_path: Option<&str>) -> Result<Trans
 
     let parsed = reqwest::Url::parse(url_str)
         .with_context(|| format!("无效的 Transmission 服务地址: {url_str}"))?;
+    crate::orchestrator::safety_floor::validate_outbound_url(url_str)?;
     let scheme = parsed.scheme();
     let host = parsed
         .host_str()
@@ -105,6 +106,7 @@ pub fn normalize_endpoint(raw_url: &str, raw_path: Option<&str>) -> Result<Trans
 fn build_client(timeout_secs: u64) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build Transmission HTTP client")
 }

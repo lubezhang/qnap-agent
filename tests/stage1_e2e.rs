@@ -1446,4 +1446,23 @@ async fn p0_security_guardrails_bot_id_traversal_privilege_subset_and_ask_propag
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+
+    // 6. Revoking a global allowed root cascades to all bots' allowed_roots
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        "/api/settings/roots",
+        Some(&token),
+        Some(json!({ "roots": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let all_bots_after = state.storage.with_core_read(core_repo::list_bots).unwrap();
+    for b in all_bots_after {
+        assert!(
+            b.allowed_roots.is_empty(),
+            "revoking global roots must cascade to bot `{}`",
+            b.name
+        );
+    }
 }

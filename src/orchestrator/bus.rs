@@ -122,6 +122,7 @@ impl EventBus {
     }
 
     /// Emits a canonical `RuntimeEvent`, redacting sensitive payload strings before broadcasting & persisting.
+    /// Allocates `seq` inside the ring lock so ring order and sequence numbers are strictly monotonic.
     pub fn emit(
         &self,
         event_type: &str,
@@ -130,23 +131,23 @@ impl EventBus {
         payload: Value,
     ) -> RuntimeEvent {
         let redacted_payload = self.redact_value(payload);
-        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let ev = RuntimeEvent {
-            seq,
-            event_type: event_type.to_string(),
-            thread_id: thread_id.clone(),
-            bot_id,
-            payload: redacted_payload,
-            at: Utc::now(),
-        };
-
-        {
-            let mut ring = self.ring.lock().expect("ring lock poisoned");
+        let ev = {
+            let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let ev = RuntimeEvent {
+                seq,
+                event_type: event_type.to_string(),
+                thread_id: thread_id.clone(),
+                bot_id,
+                payload: redacted_payload,
+                at: Utc::now(),
+            };
             if ring.len() >= REPLAY_CAPACITY {
                 ring.pop_front();
             }
             ring.push_back(ev.clone());
-        }
+            ev
+        };
 
         if let Some(tid) = thread_id.as_deref() {
             self.append_ndjson(tid, &ev);
@@ -156,13 +157,21 @@ impl EventBus {
         ev
     }
 
-    /// Replays events strictly after `last_seq`, or signals `ResyncRequired` if cursor fell behind ring buffer.
+    /// Replays events strictly after `last_seq`, or signals `ResyncRequired` if cursor fell behind
+    /// the ring buffer OR exceeded `latest_seq` (which happens after a server restart resets seq to 0).
     pub fn replay_since(&self, last_seq: u64) -> ReplayOutcome {
+        let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         let latest = self.latest_seq();
-        if last_seq >= latest {
+        if last_seq > latest {
+            let oldest = ring.front().map(|e| e.seq).unwrap_or(0);
+            return ReplayOutcome::ResyncRequired {
+                oldest_seq: oldest,
+                latest_seq: latest,
+            };
+        }
+        if last_seq == latest {
             return ReplayOutcome::Events(Vec::new());
         }
-        let ring = self.ring.lock().expect("ring lock poisoned");
         let Some(first) = ring.front() else {
             return ReplayOutcome::Events(Vec::new());
         };
@@ -264,5 +273,10 @@ mod tests {
             ReplayOutcome::Events(evs) => assert_eq!(evs.len(), 2),
             _ => panic!("expected events"),
         }
+        // Stale high-water cursor from before a server restart must trigger ResyncRequired
+        assert!(matches!(
+            bus.replay_since((REPLAY_CAPACITY + 999) as u64),
+            ReplayOutcome::ResyncRequired { .. }
+        ));
     }
 }

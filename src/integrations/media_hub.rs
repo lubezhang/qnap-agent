@@ -31,12 +31,14 @@ pub fn normalize_base_url(raw: &str) -> Result<String> {
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         bail!("QnapMediaHub 服务地址必须以 http:// 或 https:// 开头");
     }
+    crate::orchestrator::safety_floor::validate_outbound_url(trimmed)?;
     Ok(trimmed.to_string())
 }
 
 fn build_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build QnapMediaHub HTTP client")
 }

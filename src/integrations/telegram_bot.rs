@@ -936,8 +936,20 @@ impl TelegramBridgeService {
 
         let id = format!("{}.{ext}", Uuid::now_v7().simple());
         let uploads_dir = self.cfg.uploads_dir();
-        std::fs::create_dir_all(&uploads_dir)?;
-        std::fs::write(uploads_dir.join(&id), &bytes)?;
+        let dst = uploads_dir.join(&id);
+        let data = bytes.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            std::fs::create_dir_all(&uploads_dir)?;
+            std::fs::write(&dst, &data)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(())
+        })
+        .await
+        .context("save telegram attachment task failed")??;
 
         Ok(Some(ImageAttachment {
             id: id.clone(),

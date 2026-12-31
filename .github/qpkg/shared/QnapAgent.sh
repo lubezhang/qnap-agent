@@ -29,11 +29,41 @@ ensure_dirs() {
 is_running() {
     if [ -f "$PID_FILE" ]; then
         PID="$(cat "$PID_FILE" 2>/dev/null)"
-        if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+        case "$PID" in
+            ''|*[!0-9]*)
+                rm -f "$PID_FILE"
+                return 1
+                ;;
+        esac
+        if kill -0 "$PID" 2>/dev/null; then
+            # Verify PID belongs to qnap-agent (prevents stale PID reuse false-positive / killing wrong QTS process after reboot)
+            if [ -r "/proc/$PID/cmdline" ]; then
+                CMDLINE="$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null || true)"
+                case "$CMDLINE" in
+                    *qnap-agent*)
+                        return 0
+                        ;;
+                    *)
+                        rm -f "$PID_FILE"
+                        return 1
+                        ;;
+                esac
+            fi
             return 0
         fi
+        rm -f "$PID_FILE"
     fi
     return 1
+}
+
+rotate_service_log() {
+    SVC_LOG="${LOG_DIR}/service.log"
+    if [ -f "$SVC_LOG" ]; then
+        LOG_SIZE="$(wc -c < "$SVC_LOG" 2>/dev/null || echo 0)"
+        if [ "$LOG_SIZE" -gt 5242880 ] 2>/dev/null; then
+            mv -f "$SVC_LOG" "${SVC_LOG}.1" 2>/dev/null || true
+        fi
+    fi
 }
 
 start_service() {
@@ -54,6 +84,8 @@ start_service() {
         echo "Binary not found or not executable: $BIN"
         exit 1
     fi
+
+    rotate_service_log
 
     # QTS 4.3.6 BusyBox sh lacks nohup; use POSIX trap + exec + stdio detach so $! is the exact binary PID
     (trap '' HUP; exec "$BIN" --data-dir "$DATA_DIR" --port "$PORT") </dev/null >> "${LOG_DIR}/service.log" 2>&1 &

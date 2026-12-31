@@ -210,6 +210,10 @@ impl MemoryLayers {
         self.cfg.bot_workspace_dir(bot_id)
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.cfg.data_dir
+    }
+
     pub fn ensure_bot_workspace(&self, bot_id: &str, default_soul: Option<&str>) -> Result<()> {
         let ws = self.cfg.try_bot_workspace_dir(bot_id)?;
         std::fs::create_dir_all(ws.join("memory/threads"))?;

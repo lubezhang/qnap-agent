@@ -923,6 +923,14 @@ impl Tool for TransmissionAddTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if link.starts_with("magnet:") {
+                // Valid magnet URI
+            } else if link.starts_with("http://") || link.starts_with("https://") {
+                crate::orchestrator::safety_floor::validate_outbound_url(link)
+                    .with_context(|| "403: magnet_or_url 链接未通过出站 SSRF 安全校验")?;
+            } else {
+                bail!("403: magnet_or_url 仅允许 magnet:、http:// 或 https:// 链接，禁止传入宿主机本地路径");
+            }
             rpc_args.insert("filename".into(), Value::String(link.to_string()));
         } else {
             bail!("请提供 torrent_ref、magnet_or_url、metainfo_base64 或 torrent_file_path 之一");
@@ -934,7 +942,12 @@ impl Tool for TransmissionAddTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            rpc_args.insert("download-dir".into(), Value::String(dir.to_string()));
+            let norm = crate::orchestrator::safety_floor::validate_whitelist_root(
+                std::path::Path::new(dir),
+                &ctx.cfg.data_dir,
+            )
+            .with_context(|| format!("403: download_dir 目录不安全: {dir}"))?;
+            rpc_args.insert("download-dir".into(), Value::String(norm.display().to_string()));
         }
         if let Some(paused) = args.get("paused").and_then(Value::as_bool) {
             rpc_args.insert("paused".into(), Value::Bool(paused));
@@ -1703,7 +1716,27 @@ impl Tool for TransmissionSessionSetTool {
             if let Some(v) = args.get(*src)
                 && !v.is_null()
             {
-                rpc_args.insert((*dst).into(), v.clone());
+                if matches!(*src, "download_dir" | "incomplete_dir") {
+                    let dir_str = v.as_str().map(str::trim).unwrap_or("");
+                    if dir_str.is_empty() {
+                        bail!("{src} 不能为空");
+                    }
+                    let norm = crate::orchestrator::safety_floor::validate_whitelist_root(
+                        std::path::Path::new(dir_str),
+                        &ctx.cfg.data_dir,
+                    )
+                    .with_context(|| format!("403: {src} 目录不安全: {dir_str}"))?;
+                    rpc_args.insert((*dst).into(), Value::String(norm.display().to_string()));
+                } else if *src == "blocklist_url" {
+                    let url_str = v.as_str().map(str::trim).unwrap_or("");
+                    if !url_str.is_empty() {
+                        crate::orchestrator::safety_floor::validate_outbound_url(url_str)
+                            .with_context(|| "403: blocklist_url 未通过出站 SSRF 安全校验")?;
+                    }
+                    rpc_args.insert((*dst).into(), Value::String(url_str.to_string()));
+                } else {
+                    rpc_args.insert((*dst).into(), v.clone());
+                }
                 updated_fields.push(*src);
             }
         }

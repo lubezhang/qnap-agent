@@ -65,25 +65,34 @@ impl Tool for FsListSearchTool {
             .min(MAX_LIST_DEPTH as u64) as usize;
 
         let (root, rel, abs) = resolve_in_whitelist(path_str, &ctx.bot.allowed_roots, &ctx.cfg.data_dir)?;
-        let cap_root = ctx.vault.open_scoped_dir(&root)?;
-        let start_dir = if rel.as_os_str().is_empty() {
-            cap_root
-        } else {
-            cap_root
-                .open_dir(&rel)
-                .with_context(|| format!("403: 无法通过 cap-std 安全打开目录: {}", abs.display()))?
-        };
-
-        let mut results = Vec::new();
-        walk_cap_dir(
-            &start_dir,
-            &abs,
-            0,
-            max_depth,
-            keyword.as_deref(),
-            ext.as_deref(),
-            &mut results,
-        );
+        let vault = std::sync::Arc::clone(&ctx.vault);
+        let abs_for_task = abs.clone();
+        let results = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+            let cap_root = vault.open_scoped_dir(&root)?;
+            let start_dir = if rel.as_os_str().is_empty() {
+                cap_root
+            } else {
+                cap_root.open_dir(&rel).with_context(|| {
+                    format!(
+                        "403: 无法通过 cap-std 安全打开目录: {}",
+                        abs_for_task.display()
+                    )
+                })?
+            };
+            let mut results = Vec::new();
+            walk_cap_dir(
+                &start_dir,
+                &abs_for_task,
+                0,
+                max_depth,
+                keyword.as_deref(),
+                ext.as_deref(),
+                &mut results,
+            );
+            Ok(results)
+        })
+        .await
+        .context("fs_list_search blocking task failed")??;
 
         Ok(ToolOutput::plain(serde_json::to_string_pretty(&json!({
             "root": abs.display().to_string(),
@@ -179,29 +188,56 @@ impl Tool for FsReadPreviewTool {
             .min(MAX_PREVIEW_BYTES as u64) as usize;
 
         let (root, rel, abs) = resolve_in_whitelist(path_str, &ctx.bot.allowed_roots, &ctx.cfg.data_dir)?;
-        let cap_root = ctx.vault.open_scoped_dir(&root)?;
-        let mut file = cap_root
-            .open(&rel)
-            .with_context(|| format!("403: cap-std 拒绝打开文件: {}", abs.display()))?;
-        let total_size = file.metadata()?.len();
+        let vault = std::sync::Arc::clone(&ctx.vault);
+        let abs_for_task = abs.clone();
+        let (total_size, preview_bytes, truncated, redacted) =
+            tokio::task::spawn_blocking(move || -> Result<(u64, usize, bool, String)> {
+                let cap_root = vault.open_scoped_dir(&root)?;
+                let mut file = cap_root.open(&rel).with_context(|| {
+                    format!("403: cap-std 拒绝打开文件: {}", abs_for_task.display())
+                })?;
+                let total_size = file.metadata()?.len();
 
-        let mut buf = vec![0u8; max_bytes];
-        let n = file.read(&mut buf)?;
-        buf.truncate(n);
+                let mut buf = vec![0u8; max_bytes];
+                let n = file.read(&mut buf)?;
+                buf.truncate(n);
+                let truncated = (n as u64) < total_size;
 
-        // Reject binary files
-        if buf.contains(&0u8) {
-            bail!("拒绝读取二进制文件（检测到 NUL 字节）: {}", abs.display());
-        }
-        let text = String::from_utf8(buf)
-            .map_err(|_| anyhow::anyhow!("拒绝读取非 UTF-8 文本/二进制文件: {}", abs.display()))?;
-        let redacted = ctx.vault.redact_text(&text);
+                // Reject binary files
+                if buf.contains(&0u8) {
+                    bail!(
+                        "拒绝读取二进制文件（检测到 NUL 字节）: {}",
+                        abs_for_task.display()
+                    );
+                }
+
+                // When truncated mid-UTF-8 multibyte character (e.g. CJK), trim trailing incomplete bytes
+                let text = match std::str::from_utf8(&buf) {
+                    Ok(s) => s.to_string(),
+                    Err(e) if truncated && e.error_len().is_none() => {
+                        std::str::from_utf8(&buf[..e.valid_up_to()])
+                            .unwrap_or("")
+                            .to_string()
+                    }
+                    Err(_) => {
+                        bail!(
+                            "拒绝读取非 UTF-8 文本/二进制文件: {}",
+                            abs_for_task.display()
+                        );
+                    }
+                };
+                let preview_bytes = text.len();
+                let redacted = vault.redact_text(&text);
+                Ok((total_size, preview_bytes, truncated, redacted))
+            })
+            .await
+            .context("fs_read_preview blocking task failed")??;
 
         Ok(ToolOutput::plain(serde_json::to_string_pretty(&json!({
             "path": abs.display().to_string(),
             "total_bytes": total_size,
-            "preview_bytes": n,
-            "truncated": (n as u64) < total_size,
+            "preview_bytes": preview_bytes,
+            "truncated": truncated,
             "content": redacted,
         }))?))
     }
@@ -334,58 +370,122 @@ impl Tool for FsDedupScanTool {
             .min(MAX_DEDUP_SCAN_FILES as u64) as usize;
 
         let (root, rel, abs) = resolve_in_whitelist(path_str, &ctx.bot.allowed_roots, &ctx.cfg.data_dir)?;
-        let cap_root = ctx.vault.open_scoped_dir(&root)?;
-        let start_dir = if rel.as_os_str().is_empty() {
-            cap_root
-        } else {
-            cap_root.open_dir(&rel)?
-        };
+        let vault = std::sync::Arc::clone(&ctx.vault);
 
-        let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-        let mut scanned = 0usize;
-        collect_files_by_size(&start_dir, &abs, 0, max_files, &mut scanned, &mut by_size);
+        let report = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let cap_root = vault.open_scoped_dir(&root)?;
+            let start_dir = if rel.as_os_str().is_empty() {
+                cap_root
+            } else {
+                cap_root.open_dir(&rel)?
+            };
 
-        let mut dup_groups: Vec<Value> = Vec::new();
-        let mut reclaimable_bytes: u64 = 0;
+            let mut by_size: HashMap<u64, Vec<ScannedEntry>> = HashMap::new();
+            let mut scanned = 0usize;
+            collect_files_by_size(
+                &start_dir,
+                &abs,
+                Path::new(""),
+                0,
+                max_files,
+                &mut scanned,
+                &mut by_size,
+            );
 
-        for (size, paths) in by_size {
-            if paths.len() < 2 || size == 0 {
-                continue;
-            }
-            let mut by_hash: HashMap<String, Vec<String>> = HashMap::new();
-            for p in paths {
-                if let Ok(h) = streaming_sha256(&p) {
-                    by_hash.entry(h).or_default().push(p.display().to_string());
+            let mut dup_groups: Vec<Value> = Vec::new();
+            let mut reclaimable_bytes: u64 = 0;
+            let mut hardlinks_skipped: usize = 0;
+
+            for (size, entries) in by_size {
+                if entries.len() < 2 || size == 0 {
+                    continue;
+                }
+
+                // Deduplicate hardlinks sharing the same physical (dev, ino) before hashing:
+                // PT seeding + MediaHub libraries rely heavily on hardlinks, which consume 0 extra bytes.
+                let mut physical_entries: Vec<(ScannedEntry, Vec<String>)> = Vec::new();
+                let mut by_inode: HashMap<(u64, u64), usize> = HashMap::new();
+                for entry in entries {
+                    if let Some((dev, ino)) = entry.dev_ino {
+                        if let Some(&idx) = by_inode.get(&(dev, ino)) {
+                            physical_entries[idx]
+                                .1
+                                .push(entry.abs_path.display().to_string());
+                            hardlinks_skipped += 1;
+                            continue;
+                        }
+                        let idx = physical_entries.len();
+                        by_inode.insert((dev, ino), idx);
+                        let p_str = entry.abs_path.display().to_string();
+                        physical_entries.push((entry, vec![p_str]));
+                    } else {
+                        let p_str = entry.abs_path.display().to_string();
+                        physical_entries.push((entry, vec![p_str]));
+                    }
+                }
+
+                if physical_entries.len() < 2 {
+                    continue;
+                }
+
+                let mut by_hash: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+                for (entry, hardlink_paths) in physical_entries {
+                    if let Ok(h) = streaming_sha256_cap(&start_dir, &entry.rel_path) {
+                        by_hash.entry(h).or_default().push(hardlink_paths);
+                    }
+                }
+                for (hash, inode_groups) in by_hash {
+                    if inode_groups.len() >= 2 {
+                        reclaimable_bytes += size * (inode_groups.len() as u64 - 1);
+                        let flat_files: Vec<String> = inode_groups
+                            .iter()
+                            .filter_map(|g| g.first().cloned())
+                            .collect();
+                        let hardlink_sets: Vec<&Vec<String>> =
+                            inode_groups.iter().filter(|g| g.len() > 1).collect();
+                        let mut item = json!({
+                            "sha256": &hash[..16],
+                            "size_bytes": size,
+                            "physical_copies": inode_groups.len(),
+                            "files": flat_files,
+                        });
+                        if !hardlink_sets.is_empty() {
+                            item["hardlink_aliases"] = json!(hardlink_sets);
+                        }
+                        dup_groups.push(item);
+                    }
                 }
             }
-            for (hash, group) in by_hash {
-                if group.len() >= 2 {
-                    reclaimable_bytes += size * (group.len() as u64 - 1);
-                    dup_groups.push(json!({
-                        "sha256": &hash[..16],
-                        "size_bytes": size,
-                        "files": group,
-                    }));
-                }
-            }
-        }
 
-        Ok(ToolOutput::plain(serde_json::to_string_pretty(&json!({
-            "scanned_files": scanned,
-            "duplicate_groups": dup_groups,
-            "reclaimable_bytes": reclaimable_bytes,
-            "note": "仅生成重复文件报告，未删除任何文件；如需清理请经主人确认后逐项走 fs_delete 审批卡。"
-        }))?))
+            Ok(json!({
+                "scanned_files": scanned,
+                "hardlinks_skipped": hardlinks_skipped,
+                "duplicate_groups": dup_groups,
+                "reclaimable_bytes": reclaimable_bytes,
+                "note": "仅生成重复文件报告，未删除任何文件；同 inode 硬链接已自动去重不计入可释放空间；如需清理请经主人确认后逐项走 fs_delete 审批卡。"
+            }))
+        })
+        .await
+        .context("fs_dedup_scan blocking task failed")??;
+
+        Ok(ToolOutput::plain(serde_json::to_string_pretty(&report)?))
     }
+}
+
+struct ScannedEntry {
+    rel_path: PathBuf,
+    abs_path: PathBuf,
+    dev_ino: Option<(u64, u64)>,
 }
 
 fn collect_files_by_size(
     dir: &cap_std::fs::Dir,
     abs_prefix: &Path,
+    rel_prefix: &Path,
     depth: usize,
     max_files: usize,
     scanned: &mut usize,
-    by_size: &mut HashMap<u64, Vec<PathBuf>>,
+    by_size: &mut HashMap<u64, Vec<ScannedEntry>>,
 ) {
     if depth > MAX_LIST_DEPTH || *scanned >= max_files {
         return;
@@ -404,21 +504,40 @@ fn collect_files_by_size(
             continue;
         }
         let full = abs_prefix.join(&name);
+        let rel = rel_prefix.join(&name);
         if ft.is_dir() {
             if let Ok(sub) = dir.open_dir(&name) {
-                collect_files_by_size(&sub, &full, depth + 1, max_files, scanned, by_size);
+                collect_files_by_size(&sub, &full, &rel, depth + 1, max_files, scanned, by_size);
             }
         } else if ft.is_file() {
             *scanned += 1;
             if let Ok(meta) = entry.metadata() {
-                by_size.entry(meta.len()).or_default().push(full);
+                let dev_ino = file_dev_ino(dir, &name);
+                by_size.entry(meta.len()).or_default().push(ScannedEntry {
+                    rel_path: rel,
+                    abs_path: full,
+                    dev_ino,
+                });
             }
         }
     }
 }
 
-fn streaming_sha256(path: &Path) -> Result<String> {
-    let mut f = std::fs::File::open(path)?;
+#[cfg(unix)]
+fn file_dev_ino(dir: &cap_std::fs::Dir, name: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let f = dir.open(name).ok()?.into_std();
+    let meta = f.metadata().ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_dev_ino(_dir: &cap_std::fs::Dir, _name: &str) -> Option<(u64, u64)> {
+    None
+}
+
+fn streaming_sha256_cap(base_dir: &cap_std::fs::Dir, rel_path: &Path) -> Result<String> {
+    let mut f = base_dir.open(rel_path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
     loop {
@@ -543,7 +662,17 @@ mod tests {
 
         let ctx = ToolContext {
             cfg,
-            storage,
+            storage: {
+                storage
+                    .with_core_write(|c| {
+                        crate::storage::core_repo::set_allowed_roots(
+                            c,
+                            &[share_root.to_string_lossy().to_string()],
+                        )
+                    })
+                    .unwrap();
+                storage
+            },
             vault,
             memory,
             broker,
@@ -620,5 +749,49 @@ mod tests {
         ctx.undo.revert(&undo_id, "owner").unwrap();
         assert!(share.join("doc1.txt").exists());
         assert!(!share.join("2026/doc1.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn dedup_skips_hardlinks_and_preview_handles_truncated_cjk() {
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let share_dir = tempfile::tempdir_in(&base).unwrap();
+        let share = share_dir.path();
+
+        // Create a file and a hardlink pointing to the same inode (PT seed + MediaHub layout)
+        let pt_file = share.join("movie-seed.mkv");
+        let hub_link = share.join("movie-library.mkv");
+        std::fs::write(&pt_file, "identical-video-payload-1234567890").unwrap();
+        std::fs::hard_link(&pt_file, &hub_link).unwrap();
+
+        // Create a UTF-8 CJK file and preview with max_bytes landing mid-character (5 bytes in 3-byte CJK)
+        let cjk_file = share.join("notes.txt");
+        std::fs::write(&cjk_file, "你好世界测试截断").unwrap();
+
+        let (_tmp, ctx) = mk_ctx(share);
+
+        let dedup_out = FsDedupScanTool
+            .execute(&ctx, json!({ "path": share.display().to_string() }))
+            .await
+            .unwrap();
+        let dedup_val: Value = serde_json::from_str(&dedup_out.content).unwrap();
+        assert_eq!(dedup_val["duplicate_groups"].as_array().unwrap().len(), 0);
+        assert_eq!(dedup_val["reclaimable_bytes"], 0);
+        #[cfg(unix)]
+        assert_eq!(dedup_val["hardlinks_skipped"], 1);
+
+        let prev_out = FsReadPreviewTool
+            .execute(
+                &ctx,
+                json!({
+                    "path": cjk_file.display().to_string(),
+                    "max_bytes": 5
+                }),
+            )
+            .await
+            .unwrap();
+        let prev_val: Value = serde_json::from_str(&prev_out.content).unwrap();
+        assert_eq!(prev_val["content"], "你");
+        assert_eq!(prev_val["truncated"], true);
     }
 }
