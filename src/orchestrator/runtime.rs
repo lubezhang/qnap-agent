@@ -573,14 +573,14 @@ impl RuntimeEngine {
             bail!("未知工具: {}", call.name);
         };
 
-        let (spec, is_builtin) = match &resolved {
-            ResolvedTool::Builtin(t) => (t.spec(), true),
-            ResolvedTool::Mcp { spec, .. } => (spec.clone(), false),
-            ResolvedTool::Composio { spec, .. } => (spec.clone(), false),
+        let (spec, effective_risk, is_builtin) = match &resolved {
+            ResolvedTool::Builtin(t) => (t.spec(), t.effective_risk(&call.arguments), true),
+            ResolvedTool::Mcp { spec, .. } => (spec.clone(), spec.risk, false),
+            ResolvedTool::Composio { spec, .. } => (spec.clone(), spec.risk, false),
         };
 
         // Step 1: Authority check (`InfoOnly` context MUST NOT invoke write/delete tools)
-        if !ctx.authority.allows_mutation() && spec.risk != ToolRisk::ReadOnly {
+        if !ctx.authority.allows_mutation() && effective_risk != ToolRisk::ReadOnly {
             let reason = format!(
                 "安全拦截：当前上下文权限为 `{}`，禁止调用写/删工具 `{}`",
                 ctx.authority.as_label(),
@@ -617,11 +617,11 @@ impl RuntimeEngine {
         // Step 3: ApprovalBroker gate
         // - PhysicalDelete ALWAYS prompts regardless of Full / Ask mode
         // - Ask mode prompts for ReversibleWrite as well
-        let needs_approval = matches!(spec.risk, ToolRisk::PhysicalDelete)
-            || (approval_mode == ApprovalMode::Ask && matches!(spec.risk, ToolRisk::ReversibleWrite));
+        let needs_approval = matches!(effective_risk, ToolRisk::PhysicalDelete)
+            || (approval_mode == ApprovalMode::Ask && matches!(effective_risk, ToolRisk::ReversibleWrite));
 
         if needs_approval {
-            let title = if matches!(spec.risk, ToolRisk::PhysicalDelete) {
+            let title = if matches!(effective_risk, ToolRisk::PhysicalDelete) {
                 format!("高危确认：允许 {} 执行物理删除 `{}`？", ctx.bot.name, spec.name)
             } else {
                 format!("操作确认：允许 {} 执行 `{}`？", ctx.bot.name, spec.name)
@@ -983,6 +983,7 @@ impl RuntimeEngine {
                 false,
                 UsageSource::Routine,
                 Some(routine.id.clone()),
+                None,
             )
             .await;
 
@@ -1087,6 +1088,7 @@ impl RuntimeEngine {
                 false,
                 channel_usage_source,
                 None,
+                None,
             )
             .await;
 
@@ -1118,6 +1120,7 @@ impl RuntimeEngine {
                 false,
                 UsageSource::Chat,
                 None,
+                None,
             )
             .await;
     }
@@ -1136,8 +1139,9 @@ impl RuntimeEngine {
         suppress_chat_output: bool,
         usage_source: UsageSource,
         routine_id: Option<String>,
+        inherited_approval_mode: Option<ApprovalMode>,
     ) -> BotTurnOutcome {
-        let Ok(Some(bot)) = self.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) else {
+        let Ok(Some(mut bot)) = self.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) else {
             return BotTurnOutcome {
                 assignment_id: String::new(),
                 status: AssignmentStatus::Failed,
@@ -1145,7 +1149,14 @@ impl RuntimeEngine {
                 error: Some(format!("未找到目标角色: {bot_id}")),
             };
         };
-        let approval_mode = thread.approval_override.unwrap_or(bot.approval_mode);
+        let base_approval_mode = thread.approval_override.unwrap_or(bot.approval_mode);
+        let approval_mode = match inherited_approval_mode {
+            Some(ApprovalMode::Ask) => ApprovalMode::Ask,
+            _ => base_approval_mode,
+        };
+        // Propagate effective stricter approval mode into the in-memory bot snapshot so nested
+        // `coordinate_bots` / `create_bot` calls cannot weaken an inherited `Ask` gate.
+        bot.approval_mode = approval_mode;
         let assignment_id = Uuid::now_v7().to_string();
         let now = Utc::now();
         let mut assignment = Assignment {
@@ -1298,6 +1309,7 @@ impl RuntimeEngine {
                         role: LlmRole::User,
                         content: text_content,
                         images,
+                        thinking_blocks: Vec::new(),
                         tool_calls: Vec::new(),
                         tool_call_id: None,
                         name: None,
@@ -1307,6 +1319,7 @@ impl RuntimeEngine {
                     role: LlmRole::Assistant,
                     content: m.content,
                     images: Vec::new(),
+                    thinking_blocks: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     name: m.bot_id,
@@ -1319,6 +1332,7 @@ impl RuntimeEngine {
                 role: LlmRole::User,
                 content: envelope,
                 images: Vec::new(),
+                thinking_blocks: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 name: None,
@@ -1328,6 +1342,7 @@ impl RuntimeEngine {
                 role: LlmRole::User,
                 content: prompt.clone(),
                 images: Vec::new(),
+                thinking_blocks: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 name: None,
@@ -1400,6 +1415,7 @@ impl RuntimeEngine {
                         role: LlmRole::User,
                         content: format!("[主人插话补充] {aside}"),
                         images: Vec::new(),
+                        thinking_blocks: Vec::new(),
                         tool_calls: Vec::new(),
                         tool_call_id: None,
                         name: None,
@@ -1441,6 +1457,7 @@ impl RuntimeEngine {
 
             let mut step_text = String::new();
             let mut step_reasoning = String::new();
+            let mut step_thinking_blocks: Vec<crate::adapters::llm::LlmThinkingBlock> = Vec::new();
             let mut step_calls: Vec<LlmToolCall> = Vec::new();
             let mut step_usage: Option<LlmUsage> = None;
 
@@ -1473,6 +1490,9 @@ impl RuntimeEngine {
                                 &r,
                             );
                         }
+                    }
+                    LlmStreamDelta::ThinkingBlock(tb) => {
+                        step_thinking_blocks.push(tb);
                     }
                     LlmStreamDelta::ToolCall(tc) => {
                         step_calls.push(tc);
@@ -1581,6 +1601,7 @@ impl RuntimeEngine {
                         role: LlmRole::Assistant,
                         content: step_text,
                         images: Vec::new(),
+                        thinking_blocks: step_thinking_blocks,
                         tool_calls: Vec::new(),
                         tool_call_id: None,
                         name: Some(bot.id.clone()),
@@ -1594,6 +1615,7 @@ impl RuntimeEngine {
                 role: LlmRole::Assistant,
                 content: step_text,
                 images: Vec::new(),
+                thinking_blocks: step_thinking_blocks,
                 tool_calls: step_calls.clone(),
                 tool_call_id: None,
                 name: Some(bot.id.clone()),
@@ -1633,6 +1655,7 @@ impl RuntimeEngine {
                             role: LlmRole::Tool,
                             content: tool_out,
                             images: Vec::new(),
+                            thinking_blocks: Vec::new(),
                             tool_calls: Vec::new(),
                             tool_call_id: Some(tc.id.clone()),
                             name: Some(tc.name.clone()),
@@ -1650,6 +1673,7 @@ impl RuntimeEngine {
                             role: LlmRole::Tool,
                             content: format!("[工具执行失败] {err_text}"),
                             images: Vec::new(),
+                            thinking_blocks: Vec::new(),
                             tool_calls: Vec::new(),
                             tool_call_id: Some(tc.id.clone()),
                             name: Some(tc.name.clone()),
@@ -1872,11 +1896,18 @@ impl RuntimeEngine {
             .with_core_read(|c| core_repo::get_thread(c, &req.thread_id))?
             .ok_or_else(|| anyhow::anyhow!("未找到当前会话线程: {}", req.thread_id))?;
 
-        // 4. Effective authority: consult or InfoOnly caller MUST downgrade target to InfoOnly
+        // 4. Effective authority & approval mode:
+        //    - consult or InfoOnly caller MUST downgrade target to InfoOnly
+        //    - Ask caller MUST propagate Ask down to delegated targets so they cannot bypass approval
         let effective_authority = if req.consult || !req.caller_authority.allows_mutation() {
             Authority::InfoOnly
         } else {
             Authority::Owner
+        };
+        let inherited_approval_mode = if req.caller_approval_mode == ApprovalMode::Ask {
+            Some(ApprovalMode::Ask)
+        } else {
+            None
         };
 
         // 5. Persist & broadcast visible handoff activity chip (OpenMausBot "Sent to @Bot" UX)
@@ -2004,6 +2035,7 @@ impl RuntimeEngine {
                             false,
                             UsageSource::Delegation,
                             None,
+                            inherited_approval_mode,
                         )
                         .await;
                 });
@@ -2049,6 +2081,7 @@ impl RuntimeEngine {
                         true,
                         UsageSource::Delegation,
                         None,
+                        inherited_approval_mode,
                     )
                     .await;
                 (target_id, target_name, outcome)

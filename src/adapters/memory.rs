@@ -77,7 +77,7 @@ impl ZeroClawMemoryEngine {
         bot_id: &str,
         grants: &[MemoryGrant],
     ) -> Result<ScannedMemory<AgentScopedMarkdownMemory>> {
-        let own_ws = self.cfg.bot_workspace_dir(bot_id);
+        let own_ws = self.cfg.try_bot_workspace_dir(bot_id)?;
         std::fs::create_dir_all(&own_ws)?;
         let own: Arc<dyn Memory> = Arc::new(MarkdownMemory::new(bot_id, &own_ws));
 
@@ -86,7 +86,9 @@ impl ZeroClawMemoryEngine {
             if g.categories.is_empty() || g.peer_bot_id == bot_id {
                 continue;
             }
-            let peer_ws = self.cfg.bot_workspace_dir(&g.peer_bot_id);
+            let Ok(peer_ws) = self.cfg.try_bot_workspace_dir(&g.peer_bot_id) else {
+                continue;
+            };
             if peer_ws.exists() {
                 let allowed: HashSet<String> = g.categories.iter().cloned().collect();
                 peers.push(MarkdownPeer {

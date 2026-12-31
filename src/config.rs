@@ -2,6 +2,22 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use std::path::{Path, PathBuf};
 
+/// Validates a bot identifier so it can never escape `workspaces/<bot_id>`.
+pub fn is_valid_bot_id(bot_id: &str) -> bool {
+    !bot_id.is_empty()
+        && bot_id.len() <= 128
+        && bot_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn validate_bot_id(bot_id: &str) -> Result<()> {
+    if !is_valid_bot_id(bot_id) {
+        bail!("非法的角色 ID `{bot_id}`：仅允许 1-128 位字母、数字、下划线或连字符");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(name = "qnap-agent", version = crate::APP_VERSION, about = "QnapAgent multi-role AI hub for QNAP ARM64 NAS")]
 pub struct CliArgs {
@@ -98,8 +114,29 @@ impl AppConfig {
         self.data_dir.join("workspaces")
     }
 
+    pub fn try_bot_workspace_dir(&self, bot_id: &str) -> Result<PathBuf> {
+        validate_bot_id(bot_id)?;
+        Ok(self.workspaces_dir().join(bot_id))
+    }
+
     pub fn bot_workspace_dir(&self, bot_id: &str) -> PathBuf {
-        self.workspaces_dir().join(bot_id)
+        if is_valid_bot_id(bot_id) {
+            self.workspaces_dir().join(bot_id)
+        } else {
+            let safe: String = bot_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(64)
+                .collect();
+            self.workspaces_dir()
+                .join(format!("_invalid_{safe}"))
+        }
     }
 
     pub fn memory_journal_dir(&self) -> PathBuf {

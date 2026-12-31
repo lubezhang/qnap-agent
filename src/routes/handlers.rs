@@ -1945,11 +1945,31 @@ pub struct MemoryFileQuery {
     pub path: Option<String>,
 }
 
+fn ensure_bot_exists_for_memory(state: &AppState, bot_id: &str) -> std::result::Result<(), Response> {
+    if !crate::config::is_valid_bot_id(bot_id) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("非法的角色 ID `{bot_id}`"),
+        ));
+    }
+    match state.storage.with_core_read(|c| core_repo::get_bot(c, bot_id)) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(json_err(
+            StatusCode::NOT_FOUND,
+            format!("未找到角色 `{bot_id}`"),
+        )),
+        Err(e) => Err(json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
 pub async fn get_bot_memory_file(
     State(state): State<AppState>,
     AxumPath(bot_id): AxumPath<String>,
     Query(q): Query<MemoryFileQuery>,
 ) -> Response {
+    if let Err(resp) = ensure_bot_exists_for_memory(&state, &bot_id) {
+        return resp;
+    }
     let path = q.path.as_deref().unwrap_or("MEMORY.md");
     match state.memory.read_bot_file(&bot_id, path) {
         Ok(view) => Json(view).into_response(),
@@ -1970,6 +1990,9 @@ pub async fn put_bot_memory_file(
     Query(q): Query<MemoryFileQuery>,
     Json(body): Json<PutMemoryFileInput>,
 ) -> Response {
+    if let Err(resp) = ensure_bot_exists_for_memory(&state, &bot_id) {
+        return resp;
+    }
     let path = q.path.as_deref().unwrap_or("MEMORY.md");
     match state
         .memory
@@ -2019,6 +2042,9 @@ pub async fn delete_bot_memory_file(
     AxumPath(bot_id): AxumPath<String>,
     Query(q): Query<MemoryFileQuery>,
 ) -> Response {
+    if let Err(resp) = ensure_bot_exists_for_memory(&state, &bot_id) {
+        return resp;
+    }
     let Some(path) = q.path.as_deref() else {
         return json_err(StatusCode::BAD_REQUEST, "请指定要删除的记忆文件路径");
     };
@@ -2044,6 +2070,9 @@ pub async fn list_bot_memory_topics(
     State(state): State<AppState>,
     AxumPath(bot_id): AxumPath<String>,
 ) -> Response {
+    if let Err(resp) = ensure_bot_exists_for_memory(&state, &bot_id) {
+        return resp;
+    }
     match state.memory.list_bot_topics(&bot_id) {
         Ok(topics) => Json(json!({ "topics": topics })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -2054,6 +2083,9 @@ pub async fn tidy_bot_memory(
     State(state): State<AppState>,
     AxumPath(bot_id): AxumPath<String>,
 ) -> Response {
+    if let Err(resp) = ensure_bot_exists_for_memory(&state, &bot_id) {
+        return resp;
+    }
     if state.pressure.is_low_memory() {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "低压保护期间暂停记忆整理");
     }
@@ -2076,6 +2108,9 @@ pub async fn get_bot_memory_journal(
     AxumPath(bot_id): AxumPath<String>,
     Query(q): Query<LimitQuery>,
 ) -> Response {
+    if let Err(resp) = ensure_bot_exists_for_memory(&state, &bot_id) {
+        return resp;
+    }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     match state.memory.list_journal(&bot_id, limit) {
         Ok(entries) => Json(json!({ "entries": entries })).into_response(),
@@ -2093,6 +2128,9 @@ pub async fn revert_bot_memory_journal(
     AxumPath(bot_id): AxumPath<String>,
     Json(body): Json<RevertJournalInput>,
 ) -> Response {
+    if let Err(resp) = ensure_bot_exists_for_memory(&state, &bot_id) {
+        return resp;
+    }
     match state.memory.revert_journal(&bot_id, &body.entry_id) {
         Ok(view) => {
             state.bus.emit(

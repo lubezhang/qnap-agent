@@ -405,6 +405,20 @@ impl Tool for CreateBotTool {
             })
             .unwrap_or_default();
 
+        let thread_override = ctx
+            .storage
+            .with_core_read(|c| crate::storage::core_repo::get_thread(c, &ctx.thread_id))
+            .ok()
+            .flatten()
+            .and_then(|t| t.approval_override);
+        let caller_approval_mode = if ctx.bot.approval_mode == ApprovalMode::Ask
+            || thread_override == Some(ApprovalMode::Ask)
+        {
+            ApprovalMode::Ask
+        } else {
+            ApprovalMode::Full
+        };
+
         let valid_tools = ToolRegistry::known_tool_names();
         let outcome = bot_ops::create_bot_flow(
             &ctx.storage,
@@ -415,6 +429,7 @@ impl Tool for CreateBotTool {
             CreateBotActor::Agent {
                 bot_id: ctx.bot.id.clone(),
                 thread_id: ctx.thread_id.clone(),
+                approval_mode: caller_approval_mode,
             },
             CreateBotParams {
                 name,
@@ -553,12 +568,27 @@ impl Tool for CoordinateBotsTool {
         let wait_for_reply = !matches!(args.get("reply").and_then(Value::as_str), Some("none"));
         let consult = args.get("consult").and_then(Value::as_bool).unwrap_or(false);
 
+        let thread_override = ctx
+            .storage
+            .with_core_read(|c| crate::storage::core_repo::get_thread(c, &ctx.thread_id))
+            .ok()
+            .flatten()
+            .and_then(|t| t.approval_override);
+        let caller_approval_mode = if ctx.bot.approval_mode == ApprovalMode::Ask
+            || thread_override == Some(ApprovalMode::Ask)
+        {
+            ApprovalMode::Ask
+        } else {
+            ApprovalMode::Full
+        };
+
         let result = coordinator
             .coordinate(CoordinateRequest {
                 thread_id: ctx.thread_id.clone(),
                 caller_bot_id: ctx.bot.id.clone(),
                 caller_bot_name: ctx.bot.name.clone(),
                 caller_authority: ctx.authority,
+                caller_approval_mode,
                 delegation_chain: ctx.delegation_chain.clone(),
                 target_refs,
                 message,
@@ -647,6 +677,19 @@ impl Tool for ManageRoutinesTool {
                 },
                 "required": ["action"]
             }),
+        }
+    }
+
+    fn effective_risk(&self, args: &Value) -> ToolRisk {
+        match args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("list" | "runs") => ToolRisk::ReadOnly,
+            _ => ToolRisk::ReversibleWrite,
         }
     }
 

@@ -662,6 +662,7 @@ impl QuickTagManager {
                 role: LlmRole::User,
                 content: user_buf,
                 images: Vec::new(),
+                thinking_blocks: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 name: None,

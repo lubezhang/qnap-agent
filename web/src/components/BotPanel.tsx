@@ -151,6 +151,9 @@ export function BotPanel() {
   const [newTopicName, setNewTopicName] = useState('');
   const [blocklistTerms, setBlocklistTerms] = useState<string[]>([]);
   const [togglingMemory, setTogglingMemory] = useState(false);
+  const fileFetchSeqRef = useRef(0);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
 
   const canThreadNote = Boolean(thread && thread.kind === 'direct' && !thread.is_main);
 
@@ -160,7 +163,9 @@ export function BotPanel() {
     setSubView('root');
   }, [panelCmd?.nonce]);
 
+  // Reset per-bot UI & memory editor state ONLY when switching bot (never on background memory revisions)
   useEffect(() => {
+    fileFetchSeqRef.current += 1;
     setConfirmDelete(false);
     setMoreMenuOpen(false);
     setAvatarEditorOpen(false);
@@ -169,16 +174,38 @@ export function BotPanel() {
     setThreadMenu(null);
     setRenamingThreadId(null);
     setSubView('root');
+    setSelectedTopicPath(null);
+    setDirty(false);
+    dirtyRef.current = false;
+    setConflict(null);
+    setFileView(null);
+    setDraft('');
     if (!bot) return;
     setEditName(bot.name);
     setEditEmoji(bot.emoji);
     setEditSummary(bot.role_summary);
     setEditModel(bot.model || '');
-    void fetchCurrentFile();
+  }, [bot?.id]);
+
+  // Switching target memory document always resets dirty/conflict and replaces the editor content
+  useEffect(() => {
+    setDirty(false);
+    dirtyRef.current = false;
+    setConflict(null);
+    if (!bot) return;
+    void fetchCurrentFile(true);
+  }, [bot?.id, thread?.id, tab, selectedTopicPath]);
+
+  // Background memory revisions refresh read-only metadata and only reload the editor if untouched
+  useEffect(() => {
+    if (!bot) return;
     void fetchMemoryCount();
     void fetchJournal();
     if (tab === 'topics') void fetchTopics();
     if (tab === 'blocklist') void fetchBlocklist();
+    if (!dirtyRef.current) {
+      void fetchCurrentFile(false);
+    }
   }, [bot?.id, thread?.id, tab, selectedTopicPath, rev]);
 
   useEffect(() => {
@@ -350,8 +377,10 @@ export function BotPanel() {
     }
   }
 
-  async function fetchCurrentFile() {
+  async function fetchCurrentFile(forceReplace = false) {
     if (!bot) return;
+    const seq = ++fileFetchSeqRef.current;
+    const targetBotId = bot.id;
     if (tab === 'blocklist') {
       setFileView(null);
       return;
@@ -363,13 +392,16 @@ export function BotPanel() {
         return;
       }
       try {
-        const view = await api.getBotMemory(bot.id, selectedTopicPath);
+        const view = await api.getBotMemory(targetBotId, selectedTopicPath);
+        if (seq !== fileFetchSeqRef.current) return;
+        if (!forceReplace && dirtyRef.current) return;
         setFileView(view);
-        if (!dirty) {
-          setDraft(view.content);
-          setConflict(null);
-        }
+        setDraft(view.content);
+        setConflict(null);
+        setDirty(false);
+        dirtyRef.current = false;
       } catch {
+        if (seq !== fileFetchSeqRef.current) return;
         setFileView(null);
       }
       return;
@@ -379,15 +411,17 @@ export function BotPanel() {
       if (tab === 'ABOUT_ME.md' || tab === 'TEAM.md') {
         view = await api.getSharedMemory(tab);
       } else if (tab === 'thread' && thread) {
-        view = await api.getBotMemory(bot.id, `memory/threads/${thread.id}.md`);
+        view = await api.getBotMemory(targetBotId, `memory/threads/${thread.id}.md`);
       } else {
-        view = await api.getBotMemory(bot.id, tab === 'thread' ? 'MEMORY.md' : tab);
+        view = await api.getBotMemory(targetBotId, tab === 'thread' ? 'MEMORY.md' : tab);
       }
+      if (seq !== fileFetchSeqRef.current) return;
+      if (!forceReplace && dirtyRef.current) return;
       setFileView(view);
-      if (!dirty) {
-        setDraft(view.content);
-        setConflict(null);
-      }
+      setDraft(view.content);
+      setConflict(null);
+      setDirty(false);
+      dirtyRef.current = false;
     } catch {
       // ignore initial missing note
     }
@@ -2848,8 +2882,14 @@ export function BotPanel() {
                       type="button"
                       onClick={() => {
                         setDraft(conflict.currentText);
+                        setFileView((prev) =>
+                          prev
+                            ? { ...prev, content: conflict.currentText, hash: conflict.currentHash }
+                            : prev,
+                        );
                         setConflict(null);
                         setDirty(false);
+                        dirtyRef.current = false;
                       }}
                       class="px-2 py-1 rounded-lg border cursor-pointer"
                       style={{ borderColor: 'var(--border-strong)' }}

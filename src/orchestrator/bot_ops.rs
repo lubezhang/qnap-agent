@@ -40,14 +40,14 @@ pub enum BotCreateError {
 #[derive(Debug, Clone)]
 pub enum CreateBotActor {
     Owner,
-    Agent { bot_id: String, thread_id: String },
+    Agent {
+        bot_id: String,
+        thread_id: String,
+        approval_mode: ApprovalMode,
+    },
 }
 
 impl CreateBotActor {
-    fn is_agent(&self) -> bool {
-        matches!(self, Self::Agent { .. })
-    }
-
     fn audit_actor(&self) -> &str {
         match self {
             Self::Owner => "owner",
@@ -173,7 +173,38 @@ pub fn create_bot_flow(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    // Validate allowed_roots must be a subset of global allowed_roots
+    // Resolve calling Agent profile & effective approval mode for strict privilege-subset enforcement
+    let agent_caller: Option<(&BotProfile, ApprovalMode)> = match &actor {
+        CreateBotActor::Owner => None,
+        CreateBotActor::Agent {
+            bot_id,
+            thread_id,
+            approval_mode,
+        } => {
+            let caller = existing_bots
+                .iter()
+                .find(|b| &b.id == bot_id)
+                .ok_or_else(|| {
+                    BotCreateError::Forbidden(format!("未找到发起创建请求的调用方角色 `{bot_id}`"))
+                })?;
+            let thread_override = storage
+                .with_core_read(|c| core_repo::get_thread(c, thread_id))
+                .ok()
+                .flatten()
+                .and_then(|t| t.approval_override);
+            let effective_caller_mode = if *approval_mode == ApprovalMode::Ask
+                || caller.approval_mode == ApprovalMode::Ask
+                || thread_override == Some(ApprovalMode::Ask)
+            {
+                ApprovalMode::Ask
+            } else {
+                ApprovalMode::Full
+            };
+            Some((caller, effective_caller_mode))
+        }
+    };
+
+    // Validate allowed_roots must be a subset of global allowed_roots (and caller's roots for Agents)
     let global_roots = storage
         .with_core_read(core_repo::get_allowed_roots)
         .unwrap_or_default();
@@ -184,12 +215,27 @@ pub fn create_bot_flow(
                 "目录 `{r}` 不在全局白名单共享目录中"
             )));
         }
+        if let Some((caller, _)) = agent_caller
+            && !caller.allowed_roots.iter().any(|cr| cr == r)
+        {
+            return Err(BotCreateError::Forbidden(format!(
+                "安全策略禁止 Agent 授予超出自身目录权限的路径 `{r}`"
+            )));
+        }
     }
 
-    // Validate allowed_tools against registry & prevent recursive bot spawning from agents
+    // Validate allowed_tools against registry, prevent recursive bot spawning, and enforce caller subset for Agents
     let requested_tools = dedup_preserve(params.allowed_tools);
     let allowed_tools = if requested_tools.is_empty() {
-        DEFAULT_BOT_TOOLS.iter().map(|s| (*s).to_string()).collect()
+        if let Some((caller, _)) = agent_caller {
+            DEFAULT_BOT_TOOLS
+                .iter()
+                .filter(|&&t| t != "create_bot" && caller.allowed_tools.iter().any(|ct| ct == t))
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            DEFAULT_BOT_TOOLS.iter().map(|s| (*s).to_string()).collect()
+        }
     } else {
         for t in &requested_tools {
             if !valid_tools.iter().any(|v| v == t) {
@@ -198,13 +244,35 @@ pub fn create_bot_flow(
                     valid_tools.join(", ")
                 )));
             }
-            if actor.is_agent() && t == "create_bot" {
-                return Err(BotCreateError::Forbidden(
-                    "安全策略禁止由 Agent 递归授予新角色 `create_bot` 权限".into(),
-                ));
+            if let Some((caller, _)) = agent_caller {
+                if t == "create_bot" {
+                    return Err(BotCreateError::Forbidden(
+                        "安全策略禁止由 Agent 递归授予新角色 `create_bot` 权限".into(),
+                    ));
+                }
+                if !caller.allowed_tools.iter().any(|ct| ct == t) {
+                    return Err(BotCreateError::Forbidden(format!(
+                        "安全策略禁止 Agent 授予超出自身权限的工具 `{t}`"
+                    )));
+                }
             }
         }
         requested_tools
+    };
+
+    // Enforce approval_mode cannot be weaker than caller's effective approval_mode for Agents
+    let effective_approval_mode = if let Some((_, caller_mode)) = agent_caller {
+        match (caller_mode, params.approval_mode) {
+            (ApprovalMode::Ask, Some(ApprovalMode::Full)) => {
+                return Err(BotCreateError::Forbidden(
+                    "安全策略禁止 Ask 审批模式下的 Agent 创建 Full Access 权限的新角色".into(),
+                ));
+            }
+            (ApprovalMode::Ask, _) => ApprovalMode::Ask,
+            (ApprovalMode::Full, requested) => requested.unwrap_or(ApprovalMode::Full),
+        }
+    } else {
+        params.approval_mode.unwrap_or(ApprovalMode::Full)
     };
 
     // Validate target rooms to join and automatically include default Everyone room (`family-hub`)
@@ -244,7 +312,7 @@ pub fn create_bot_flow(
         provider_id,
         model,
         thinking_level: None,
-        approval_mode: params.approval_mode.unwrap_or(ApprovalMode::Full),
+        approval_mode: effective_approval_mode,
         allowed_tools,
         allowed_roots,
         memory_grants: params.memory_grants,
@@ -338,7 +406,9 @@ pub fn create_bot_flow(
 
     let (undo_thread_id, undo_bot_id) = match &actor {
         CreateBotActor::Owner => (None, bot.id.clone()),
-        CreateBotActor::Agent { bot_id, thread_id } => (Some(thread_id.clone()), bot_id.clone()),
+        CreateBotActor::Agent {
+            bot_id, thread_id, ..
+        } => (Some(thread_id.clone()), bot_id.clone()),
     };
 
     let undo_entry = undo

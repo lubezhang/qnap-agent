@@ -36,12 +36,21 @@ pub struct LlmImage {
     pub base64_data: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmThinkingBlock {
+    pub thinking: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmMessage {
     pub role: LlmRole,
     pub content: String,
     #[serde(default)]
     pub images: Vec<LlmImage>,
+    #[serde(default)]
+    pub thinking_blocks: Vec<LlmThinkingBlock>,
     #[serde(default)]
     pub tool_calls: Vec<LlmToolCall>,
     pub tool_call_id: Option<String>,
@@ -99,6 +108,7 @@ impl LlmUsage {
 pub enum LlmStreamDelta {
     Text(String),
     Reasoning(String),
+    ThinkingBlock(LlmThinkingBlock),
     ToolCall(LlmToolCall),
     Usage(LlmUsage),
     Done { finish_reason: String },
@@ -309,9 +319,9 @@ impl HttpLlmGateway {
                     for tc in arr {
                         let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string();
                         let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let args_str = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
-                        let arguments: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                        let args_str = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("");
                         if !name.is_empty() {
+                            let arguments = parse_tool_arguments(&name, args_str)?;
                             let _ = tx.send(LlmStreamDelta::ToolCall(LlmToolCall { id, name, arguments })).await;
                         }
                     }
@@ -322,19 +332,17 @@ impl HttpLlmGateway {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut raw_buf: Vec<u8> = Vec::new();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut finish_reason = "stop".to_string();
         let mut observed_usage: Option<LlmUsage> = None;
+        let mut stream_done = false;
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.context("read OpenAI SSE chunk")?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
+            raw_buf.extend_from_slice(&bytes);
 
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
-                buf.drain(..=pos);
-
+            for line in drain_sse_lines(&mut raw_buf, false) {
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;
                 };
@@ -343,6 +351,7 @@ impl HttpLlmGateway {
                     continue;
                 }
                 if data == "[DONE]" {
+                    stream_done = true;
                     break;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(data) else {
@@ -392,11 +401,40 @@ impl HttpLlmGateway {
                     }
                 }
             }
+            if stream_done {
+                break;
+            }
+        }
+
+        if !stream_done {
+            for line in drain_sse_lines(&mut raw_buf, true) {
+                if let Some(data) = line.strip_prefix("data:").map(str::trim)
+                    && !data.is_empty()
+                    && data != "[DONE]"
+                    && let Ok(val) = serde_json::from_str::<Value>(data)
+                {
+                    if let Some(u) = parse_openai_usage(&val) {
+                        observed_usage = Some(u);
+                    }
+                    if let Some(choice) = val.pointer("/choices/0") {
+                        if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                            finish_reason = fr.to_string();
+                        }
+                        if let Some(c) = choice
+                            .pointer("/delta/content")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            let _ = tx.send(LlmStreamDelta::Text(c.to_string())).await;
+                        }
+                    }
+                }
+            }
         }
 
         for (_, (id, name, args_str)) in tool_acc {
             if !name.is_empty() {
-                let arguments: Value = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                let arguments = parse_tool_arguments(&name, &args_str)?;
                 let _ = tx.send(LlmStreamDelta::ToolCall(LlmToolCall { id, name, arguments })).await;
             }
         }
@@ -434,58 +472,7 @@ impl HttpLlmGateway {
             }));
         }
 
-        let mut messages: Vec<Value> = Vec::new();
-        for m in &req.messages {
-            match m.role {
-                LlmRole::User => {
-                    if m.images.is_empty() {
-                        messages.push(json!({ "role": "user", "content": m.content }));
-                    } else {
-                        let mut blocks: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
-                        for img in &m.images {
-                            blocks.push(json!({
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": img.mime_type,
-                                    "data": img.base64_data,
-                                }
-                            }));
-                        }
-                        if !m.content.trim().is_empty() {
-                            blocks.push(json!({ "type": "text", "text": m.content }));
-                        }
-                        messages.push(json!({ "role": "user", "content": blocks }));
-                    }
-                }
-                LlmRole::Assistant => {
-                    let mut blocks: Vec<Value> = Vec::new();
-                    if !m.content.is_empty() {
-                        blocks.push(json!({ "type": "text", "text": m.content }));
-                    }
-                    for tc in &m.tool_calls {
-                        blocks.push(json!({
-                            "type": "tool_use",
-                            "id": tc.id,
-                            "name": tc.name,
-                            "input": tc.arguments,
-                        }));
-                    }
-                    messages.push(json!({ "role": "assistant", "content": blocks }));
-                }
-                LlmRole::Tool => {
-                    messages.push(json!({
-                        "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-                            "content": m.content,
-                        }]
-                    }));
-                }
-                LlmRole::System => {}
-            }
-        }
+        let messages = build_anthropic_messages(&req.messages);
 
         let mut max_tokens = req.max_tokens.max(1024);
         let thinking_payload = match req.thinking_level.as_deref() {
@@ -554,86 +541,162 @@ impl HttpLlmGateway {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut raw_buf: Vec<u8> = Vec::new();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut thinking_acc: BTreeMap<usize, (String, String)> = BTreeMap::new();
         let mut finish_reason = "end_turn".to_string();
         let mut anthropic_usage = LlmUsage::default();
         let mut saw_usage = false;
 
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk.context("read Anthropic SSE chunk")?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
-                buf.drain(..=pos);
-
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                let Ok(val) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match ev_type {
-                    "message_start" => {
-                        if let Some(u) = val.pointer("/message/usage") {
-                            if merge_anthropic_usage(&mut anthropic_usage, u) {
-                                saw_usage = true;
-                            }
-                        }
+        let mut process_anthropic_line = |line: &str| -> Result<Option<LlmStreamDelta>> {
+            let Some(data) = line.strip_prefix("data:") else {
+                return Ok(None);
+            };
+            let data = data.trim();
+            let Ok(val) = serde_json::from_str::<Value>(data) else {
+                return Ok(None);
+            };
+            let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match ev_type {
+                "error" => {
+                    let err_type = val
+                        .pointer("/error/type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("stream_error");
+                    let err_msg = val
+                        .pointer("/error/message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("未知流式错误");
+                    bail!("Anthropic 流式返回错误 ({err_type}): {}", truncate_err(err_msg));
+                }
+                "message_start" => {
+                    if let Some(u) = val.pointer("/message/usage")
+                        && merge_anthropic_usage(&mut anthropic_usage, u)
+                    {
+                        saw_usage = true;
                     }
-                    "content_block_start" => {
-                        let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        if val.pointer("/content_block/type").and_then(|v| v.as_str()) == Some("tool_use") {
-                            let id = val.pointer("/content_block/id").and_then(|v| v.as_str()).unwrap_or("tool_0").to_string();
-                            let name = val.pointer("/content_block/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                }
+                "content_block_start" => {
+                    let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    match val.pointer("/content_block/type").and_then(|v| v.as_str()) {
+                        Some("tool_use") => {
+                            let id = val
+                                .pointer("/content_block/id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool_0")
+                                .to_string();
+                            let name = val
+                                .pointer("/content_block/name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
                             tool_acc.insert(idx, (id, name, String::new()));
                         }
-                    }
-                    "content_block_delta" => {
-                        let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let dtype = val.pointer("/delta/type").and_then(|v| v.as_str()).unwrap_or("");
-                        match dtype {
-                            "text_delta" => {
-                                if let Some(t) = val.pointer("/delta/text").and_then(|v| v.as_str()) {
-                                    let _ = tx.send(LlmStreamDelta::Text(t.to_string())).await;
-                                }
-                            }
-                            "thinking_delta" => {
-                                if let Some(t) = val.pointer("/delta/thinking").and_then(|v| v.as_str()) {
-                                    let _ = tx.send(LlmStreamDelta::Reasoning(t.to_string())).await;
-                                }
-                            }
-                            "input_json_delta" => {
-                                if let Some(p) = val.pointer("/delta/partial_json").and_then(|v| v.as_str())
-                                    && let Some(entry) = tool_acc.get_mut(&idx)
-                                {
-                                    entry.2.push_str(p);
-                                }
-                            }
-                            _ => {}
+                        Some("thinking") => {
+                            let init_thinking = val
+                                .pointer("/content_block/thinking")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let init_sig = val
+                                .pointer("/content_block/signature")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            thinking_acc.insert(idx, (init_thinking, init_sig));
                         }
+                        _ => {}
                     }
-                    "message_delta" => {
-                        if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
-                            finish_reason = sr.to_string();
-                        }
-                        if let Some(u) = val.get("usage") {
-                            if merge_anthropic_usage(&mut anthropic_usage, u) {
-                                saw_usage = true;
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                "content_block_delta" => {
+                    let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let dtype = val.pointer("/delta/type").and_then(|v| v.as_str()).unwrap_or("");
+                    match dtype {
+                        "text_delta" => {
+                            if let Some(t) = val.pointer("/delta/text").and_then(|v| v.as_str()) {
+                                return Ok(Some(LlmStreamDelta::Text(t.to_string())));
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(t) = val.pointer("/delta/thinking").and_then(|v| v.as_str()) {
+                                let entry = thinking_acc.entry(idx).or_default();
+                                entry.0.push_str(t);
+                                return Ok(Some(LlmStreamDelta::Reasoning(t.to_string())));
+                            }
+                        }
+                        "signature_delta" => {
+                            if let Some(sig) = val.pointer("/delta/signature").and_then(|v| v.as_str()) {
+                                let entry = thinking_acc.entry(idx).or_default();
+                                entry.1.push_str(sig);
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(p) = val.pointer("/delta/partial_json").and_then(|v| v.as_str())
+                                && let Some(entry) = tool_acc.get_mut(&idx)
+                            {
+                                entry.2.push_str(p);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_stop" => {
+                    let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    if let Some((thinking, sig)) = thinking_acc.remove(&idx)
+                        && (!thinking.is_empty() || !sig.is_empty())
+                    {
+                        return Ok(Some(LlmStreamDelta::ThinkingBlock(LlmThinkingBlock {
+                            thinking,
+                            signature: if sig.is_empty() { None } else { Some(sig) },
+                        })));
+                    }
+                }
+                "message_delta" => {
+                    if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
+                        finish_reason = sr.to_string();
+                    }
+                    if let Some(u) = val.get("usage")
+                        && merge_anthropic_usage(&mut anthropic_usage, u)
+                    {
+                        saw_usage = true;
+                    }
+                }
+                _ => {}
+            }
+            Ok(None)
+        };
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.context("read Anthropic SSE chunk")?;
+            raw_buf.extend_from_slice(&bytes);
+
+            for line in drain_sse_lines(&mut raw_buf, false) {
+                if let Some(delta) = process_anthropic_line(&line)? {
+                    let _ = tx.send(delta).await;
+                }
+            }
+        }
+
+        for line in drain_sse_lines(&mut raw_buf, true) {
+            if let Some(delta) = process_anthropic_line(&line)? {
+                let _ = tx.send(delta).await;
+            }
+        }
+
+        for (_, (thinking, sig)) in thinking_acc {
+            if !thinking.is_empty() || !sig.is_empty() {
+                let _ = tx
+                    .send(LlmStreamDelta::ThinkingBlock(LlmThinkingBlock {
+                        thinking,
+                        signature: if sig.is_empty() { None } else { Some(sig) },
+                    }))
+                    .await;
             }
         }
 
         for (_, (id, name, args_str)) in tool_acc {
             if !name.is_empty() {
-                let arguments: Value = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                let arguments = parse_tool_arguments(&name, &args_str)?;
                 let _ = tx.send(LlmStreamDelta::ToolCall(LlmToolCall { id, name, arguments })).await;
             }
         }
@@ -938,6 +1001,136 @@ pub fn estimate_llm_usage(
     }
 }
 
+/// Splits SSE lines on raw `b'\n'` boundaries BEFORE decoding UTF-8 so multi-byte CJK/Emoji
+/// characters split across TCP chunks are never corrupted into U+FFFD replacement chars.
+fn drain_sse_lines(buf: &mut Vec<u8>, flush: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        let mut raw_line: Vec<u8> = buf.drain(..=pos).collect();
+        raw_line.pop(); // drop '\n'
+        if raw_line.last() == Some(&b'\r') {
+            raw_line.pop();
+        }
+        lines.push(String::from_utf8_lossy(&raw_line).into_owned());
+    }
+    if flush && !buf.is_empty() {
+        let mut raw_line = std::mem::take(buf);
+        if raw_line.last() == Some(&b'\r') {
+            raw_line.pop();
+        }
+        lines.push(String::from_utf8_lossy(&raw_line).into_owned());
+    }
+    lines
+}
+
+/// Parses streamed tool call JSON arguments.
+/// Empty/whitespace strings remain valid `{}` for zero-argument tools (e.g. `list_bots`, `nas_health`),
+/// while non-empty malformed JSON returns an explicit error instead of silently running with empty args.
+fn parse_tool_arguments(tool_name: &str, args_str: &str) -> Result<Value> {
+    let trimmed = args_str.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    let val: Value = serde_json::from_str(trimmed)
+        .with_context(|| format!("工具 `{tool_name}` 的参数 JSON 解析失败（可能被流式截断）"))?;
+    if !val.is_object() {
+        bail!("工具 `{tool_name}` 的参数必须为 JSON 对象");
+    }
+    Ok(val)
+}
+
+/// Normalizes internal conversation messages into Anthropic Messages API format:
+/// - merges consecutive `tool_result` and adjacent same-role turns (preserving strict user/assistant alternation)
+/// - replays `thinking` blocks that carry a non-empty `signature` before text/tool_use
+/// - drops empty assistant blocks so `content: []` is never sent
+/// - ensures the first message has `role: "user"`
+fn build_anthropic_messages(messages: &[LlmMessage]) -> Vec<Value> {
+    let mut out: Vec<(String, Vec<Value>)> = Vec::new();
+    let push_blocks = |out: &mut Vec<(String, Vec<Value>)>, role: &str, mut blocks: Vec<Value>| {
+        if blocks.is_empty() {
+            return;
+        }
+        if let Some((last_role, last_blocks)) = out.last_mut()
+            && last_role == role
+        {
+            last_blocks.append(&mut blocks);
+        } else {
+            out.push((role.to_string(), blocks));
+        }
+    };
+
+    for m in messages {
+        match m.role {
+            LlmRole::User => {
+                let mut blocks: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
+                for img in &m.images {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img.mime_type,
+                            "data": img.base64_data,
+                        }
+                    }));
+                }
+                if !m.content.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": m.content }));
+                } else if blocks.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": " " }));
+                }
+                push_blocks(&mut out, "user", blocks);
+            }
+            LlmRole::Assistant => {
+                let mut blocks: Vec<Value> = Vec::new();
+                for tb in &m.thinking_blocks {
+                    if let Some(sig) = tb.signature.as_deref().filter(|s| !s.is_empty()) {
+                        blocks.push(json!({
+                            "type": "thinking",
+                            "thinking": tb.thinking,
+                            "signature": sig,
+                        }));
+                    }
+                }
+                if !m.content.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": m.content }));
+                }
+                for tc in &m.tool_calls {
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    }));
+                }
+                push_blocks(&mut out, "assistant", blocks);
+            }
+            LlmRole::Tool => {
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "content": m.content,
+                });
+                push_blocks(&mut out, "user", vec![block]);
+            }
+            LlmRole::System => {}
+        }
+    }
+
+    if out.first().is_some_and(|(r, _)| r != "user") {
+        out.insert(
+            0,
+            (
+                "user".to_string(),
+                vec![json!({ "type": "text", "text": "(continue)" })],
+            ),
+        );
+    }
+
+    out.into_iter()
+        .map(|(role, blocks)| json!({ "role": role, "content": blocks }))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,5 +1191,123 @@ mod tests {
         assert_eq!(acc.output_tokens, 410);
         assert_eq!(acc.total_tokens, 2410);
         assert!(!acc.estimated);
+    }
+
+    #[test]
+    fn drain_sse_lines_preserves_multibyte_utf8_across_chunks() {
+        let full = "data: {\"text\":\"你好世界🚀\"}\n";
+        let bytes = full.as_bytes();
+        // Split right in the middle of a 3-byte CJK char and 4-byte emoji
+        let mut buf = Vec::new();
+        let mut collected = Vec::new();
+        for &b in bytes {
+            buf.push(b);
+            collected.extend(drain_sse_lines(&mut buf, false));
+        }
+        collected.extend(drain_sse_lines(&mut buf, true));
+        assert_eq!(collected, vec!["data: {\"text\":\"你好世界🚀\"}"]);
+    }
+
+    #[test]
+    fn parse_tool_arguments_allows_empty_and_rejects_malformed() {
+        assert_eq!(parse_tool_arguments("list_bots", "").unwrap(), json!({}));
+        assert_eq!(parse_tool_arguments("nas_health", "   ").unwrap(), json!({}));
+        assert_eq!(
+            parse_tool_arguments("fs_delete", r#"{"path":"/share/a"}"#).unwrap(),
+            json!({ "path": "/share/a" })
+        );
+        assert!(parse_tool_arguments("fs_delete", r#"{"path":"/share/"#).is_err());
+        assert!(parse_tool_arguments("fs_delete", "not-json").is_err());
+    }
+
+    #[test]
+    fn build_anthropic_messages_merges_tool_results_alternates_roles_and_preserves_thinking() {
+        let msgs = vec![
+            LlmMessage {
+                role: LlmRole::User,
+                content: "检查硬盘".into(),
+                images: vec![],
+                thinking_blocks: vec![],
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+            },
+            LlmMessage {
+                role: LlmRole::User,
+                content: "[主人插话补充] 顺便查下载".into(),
+                images: vec![],
+                thinking_blocks: vec![],
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+            },
+            // Empty assistant turn must be omitted
+            LlmMessage {
+                role: LlmRole::Assistant,
+                content: String::new(),
+                images: vec![],
+                thinking_blocks: vec![],
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+            },
+            LlmMessage {
+                role: LlmRole::Assistant,
+                content: String::new(),
+                images: vec![],
+                thinking_blocks: vec![LlmThinkingBlock {
+                    thinking: "先并发查两个工具".into(),
+                    signature: Some("sig_abc123".into()),
+                }],
+                tool_calls: vec![
+                    LlmToolCall {
+                        id: "tu_1".into(),
+                        name: "nas_health".into(),
+                        arguments: json!({}),
+                    },
+                    LlmToolCall {
+                        id: "tu_2".into(),
+                        name: "transmission_overview".into(),
+                        arguments: json!({}),
+                    },
+                ],
+                tool_call_id: None,
+                name: None,
+            },
+            LlmMessage {
+                role: LlmRole::Tool,
+                content: "ok1".into(),
+                images: vec![],
+                thinking_blocks: vec![],
+                tool_calls: vec![],
+                tool_call_id: Some("tu_1".into()),
+                name: Some("nas_health".into()),
+            },
+            LlmMessage {
+                role: LlmRole::Tool,
+                content: "ok2".into(),
+                images: vec![],
+                thinking_blocks: vec![],
+                tool_calls: vec![],
+                tool_call_id: Some("tu_2".into()),
+                name: Some("transmission_overview".into()),
+            },
+        ];
+
+        let built = build_anthropic_messages(&msgs);
+        assert_eq!(built.len(), 3);
+        assert_eq!(built[0]["role"], "user");
+        assert_eq!(built[0]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(built[1]["role"], "assistant");
+        let a_blocks = built[1]["content"].as_array().unwrap();
+        assert_eq!(a_blocks[0]["type"], "thinking");
+        assert_eq!(a_blocks[0]["signature"], "sig_abc123");
+        assert_eq!(a_blocks[1]["type"], "tool_use");
+        assert_eq!(a_blocks[2]["type"], "tool_use");
+        assert_eq!(built[2]["role"], "user");
+        let r_blocks = built[2]["content"].as_array().unwrap();
+        assert_eq!(r_blocks.len(), 2);
+        assert_eq!(r_blocks[0]["type"], "tool_result");
+        assert_eq!(r_blocks[1]["type"], "tool_result");
     }
 }

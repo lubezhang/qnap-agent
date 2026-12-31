@@ -1048,3 +1048,402 @@ async fn agent_and_rest_create_bot_with_undo_approval_and_guardrails() {
             .is_none()
     );
 }
+
+struct AskPropagationMockLlm;
+
+#[async_trait]
+impl LlmGateway for AskPropagationMockLlm {
+    async fn stream_chat(
+        &self,
+        req: LlmRequest,
+        tx: mpsc::Sender<LlmStreamDelta>,
+    ) -> anyhow::Result<()> {
+        let has_tool_result = req
+            .messages
+            .iter()
+            .any(|m| matches!(m.role, qnap_agent::adapters::llm::LlmRole::Tool));
+        let last_user = req
+            .messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m.role, qnap_agent::adapters::llm::LlmRole::User))
+            .map(|m| m.content.as_str())
+            .unwrap_or("");
+
+        if !has_tool_result && last_user.contains("DELEGATE_WRITE_TEST") && req.system_stable.contains("受限发起人") {
+            let _ = tx
+                .send(LlmStreamDelta::ToolCall(LlmToolCall {
+                    id: "call_coord_ask".into(),
+                    name: "coordinate_bots".into(),
+                    arguments: json!({
+                        "bot_ids": ["全权执行官"],
+                        "message": "RUN_MEMORY_WRITE_NOW",
+                        "reply": "wait"
+                    }),
+                }))
+                .await;
+            let _ = tx.send(LlmStreamDelta::Done { finish_reason: "tool_calls".into() }).await;
+            return Ok(());
+        }
+
+        if !has_tool_result && last_user.contains("RUN_MEMORY_WRITE_NOW") {
+            let _ = tx
+                .send(LlmStreamDelta::ToolCall(LlmToolCall {
+                    id: "call_mem_write".into(),
+                    name: "memory_update".into(),
+                    arguments: json!({
+                        "action": "add",
+                        "content": "测试 Ask 传递是否拦住写入"
+                    }),
+                }))
+                .await;
+            let _ = tx.send(LlmStreamDelta::Done { finish_reason: "tool_calls".into() }).await;
+            return Ok(());
+        }
+
+        let _ = tx.send(LlmStreamDelta::Text("done".into())).await;
+        let _ = tx.send(LlmStreamDelta::Done { finish_reason: "stop".into() }).await;
+        Ok(())
+    }
+
+    async fn probe(&self, _provider: &ProviderRecord, _api_key: Option<&str>) -> ProbeResult {
+        ProbeResult {
+            ok: true,
+            latency_ms: 1,
+            message: "ok".into(),
+            models: vec!["mock-model".into()],
+        }
+    }
+}
+
+#[tokio::test]
+async fn p0_security_guardrails_bot_id_traversal_privilege_subset_and_ask_propagation() {
+    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let tmp = tempfile::tempdir_in(&base).unwrap();
+    let data_dir = tmp.path().join("agent-data");
+    let share_dir = tmp.path().join("share-allowed");
+    let escape_dir = tmp.path().join("outside-target");
+    std::fs::create_dir_all(&share_dir).unwrap();
+    std::fs::create_dir_all(&escape_dir).unwrap();
+
+    let cfg = AppConfig::new(data_dir.clone(), "127.0.0.1".into(), 8630).unwrap();
+    let handles = compose_app(cfg.clone(), Some(Arc::new(AskPropagationMockLlm))).unwrap();
+    let state = handles.state.clone();
+    let pairing_code = handles.pairing_code.expect("initial pairing code");
+    let app = build_router(state.clone());
+
+    let (st, pair_res) = req_json(
+        &app,
+        Method::POST,
+        "/api/auth/pair",
+        None,
+        Some(json!({ "pairing_code": pairing_code, "password": "MyAdminPassword123" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = pair_res["token"].as_str().unwrap().to_string();
+
+    // Register mock provider & global allowed root
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        "/api/settings/providers",
+        Some(&token),
+        Some(json!({
+            "id": "prov-mock",
+            "name": "MockProvider",
+            "kind": "openai_compat",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "default_model": "mock-model",
+            "api_key": "sk-mock",
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let share_str = share_dir.to_string_lossy().to_string();
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        "/api/settings/roots",
+        Some(&token),
+        Some(json!({ "roots": [share_str] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Bot memory REST endpoints must reject bot_id path traversal (400) and nonexistent bots (404)
+    let encoded_escape = escape_dir.to_string_lossy().replace('/', "%2F");
+    let (st, _) = req_json(
+        &app,
+        Method::GET,
+        &format!("/api/bots/{encoded_escape}/memory/file?path=MEMORY.md"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        !escape_dir.join("MEMORY.md").exists(),
+        "path traversal must never create MEMORY.md outside workspaces"
+    );
+
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        "/api/bots/..%2Fescape/memory/file?path=MEMORY.md",
+        Some(&token),
+        Some(json!({ "content": "pwned" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = req_json(
+        &app,
+        Method::GET,
+        "/api/bots/nonexistent-bot-id/memory/file?path=MEMORY.md",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 2. Create a low-privilege Ask-mode caller bot & a Full-mode target bot via Owner REST API
+    let (st, caller_res) = req_json(
+        &app,
+        Method::POST,
+        "/api/bots",
+        Some(&token),
+        Some(json!({
+            "name": "受限发起人",
+            "approval_mode": "ask",
+            "allowed_tools": ["create_bot", "list_bots", "coordinate_bots", "manage_routines"],
+            "allowed_roots": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let caller_id = caller_res["bot"]["id"].as_str().unwrap().to_string();
+    let caller_thread_id = caller_res["main_thread"]["id"].as_str().unwrap().to_string();
+
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/bots",
+        Some(&token),
+        Some(json!({
+            "name": "全权执行官",
+            "approval_mode": "full",
+            "allowed_tools": ["memory_update", "list_bots"],
+            "allowed_roots": [share_str]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let caller_bot = state
+        .storage
+        .with_core_read(|c| core_repo::get_bot(c, &caller_id))
+        .unwrap()
+        .unwrap();
+
+    let routine_svc: Arc<dyn qnap_agent::tools::RoutineService> =
+        Arc::new(qnap_agent::orchestrator::routines::WeakRoutineService(
+            Arc::downgrade(&state.routines),
+        ));
+
+    // 3. Agent create_bot privilege escalation checks (tool subset, root subset, Ask -> Full blocked)
+    let caller_ctx = ToolContext {
+        cfg: cfg.clone(),
+        storage: Arc::clone(&state.storage),
+        vault: Arc::clone(&state.vault),
+        memory: Arc::clone(&state.memory),
+        broker: Arc::clone(&state.broker),
+        undo: Arc::clone(&state.undo),
+        bus: Arc::clone(&state.bus),
+        bot: caller_bot.clone(),
+        thread_id: caller_thread_id.clone(),
+        assignment_id: "a-priv-1".into(),
+        authority: Authority::Owner,
+        delegation_chain: vec![caller_id.clone()],
+        coordinator: None,
+        routines: Some(Arc::clone(&routine_svc)),
+    };
+
+    // 3a. Cannot grant tool caller doesn't own (`fs_delete`)
+    let res_tool_esc = state
+        .runtime
+        .execute_tool_guarded(
+            &caller_ctx,
+            ApprovalMode::Full,
+            &LlmToolCall {
+                id: "c-esc-tool".into(),
+                name: "create_bot".into(),
+                arguments: json!({
+                    "name": "提权删文件手",
+                    "approval_mode": "ask",
+                    "allowed_tools": ["fs_delete"]
+                }),
+            },
+            &mut TurnEvidence::default(),
+        )
+        .await;
+    assert!(res_tool_esc.is_err(), "Agent must not grant tools outside its own allowlist");
+
+    // 3b. Cannot grant global root caller doesn't own
+    let res_root_esc = state
+        .runtime
+        .execute_tool_guarded(
+            &caller_ctx,
+            ApprovalMode::Full,
+            &LlmToolCall {
+                id: "c-esc-root".into(),
+                name: "create_bot".into(),
+                arguments: json!({
+                    "name": "提权目录手",
+                    "approval_mode": "ask",
+                    "allowed_tools": ["list_bots"],
+                    "allowed_roots": [share_dir.to_string_lossy().to_string()]
+                }),
+            },
+            &mut TurnEvidence::default(),
+        )
+        .await;
+    assert!(res_root_esc.is_err(), "Agent must not grant roots outside its own allowed_roots");
+
+    // 3c. Ask-mode caller cannot spawn a Full-mode bot
+    let res_mode_esc = state
+        .runtime
+        .execute_tool_guarded(
+            &caller_ctx,
+            ApprovalMode::Full,
+            &LlmToolCall {
+                id: "c-esc-mode".into(),
+                name: "create_bot".into(),
+                arguments: json!({
+                    "name": "绕过审批手",
+                    "approval_mode": "full",
+                    "allowed_tools": ["list_bots"]
+                }),
+            },
+            &mut TurnEvidence::default(),
+        )
+        .await;
+    assert!(res_mode_esc.is_err(), "Ask-mode Agent must not create Full-mode bot");
+
+    // 4. `manage_routines`: `list` stays ReadOnly under Ask, while `create` MUST trigger approval card
+    let list_res = state
+        .runtime
+        .execute_tool_guarded(
+            &caller_ctx,
+            ApprovalMode::Ask,
+            &LlmToolCall {
+                id: "c-rtn-list".into(),
+                name: "manage_routines".into(),
+                arguments: json!({ "action": "list" }),
+            },
+            &mut TurnEvidence::default(),
+        )
+        .await;
+    assert!(list_res.is_ok(), "manage_routines(list) must remain ReadOnly under Ask mode");
+
+    let rt_clone = Arc::clone(&state.runtime);
+    let broker_clone = Arc::clone(&state.broker);
+    let create_ctx = ToolContext {
+        cfg: cfg.clone(),
+        storage: Arc::clone(&state.storage),
+        vault: Arc::clone(&state.vault),
+        memory: Arc::clone(&state.memory),
+        broker: Arc::clone(&state.broker),
+        undo: Arc::clone(&state.undo),
+        bus: Arc::clone(&state.bus),
+        bot: caller_bot.clone(),
+        thread_id: caller_thread_id.clone(),
+        assignment_id: "a-rtn-create".into(),
+        authority: Authority::Owner,
+        delegation_chain: vec![caller_id.clone()],
+        coordinator: None,
+        routines: Some(Arc::clone(&routine_svc)),
+    };
+    let rtn_task = tokio::spawn(async move {
+        let mut ev = TurnEvidence::default();
+        rt_clone
+            .execute_tool_guarded(
+                &create_ctx,
+                ApprovalMode::Ask,
+                &LlmToolCall {
+                    id: "c-rtn-create".into(),
+                    name: "manage_routines".into(),
+                    arguments: json!({
+                        "action": "create",
+                        "name": "未审批定时任务",
+                        "prompt": "汇报状态",
+                        "schedule": { "type": "daily", "time": "09:00", "timezone": "Asia/Shanghai" }
+                    }),
+                },
+                &mut ev,
+            )
+            .await
+    });
+    let mut rtn_req_id = None;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        if let Some(p) = broker_clone
+            .list_pending()
+            .into_iter()
+            .find(|r| r.tool_name.as_deref() == Some("manage_routines"))
+        {
+            rtn_req_id = Some(p.req_id);
+            break;
+        }
+    }
+    let rtn_req_id = rtn_req_id.expect("manage_routines(create) MUST open approval card in Ask mode");
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/requests/{rtn_req_id}/respond"),
+        Some(&token),
+        Some(json!({ "decision": "deny" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(rtn_task.await.unwrap().is_err());
+
+    // 5. `coordinate_bots`: Ask caller delegating to Full target MUST propagate Ask gate to target's writes
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/threads/{caller_thread_id}/turns"),
+        Some(&token),
+        Some(json!({ "content": "DELEGATE_WRITE_TEST" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut delegated_req_id = None;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if let Some(p) = state
+            .broker
+            .list_pending()
+            .into_iter()
+            .find(|r| r.tool_name.as_deref() == Some("memory_update"))
+        {
+            delegated_req_id = Some(p.req_id);
+            break;
+        }
+    }
+    let delegated_req_id = delegated_req_id
+        .expect("Full-mode target delegated from Ask-mode caller MUST require approval for memory_update");
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/requests/{delegated_req_id}/respond"),
+        Some(&token),
+        Some(json!({ "decision": "deny" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}

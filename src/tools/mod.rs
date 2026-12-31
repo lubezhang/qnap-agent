@@ -7,7 +7,7 @@ pub mod transmission;
 
 use crate::adapters::security::SandboxVault;
 use crate::config::AppConfig;
-use crate::contracts::{Authority, BotProfile, ToolSpec};
+use crate::contracts::{ApprovalMode, Authority, BotProfile, ToolRisk, ToolSpec};
 use crate::orchestrator::broker::ApprovalBroker;
 use crate::orchestrator::bus::EventBus;
 use crate::orchestrator::memory_layers::MemoryLayers;
@@ -20,12 +20,18 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+fn default_caller_approval_mode() -> ApprovalMode {
+    ApprovalMode::Full
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoordinateRequest {
     pub thread_id: String,
     pub caller_bot_id: String,
     pub caller_bot_name: String,
     pub caller_authority: Authority,
+    #[serde(default = "default_caller_approval_mode")]
+    pub caller_approval_mode: ApprovalMode,
     pub delegation_chain: Vec<String>,
     pub target_refs: Vec<String>,
     pub message: String,
@@ -115,6 +121,9 @@ impl ToolOutput {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+    fn effective_risk(&self, _args: &Value) -> ToolRisk {
+        self.spec().risk
+    }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput>;
 }
 

@@ -211,7 +211,7 @@ impl MemoryLayers {
     }
 
     pub fn ensure_bot_workspace(&self, bot_id: &str, default_soul: Option<&str>) -> Result<()> {
-        let ws = self.cfg.bot_workspace_dir(bot_id);
+        let ws = self.cfg.try_bot_workspace_dir(bot_id)?;
         std::fs::create_dir_all(ws.join("memory/threads"))?;
         std::fs::create_dir_all(ws.join("memory/log"))?;
 
@@ -321,6 +321,7 @@ impl MemoryLayers {
         expected_hash: Option<&str>,
         op: &str,
     ) -> std::result::Result<MemoryFileView, MemoryError> {
+        crate::config::validate_bot_id(bot_id).map_err(|e| MemoryError::Rejected(e.to_string()))?;
         let lock = self.scope_lock(bot_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.write_bot_file_unlocked(bot_id, rel_path, new_content, expected_hash, op)
@@ -401,6 +402,7 @@ impl MemoryLayers {
 
     /// Deletes a topic, thread note, or daily log file. Refuses core files (`MEMORY.md`, `SOUL.md`, `archive.md`).
     pub fn delete_bot_file(&self, bot_id: &str, rel_path: &str) -> std::result::Result<(), MemoryError> {
+        crate::config::validate_bot_id(bot_id).map_err(|e| MemoryError::Rejected(e.to_string()))?;
         let lock = self.scope_lock(bot_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_bot_workspace(bot_id, None)?;
@@ -781,6 +783,7 @@ impl MemoryLayers {
     /// Manual one-click tidy: archives expired entries (`until YYYY-MM-DD`), deduplicates lines,
     /// strips blocklisted terms, rolls over dated entries if over budget, and prunes old daily logs.
     pub fn tidy_bot_memory(&self, bot_id: &str) -> Result<TidyReport> {
+        crate::config::validate_bot_id(bot_id)?;
         let lock = self.scope_lock(bot_id);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_bot_workspace(bot_id, None)?;
@@ -828,9 +831,9 @@ impl MemoryLayers {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let archived_lines = expired_archived + before_count.saturating_sub(view.lines);
 
-        // Opportunistically prune >30d daily logs and sync FTS5 index
+        // Opportunistically prune >30d daily logs and sync FTS5 index (scope_lock already held)
         self.prune_old_daily_logs(bot_id);
-        let _ = self.sync_bot_memory_index(bot_id);
+        let _ = self.sync_bot_memory_index_unlocked(bot_id);
 
         Ok(TidyReport {
             removed_duplicates,
@@ -993,6 +996,9 @@ impl MemoryLayers {
 
     /// Reads the tail of `memory-journal/<botId>.ndjson` (at most `JOURNAL_TAIL_READ_BYTES`).
     pub fn list_journal(&self, bot_id: &str, limit: usize) -> Result<Vec<JournalEntry>> {
+        if bot_id != "shared" {
+            crate::config::validate_bot_id(bot_id)?;
+        }
         let path = self.journal_path(bot_id);
         if !path.exists() {
             return Ok(Vec::new());
@@ -1123,7 +1129,14 @@ impl MemoryLayers {
     /// Incrementally synchronizes disk Markdown files under `workspaces/<bot_id>/memory/`
     /// into `messages.db`'s derived `memory_files` + `memory_fts` tables based on `(mtime_ms, bytes)`.
     pub fn sync_bot_memory_index(&self, bot_id: &str) -> Result<()> {
-        let mem_dir = self.cfg.bot_workspace_dir(bot_id).join("memory");
+        crate::config::validate_bot_id(bot_id)?;
+        let lock = self.scope_lock(bot_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_bot_memory_index_unlocked(bot_id)
+    }
+
+    fn sync_bot_memory_index_unlocked(&self, bot_id: &str) -> Result<()> {
+        let mem_dir = self.cfg.try_bot_workspace_dir(bot_id)?.join("memory");
         if !mem_dir.exists() {
             return Ok(());
         }
@@ -1631,6 +1644,7 @@ impl MemoryLayers {
     }
 
     fn resolve_bot_file(&self, bot_id: &str, rel: &str) -> Result<(PathBuf, Option<usize>, usize)> {
+        let ws = self.cfg.try_bot_workspace_dir(bot_id)?;
         let clean = sanitize_rel_path(rel)?;
         let clean_str = clean.to_string_lossy().to_string();
         let (max_lines, max_bytes) = if clean_str == "MEMORY.md" {
@@ -1646,11 +1660,7 @@ impl MemoryLayers {
         } else {
             bail!("不允许访问该记忆路径: {rel}");
         };
-        Ok((
-            self.cfg.bot_workspace_dir(bot_id).join(clean),
-            max_lines,
-            max_bytes,
-        ))
+        Ok((ws.join(clean), max_lines, max_bytes))
     }
 
     fn load_blocklist(&self) -> ForgetBlocklist {
@@ -1970,11 +1980,9 @@ fn parse_topic_frontmatter(content: &str, fallback_stem: &str) -> (String, Optio
 fn extract_until_date(line: &str) -> Option<NaiveDate> {
     let lower = line.to_ascii_lowercase();
     let idx = lower.rfind("until ")?;
-    let rest = line[idx + 6..].trim();
-    if rest.len() < 10 {
-        return None;
-    }
-    NaiveDate::parse_from_str(&rest[..10], "%Y-%m-%d").ok()
+    let rest = line.get(idx + 6..)?.trim();
+    let date_prefix = rest.get(..10)?;
+    NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d").ok()
 }
 
 fn is_expired_line(line: &str, today: NaiveDate) -> bool {
@@ -2310,5 +2318,33 @@ mod tests {
             .with_messages_read(|c| messages_repo::search_memory_fts(c, "xiaozhi", "Jellyfin 硬解", false, 4))
             .unwrap();
         assert!(hits_after.is_empty());
+    }
+
+    #[test]
+    fn extract_until_date_handles_multibyte_utf8_without_panic() {
+        assert_eq!(extract_until_date("- 记得提醒我 until 明天晚上再去处理"), None);
+        assert_eq!(extract_until_date("- 备注 until 中文12345678"), None);
+        assert_eq!(
+            extract_until_date("- 临时任务 until 2026-12-31 到期"),
+            NaiveDate::from_ymd_opt(2026, 12, 31)
+        );
+        let stripped = strip_expired_lines(
+            "- 记住 until 明天晚上再看\n- 过期 until 2020-01-01\n",
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        );
+        assert!(stripped.contains("明天晚上再看"));
+        assert!(!stripped.contains("2020-01-01"));
+    }
+
+    #[test]
+    fn rejects_invalid_bot_id_traversal() {
+        let (_dir, _cfg, _storage, layers) = test_layers();
+        assert!(layers.read_bot_file("/etc", "MEMORY.md").is_err());
+        assert!(layers.read_bot_file("../escape", "MEMORY.md").is_err());
+        assert!(layers.write_bot_file("/tmp/pwn", "MEMORY.md", "bad", None, "edit").is_err());
+        assert!(layers.delete_bot_file("../escape", "memory/foo.md").is_err());
+        assert!(layers.list_bot_topics("../escape").is_err());
+        assert!(layers.tidy_bot_memory("../escape").is_err());
+        assert!(layers.sync_bot_memory_index("../escape").is_err());
     }
 }

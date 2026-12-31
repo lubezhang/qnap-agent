@@ -1093,18 +1093,102 @@ pub fn parse_bytes(raw: &str) -> Option<u64> {
 fn parse_factor(text: &str) -> Option<f64> {
     static FREE_RE: OnceLock<Regex> = OnceLock::new();
     static PCT_RE: OnceLock<Regex> = OnceLock::new();
-    let free_re =
-        FREE_RE.get_or_init(|| Regex::new(r"(?i)\bfree\b|免费|(?:^|[^\d.])0\s*%").unwrap());
+    let free_re = FREE_RE
+        .get_or_init(|| Regex::new(r"(?i)\bfree(?:leech)?\b|免费|免費|(?:^|[^\d.])0\s*%").unwrap());
     if free_re.is_match(text) {
         return Some(0.0);
     }
     let pct_re = PCT_RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)\s*%").unwrap());
     if let Some(caps) = pct_re.captures(text)
         && let Ok(v) = caps[1].parse::<f64>()
+        && (0.0..100.0).contains(&v)
     {
         return Some(v / 100.0);
     }
     None
+}
+
+/// Extracts download/upload promotion factors strictly from dedicated promotion badges or
+/// promotion `<img>` icons — never from torrent titles, link `title` attributes, or full body text.
+fn extract_promotion_from_scope(root: ElementRef<'_>) -> Result<(Option<f64>, Option<f64>)> {
+    let twoup_free_sel = sel(".twoupfree, .twoup_free, .pro_free2up, img.pro_free2up")?;
+    let free_sel = sel(".free, .pro_free, img.pro_free")?;
+    let twoup_half_sel = sel(".pro_50pctdown2up, .twouphalfdown, img.pro_50pctdown2up")?;
+    let half_sel = sel(".halfdown, .pro_50pctdown, img.pro_50pctdown")?;
+    let thirty_sel = sel(".thirtypercent, .pro_30pctdown, img.pro_30pctdown")?;
+    let twoup_only_sel = sel(".twoup, .pro_2up, img.pro_2up")?;
+    let promo_badge_sel = sel(
+        "[class*=\"promotion\"], font.free, font.twoupfree, font.halfdown, span.free, span.twoupfree, span.halfdown",
+    )?;
+    let img_sel = sel("img")?;
+
+    static PROMO_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    static TWOUP_RE: OnceLock<Regex> = OnceLock::new();
+    let promo_attr_re = PROMO_ATTR_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:2x\s*free(?:leech)?|2x\s*50%|2x\s*30%|free\s*leech|freeleech|free|50%|30%|2x|免费|免費|双倍免费|雙倍免費|双倍上传|雙倍上傳|50%\s*下载|30%\s*下载)(?:\b|\s|下载|下載|上传|上傳|到期|剩余|剩餘|：|:|$)",
+        )
+        .unwrap()
+    });
+    let twoup_re = TWOUP_RE.get_or_init(|| Regex::new(r"(?i)\b2x\b|2x\s*free|双倍上传|雙倍上傳|双倍免费|雙倍免費|twoup").unwrap());
+
+    let mut download_factor: Option<f64> = None;
+    let mut upload_factor: Option<f64> = None;
+
+    if root.select(&twoup_free_sel).next().is_some() {
+        download_factor = Some(0.0);
+        upload_factor = Some(2.0);
+    } else if root.select(&twoup_half_sel).next().is_some() {
+        download_factor = Some(0.5);
+        upload_factor = Some(2.0);
+    } else {
+        if root.select(&free_sel).next().is_some() {
+            download_factor = Some(0.0);
+        } else if root.select(&thirty_sel).next().is_some() {
+            download_factor = Some(0.3);
+        } else if root.select(&half_sel).next().is_some() {
+            download_factor = Some(0.5);
+        }
+        if root.select(&twoup_only_sel).next().is_some() {
+            upload_factor = Some(2.0);
+        }
+    }
+
+    // Inspect dedicated promotion badge elements
+    for el in root.select(&promo_badge_sel) {
+        let txt = element_text(el);
+        if download_factor.is_none() {
+            download_factor = parse_factor(&txt);
+        }
+        if upload_factor.is_none() && twoup_re.is_match(&txt) {
+            upload_factor = Some(2.0);
+        }
+    }
+
+    // Inspect `<img>` icons only (never `<a title="...">` torrent title tooltips)
+    for img in root.select(&img_sel) {
+        let cls = img.value().attr("class").unwrap_or("").to_ascii_lowercase();
+        let alt = img.value().attr("alt").unwrap_or("").trim();
+        let title = img.value().attr("title").unwrap_or("").trim();
+        let is_promo_class = cls.contains("pro_")
+            || cls.contains("free")
+            || cls.contains("twoup")
+            || cls.contains("halfdown")
+            || cls.contains("promotion");
+        let is_promo_attr = promo_attr_re.is_match(alt) || promo_attr_re.is_match(title);
+        if !is_promo_class && !is_promo_attr {
+            continue;
+        }
+        let hint = format!("{cls} {alt} {title}");
+        if download_factor.is_none() {
+            download_factor = parse_factor(&hint);
+        }
+        if upload_factor.is_none() && twoup_re.is_match(&hint) {
+            upload_factor = Some(2.0);
+        }
+    }
+
+    Ok((download_factor, upload_factor))
 }
 
 fn promotion_label(download_factor: Option<f64>, upload_factor: Option<f64>) -> Option<String> {
@@ -1601,12 +1685,8 @@ pub fn parse_search_html(
     let a_sel = sel("a[href]")?;
     let b_sel = sel("b")?;
     let tag_sel = sel("[class*=\"free\"], [class*=\"promotion\"], .tag, .label")?;
-    let twoup_free_sel = sel(".twoupfree, .twoup_free")?;
-    let free_sel = sel(".free, .pro_free")?;
-    let half_sel = sel(".halfdown, .pro_50pctdown")?;
     let title_attr_sel = sel("[title]")?;
     let tid_re = Regex::new(r"^[A-Za-z0-9_-]{1,40}$").unwrap();
-    let twoup_re = Regex::new(r"(?i)2x|双倍上传").unwrap();
 
     let mut items = Vec::new();
     let mut seen = HashSet::new();
@@ -1727,28 +1807,7 @@ pub fn parse_search_html(
             }
         }
 
-        let whole_text = element_text(*row);
-        let has_free_img = row.select(&attr_hint_sel).any(|el| {
-            let alt = el.value().attr("alt").unwrap_or("").to_ascii_lowercase();
-            let title = el.value().attr("title").unwrap_or("").to_ascii_lowercase();
-            alt.contains("free") || title.contains("free")
-        });
-        let promo_src = if row.select(&twoup_free_sel).next().is_some() {
-            "free 2x".to_string()
-        } else if row.select(&free_sel).next().is_some() || has_free_img {
-            "free".to_string()
-        } else if row.select(&half_sel).next().is_some() {
-            "50%".to_string()
-        } else {
-            whole_text
-        };
-
-        let download_factor = parse_factor(&promo_src);
-        let upload_factor = if twoup_re.is_match(&promo_src) {
-            Some(2.0)
-        } else {
-            None
-        };
+        let (download_factor, upload_factor) = extract_promotion_from_scope(*row)?;
         let promotion = promotion_label(download_factor, upload_factor);
 
         items.push(TorrentSummary {
@@ -1869,7 +1928,6 @@ pub fn parse_torrent_detail_html(
     let size_re = Regex::new(r"(?i)(?:大小|size)\s*[:：]?\s*([\d,.]+\s*(?:[KMGT]?i?B))").unwrap();
     let seed_re = Regex::new(r"(?i)(?:做种|seeders?)\s*[:：]?\s*(\d[\d,]*)").unwrap();
     let leech_re = Regex::new(r"(?i)(?:下载|leechers?)\s*[:：]?\s*(\d[\d,]*)").unwrap();
-    let twoup_re = Regex::new(r"(?i)2x|双倍上传").unwrap();
 
     let size_bytes = size_re.captures(&text).and_then(|c| parse_bytes(&c[1]));
     let seeders = seed_re.captures(&text).and_then(|c| parse_integer(&c[1]));
@@ -1888,11 +1946,9 @@ pub fn parse_torrent_detail_html(
         }
     }
 
-    let download_factor = parse_factor(&text);
-    let upload_factor = if twoup_re.is_match(&text) {
-        Some(2.0)
-    } else {
-        None
+    let (download_factor, upload_factor) = match doc.select(&body_sel).next() {
+        Some(body) => extract_promotion_from_scope(body)?,
+        None => (None, None),
     };
 
     Ok(TorrentSummary {
@@ -2098,11 +2154,12 @@ pub fn parse_torrent_metainfo(bytes: &[u8]) -> Result<TorrentMetainfo> {
                     .context("种子字节串长度无效")?;
                 let len: usize = len_str.parse().context("种子字节串长度解析失败")?;
                 *offset = colon + 1;
-                if *offset + len > data.len() {
-                    bail!("种子字节串越界");
-                }
-                let slice = &data[*offset..*offset + len];
-                *offset += len;
+                let end = offset
+                    .checked_add(len)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| anyhow!("种子字节串越界"))?;
+                let slice = &data[*offset..end];
+                *offset = end;
                 Ok(BVal::Bytes(slice))
             }
             _ => bail!("种子文件不是有效的 Bencode 格式"),
@@ -3084,5 +3141,83 @@ mod tests {
         assert_eq!(meta.file_count, 1);
         assert_eq!(meta.total_size_bytes, 1024);
         assert_eq!(meta.info_hash.len(), 40);
+    }
+
+    #[test]
+    fn bencode_length_overflow_returns_err_without_panic() {
+        let overflow_len = format!("{}:x", usize::MAX);
+        assert!(parse_torrent_metainfo(overflow_len.as_bytes()).is_err());
+
+        let near_max = format!("d4:info{}:abce", usize::MAX - 2);
+        assert!(parse_torrent_metainfo(near_max.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn promotion_parser_ignores_title_and_body_free_mentions() {
+        let site = PtSiteRecord {
+            id: "pt-demo".into(),
+            name: "DemoPT".into(),
+            profile: "nexusphp".into(),
+            origin: "https://pt.example.com".into(),
+            expected_account_id: Some("1001".into()),
+            user_agent: None,
+            proxy_url: None,
+            proxy_node_id: None,
+            rules: Default::default(),
+            enabled: true,
+            allow_export: false,
+            status: "connected".into(),
+            last_account_id: Some("1001".into()),
+            last_username: Some("alice".into()),
+            last_error: None,
+            last_checked_at: None,
+        };
+        let profile = get_site_profile("nexusphp").expect("nexusphp profile");
+        let search_html = r#"
+        <html><body>
+          <div id="info_block"><a href="/userdetails.php?id=1001">alice</a><a href="/logout.php">Logout</a></div>
+          <table class="torrents">
+            <tr><th>类型</th><th>标题</th><th>大小</th><th>做种</th><th>下载</th></tr>
+            <tr>
+              <td>Movie</td>
+              <td>
+                <a href="details.php?id=101" title="Free Guy (2021) 2160p BluRay"><b>Free Guy (2021) 2160p</b></a>
+                <br/>失控玩家 50% 精彩花絮 2x 音轨
+              </td>
+              <td>45.2 GiB</td><td>120</td><td>10</td>
+            </tr>
+            <tr>
+              <td>Movie</td>
+              <td>
+                <a href="details.php?id=102" title="Dune (2021)"><b>Dune (2021)</b></a>
+                <img class="pro_free2up" alt="2X Free" title="免费+双倍上传" />
+              </td>
+              <td>60.0 GiB</td><td>300</td><td>20</td>
+            </tr>
+          </table>
+        </body></html>"#;
+        let res = parse_search_html(search_html, &site, &profile, "uid=1001", 1).unwrap();
+        assert_eq!(res.items.len(), 2);
+        // "Free Guy" with "50%" / "2x" in subtitle must NOT be misclassified as FREE or 2X
+        assert_eq!(res.items[0].torrent_id, "101");
+        assert_eq!(res.items[0].download_factor, None);
+        assert_eq!(res.items[0].upload_factor, None);
+        assert_eq!(res.items[0].promotion, None);
+        // Real promotion badge must still be detected accurately
+        assert_eq!(res.items[1].torrent_id, "102");
+        assert_eq!(res.items[1].download_factor, Some(0.0));
+        assert_eq!(res.items[1].upload_factor, Some(2.0));
+        assert_eq!(res.items[1].promotion.as_deref(), Some("2X FREE"));
+
+        let detail_html = r#"
+        <html><body>
+          <h1>Free Guy (2021) 2160p</h1>
+          <div>大小: 45.2 GiB 做种: 120 下载: 10</div>
+          <p>简介：本作 100% 原盘，讲述 Free City 的故事，画质提升 50% 且 2x 帧率。</p>
+        </body></html>"#;
+        let detail = parse_torrent_detail_html(detail_html, &site, "101", "uid=1001").unwrap();
+        assert_eq!(detail.download_factor, None);
+        assert_eq!(detail.upload_factor, None);
+        assert_eq!(detail.promotion, None);
     }
 }

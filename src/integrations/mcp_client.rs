@@ -3,6 +3,7 @@ use crate::contracts::McpToolInfo;
 use anyhow::{Context, Result, bail};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -301,12 +302,14 @@ pub async fn call_tool(
 }
 
 /// Generates an LLM-safe function name (`[a-zA-Z0-9_-]`, <= 64 chars) for an MCP tool.
+/// Uses a deterministic 8-hex SHA-256 prefix of the full `server_id` so `mcp-<UUIDv7>` servers
+/// created within the same 3.1-day timestamp window never collide.
 pub fn qualified_tool_name(server_id: &str, tool_name: &str) -> String {
-    let sid: String = server_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
-        .collect();
+    let sid_digest = Sha256::digest(server_id.as_bytes());
+    let sid = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        sid_digest[0], sid_digest[1], sid_digest[2], sid_digest[3]
+    );
     let tname: String = tool_name
         .chars()
         .map(|c| {
@@ -317,9 +320,38 @@ pub fn qualified_tool_name(server_id: &str, tool_name: &str) -> String {
             }
         })
         .collect();
-    let mut full = format!("mcp_{sid}_{tname}");
-    if full.len() > 64 {
-        full.truncate(64);
+    let full = format!("mcp_{sid}_{tname}");
+    if full.len() <= 64 {
+        return full;
     }
-    full
+    let tool_digest = Sha256::digest(tool_name.as_bytes());
+    let suffix = format!(
+        "_{:02x}{:02x}{:02x}",
+        tool_digest[0], tool_digest[1], tool_digest[2]
+    );
+    let max_prefix = 64 - suffix.len();
+    format!("{}{}", &full[..max_prefix], suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qualified_tool_name_avoids_uuidv7_prefix_and_long_name_collisions() {
+        // Two UUIDv7 server IDs sharing the exact same leading timestamp prefix
+        let s1 = "mcp-01967a21-0001-7000-8000-000000000001";
+        let s2 = "mcp-01967a21-0001-7000-8000-000000000002";
+        let n1 = qualified_tool_name(s1, "search");
+        let n2 = qualified_tool_name(s2, "search");
+        assert_ne!(n1, n2);
+        assert!(n1.len() <= 64 && n2.len() <= 64);
+
+        let long_a = format!("{}_alpha", "very_long_mcp_tool_name_segment".repeat(3));
+        let long_b = format!("{}_beta", "very_long_mcp_tool_name_segment".repeat(3));
+        let la = qualified_tool_name(s1, &long_a);
+        let lb = qualified_tool_name(s1, &long_b);
+        assert_ne!(la, lb);
+        assert!(la.len() <= 64 && lb.len() <= 64);
+    }
 }
