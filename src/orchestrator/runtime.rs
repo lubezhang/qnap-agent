@@ -684,6 +684,25 @@ impl RuntimeEngine {
             bail!("{reason}");
         }
 
+        // Step 2.2: Non-bypassable preflight safety check BEFORE opening any approval card
+        if let ResolvedTool::Builtin(ref tool) = resolved
+            && let Err(err) = tool.preflight_check(ctx, &call.arguments)
+        {
+            let reason = err.to_string();
+            let _ = self.storage.with_core_write(|c| {
+                core_repo::append_audit(
+                    c,
+                    &ctx.bot.id,
+                    "safety.preflight_block",
+                    &spec.name,
+                    "blocked",
+                    &self.vault.redact_text(&reason),
+                )?;
+                Ok(())
+            });
+            bail!("{reason}");
+        }
+
         // Step 2.5: In Full Access mode, never suspend the turn on `ask_user` confirmation cards —
         // steer the model to choose the most reasonable next step autonomously.
         if approval_mode == ApprovalMode::Full && spec.name == "ask_user" {
@@ -696,21 +715,45 @@ impl RuntimeEngine {
         }
 
         // Step 3: ApprovalBroker gate
-        // - PhysicalDelete ALWAYS prompts regardless of Full / Ask mode
+        // - PhysicalDelete and PrivilegedExec ALWAYS prompt regardless of Full / Ask mode
         // - Ask mode prompts for ReversibleWrite as well
-        let needs_approval = matches!(effective_risk, ToolRisk::PhysicalDelete)
-            || (approval_mode == ApprovalMode::Ask && matches!(effective_risk, ToolRisk::ReversibleWrite));
+        let needs_approval = matches!(
+            effective_risk,
+            ToolRisk::PhysicalDelete | ToolRisk::PrivilegedExec
+        ) || (approval_mode == ApprovalMode::Ask
+            && matches!(effective_risk, ToolRisk::ReversibleWrite));
 
         if needs_approval {
-            let title = if matches!(effective_risk, ToolRisk::PhysicalDelete) {
+            let title = if spec.name == crate::tools::nas_shell::NAS_SHELL_TOOL_NAME {
+                format!("Shell 命令审批：允许 {} 在 NAS 上执行此命令？", ctx.bot.name)
+            } else if matches!(effective_risk, ToolRisk::PhysicalDelete) {
                 format!("高危确认：允许 {} 执行物理删除 `{}`？", ctx.bot.name, spec.name)
+            } else if matches!(effective_risk, ToolRisk::PrivilegedExec) {
+                format!("特权操作确认：允许 {} 执行 `{}`？", ctx.bot.name, spec.name)
             } else {
                 format!("操作确认：允许 {} 执行 `{}`？", ctx.bot.name, spec.name)
             };
-            let detail = format!(
-                "参数摘要：{}",
-                self.vault.redact_text(&call.arguments.to_string())
-            );
+            let detail = if spec.name == crate::tools::nas_shell::NAS_SHELL_TOOL_NAME {
+                crate::tools::nas_shell::format_approval_detail(&call.arguments, &|s| {
+                    self.vault.redact_text(s)
+                })
+            } else {
+                format!(
+                    "参数摘要：{}",
+                    self.vault.redact_text(&call.arguments.to_string())
+                )
+            };
+            let safe_tool_args = if spec.name == crate::tools::nas_shell::NAS_SHELL_TOOL_NAME {
+                let mut map = call.arguments.as_object().cloned().unwrap_or_default();
+                for k in ["command", "cwd", "reason"] {
+                    if let Some(s) = map.get(k).and_then(Value::as_str) {
+                        map.insert(k.to_string(), Value::String(self.vault.redact_text(s)));
+                    }
+                }
+                Some(Value::Object(map))
+            } else {
+                Some(call.arguments.clone())
+            };
             let req = PendingRequest {
                 req_id: Uuid::now_v7().to_string(),
                 thread_id: ctx.thread_id.clone(),
@@ -720,7 +763,7 @@ impl RuntimeEngine {
                 title,
                 detail,
                 tool_name: Some(spec.name.clone()),
-                tool_args: Some(call.arguments.clone()),
+                tool_args: safe_tool_args,
                 options: vec![
                     QuestionOption {
                         id: "allow".into(),

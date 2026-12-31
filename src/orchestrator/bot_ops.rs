@@ -250,6 +250,11 @@ pub fn create_bot_flow(
                         "安全策略禁止由 Agent 递归授予新角色 `create_bot` 权限".into(),
                     ));
                 }
+                if t == crate::tools::nas_shell::NAS_SHELL_TOOL_NAME {
+                    return Err(BotCreateError::Forbidden(
+                        "安全策略禁止由 Agent 授予新角色 `nas_shell` 权限，须由主人在机器人设置中单独开启".into(),
+                    ));
+                }
                 if !caller.allowed_tools.iter().any(|ct| ct == t) {
                     return Err(BotCreateError::Forbidden(format!(
                         "安全策略禁止 Agent 授予超出自身权限的工具 `{t}`"
@@ -486,7 +491,10 @@ pub fn duplicate_bot_flow(
     let valid_bot_tools: Vec<String> = source
         .allowed_tools
         .into_iter()
-        .filter(|t| valid_tools.iter().any(|v| v == t))
+        .filter(|t| {
+            t != crate::tools::nas_shell::NAS_SHELL_TOOL_NAME
+                && valid_tools.iter().any(|v| v == t)
+        })
         .collect();
 
     create_bot_flow(

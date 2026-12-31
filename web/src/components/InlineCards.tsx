@@ -158,10 +158,35 @@ export function ApprovalOrQuestionCard({ msg }: { msg: MessageRecord }) {
         )}
       </div>
 
-      {req?.detail && (
-        <p class="text-xs mb-3 leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-          {req.detail}
-        </p>
+      {isApproval && req?.tool_name === 'nas_shell' && typeof req?.tool_args?.command === 'string' ? (
+        <div class="mb-3 space-y-1.5 text-xs">
+          {typeof req.tool_args.reason === 'string' && req.tool_args.reason.trim() && (
+            <div style={{ color: 'var(--text-secondary)' }}>
+              目的：{req.tool_args.reason.trim()}
+            </div>
+          )}
+          {typeof req.tool_args.cwd === 'string' && req.tool_args.cwd.trim() && (
+            <div class="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+              目录：{req.tool_args.cwd.trim()}
+            </div>
+          )}
+          <pre
+            class="p-2.5 rounded-lg border font-mono text-[11px] overflow-x-auto whitespace-pre-wrap break-all"
+            style={{
+              background: 'var(--bg-modal)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <code>{req.tool_args.command}</code>
+          </pre>
+        </div>
+      ) : (
+        req?.detail && (
+          <p class="text-xs mb-3 leading-relaxed whitespace-pre-line" style={{ color: 'var(--text-secondary)' }}>
+            {req.detail}
+          </p>
+        )
       )}
 
       {resolved ? (

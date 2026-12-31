@@ -1582,6 +1582,41 @@ export function BotPanel() {
                 </span>
               </button>
 
+              <label
+                class="om-nav-row flex items-start justify-between gap-2 px-3.5 py-2.5 border-t cursor-pointer"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <span class="flex items-start gap-2.5 min-w-0">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" class="mt-0.5 shrink-0" style={{ color: bot.allowed_tools.includes('nas_shell') ? 'var(--danger)' : 'var(--text-secondary)' }}>
+                    <polyline points="4 17 10 11 4 5" />
+                    <line x1="12" y1="19" x2="20" y2="19" />
+                  </svg>
+                  <span class="min-w-0">
+                    <span class="block font-medium">Shell 命令执行</span>
+                    <span class="block text-[10px] mt-0.5 leading-snug" style={{ color: 'var(--text-muted)' }}>
+                      默认关闭；只读排查自动放行，变更命令必弹审批卡
+                    </span>
+                  </span>
+                </span>
+                <span class="flex items-center gap-2 shrink-0 mt-0.5">
+                  <span
+                    class="text-[11px]"
+                    style={{
+                      color: bot.allowed_tools.includes('nas_shell')
+                        ? 'var(--danger)'
+                        : 'var(--text-muted)',
+                    }}
+                  >
+                    {bot.allowed_tools.includes('nas_shell') ? '已开启' : '已关闭'}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={bot.allowed_tools.includes('nas_shell')}
+                    onChange={() => onToggleBotTool('nas_shell')}
+                  />
+                </span>
+              </label>
+
               <div
                 class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-t"
                 style={{ borderColor: 'var(--border-subtle)' }}
@@ -1906,7 +1941,7 @@ export function BotPanel() {
                           class="text-[10px] shrink-0"
                           style={{
                             color:
-                              t.risk === 'physical_delete'
+                              t.risk === 'physical_delete' || t.risk === 'privileged_exec'
                                 ? 'var(--danger)'
                                 : t.risk === 'reversible_write'
                                   ? 'var(--warn)'
@@ -1915,9 +1950,11 @@ export function BotPanel() {
                         >
                           {t.risk === 'physical_delete'
                             ? '必审'
-                            : t.risk === 'reversible_write'
-                              ? '可逆'
-                              : '只读'}
+                            : t.risk === 'privileged_exec'
+                              ? '特权·必审'
+                              : t.risk === 'reversible_write'
+                                ? '可逆'
+                                : '只读'}
                         </span>
                       </div>
                       <div class="text-[11px] mt-0.5 leading-snug" style={{ color: 'var(--text-muted)' }}>

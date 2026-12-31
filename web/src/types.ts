@@ -214,7 +214,7 @@ export interface SystemPressure {
 export interface ToolSpec {
   name: string;
   description: string;
-  risk: 'read_only' | 'reversible_write' | 'physical_delete';
+  risk: 'read_only' | 'reversible_write' | 'physical_delete' | 'privileged_exec';
   parameters: any;
 }
 

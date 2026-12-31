@@ -50,6 +50,9 @@ pub fn build_prompt_split(
     // 2. Roster segment
     let has_coordinate = tools.iter().any(|t| t.name == "coordinate_bots");
     let has_routines = tools.iter().any(|t| t.name == "manage_routines");
+    let has_nas_shell = tools
+        .iter()
+        .any(|t| t.name == crate::tools::nas_shell::NAS_SHELL_TOOL_NAME);
     let mut roster_text = String::from("<system-reminder>\n[家庭团队花名册]\n");
     for member in roster.iter().filter(|b| !b.hidden) {
         let mark = if member.id == bot.id { "（当前角色）" } else { "" };
@@ -68,19 +71,27 @@ pub fn build_prompt_split(
             "\n[定时任务规范] 当主人要求定时巡检、周期汇报、提醒、或在指定时间执行某项工作时，直接调用 `manage_routines` 创建或管理定时任务（变更立即生效并支持一键撤销）。若需推算相对时间（如「10 分钟后」「明天早上 9 点」），可先调用 `manage_routines(action=\"list\")` 获取 NAS 本地当前时间与时区；创建/修改后，在回复中清楚说明任务名称、触发规则、时区与接下来的执行时间。\n",
         );
     }
+    if has_nas_shell {
+        roster_text.push_str(
+            "\n[NAS Shell 执行规范] 你已获单独授权使用 `nas_shell` 在 QNAP NAS 本机执行命令（QTS 4.3.6 BusyBox `/bin/sh` 环境）。\n\
+            - 优先使用简洁、兼容 BusyBox 的只读诊断命令（如 `df -h`、`free`、`ps`、`cat /proc/mdstat`、`getcfg`、`hal_app`、`smartctl -n standby`、`du`、`tail`），安全只读命令将自动执行；\n\
+            - 任何写操作、服务启停或复杂 Shell 命令在调用时均会由宿主自动弹出审批卡由主人确认，调用时请务必在 `reason` 字段写明操作目的，无需提前用 `ask_user` 重复询问；\n\
+            - 严禁尝试访问 Agent 数据目录/`vault.bin`/数据库、修改 `/etc/config/*` 或向 `/tmp` 写文件（临时文件请使用 `$TMPDIR`）。\n",
+        );
+    }
     match approval_mode {
         ApprovalMode::Full => {
             roster_text.push_str(
                 "\n[当前会话访问权限：完全访问（Full Access）]\n\
                 - 主人已放开当前会话的自主执行权限。**禁止**在执行搜索、投递下载、文件整理、跨 Bot 委派、配置调整等常规或可逆写操作前停下来向主人索要「是否确认/是否继续」的二次确认，也不得调用 `ask_user` 弹确认卡；即使角色人设（SOUL）或前文对话曾提及写操作需逐次确认，也以本运行时权限策略为准。\n\
                 - 请自行评估上下文并决定最合理的完整步骤，连续调用工具（含通过 `coordinate_bots` 协同其他专职 Bot）直接执行直至达成目标；若存在多个可选方案或默认参数，直接选择最合理、最符合常识与偏好的方案执行，并在最终回复中简明说明所做选择与结果。\n\
-                - 不可逆的物理删除操作（`PhysicalDelete`）由宿主系统在调用时自动弹出安全审批卡，无需你提前口头确认。\n",
+                - 不可逆的物理删除操作（`PhysicalDelete`）与非只读特权命令（`PrivilegedExec`，如写/变更类 `nas_shell`）由宿主系统在调用时自动弹出安全审批卡，无需你提前口头确认。\n",
             );
         }
         ApprovalMode::Ask => {
             roster_text.push_str(
                 "\n[当前会话访问权限：逐次审批（Ask）]\n\
-                - 可逆写操作与物理删除工具在调用时会由宿主系统自动弹出审批卡，无需在调用前再用 `ask_user` 对同一工具操作做重复确认；仅当缺少关键信息或存在多个待定方案需主人决策时再调用 `ask_user`。\n",
+                - 可逆写操作、物理删除与非只读特权命令在调用时会由宿主系统自动弹出审批卡，无需在调用前再用 `ask_user` 对同一工具操作做重复确认；仅当缺少关键信息或存在多个待定方案需主人决策时再调用 `ask_user`。\n",
             );
         }
     }

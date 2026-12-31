@@ -391,6 +391,7 @@ function detectMentionAt(text: string, caret: number): { atPos: number; query: s
 const TOOL_FRIENDLY_LABELS: Record<string, string> = {
   nas_health: 'NAS 健康巡检',
   qpkg_inspect: 'QPKG 插件巡检',
+  nas_shell: '执行 NAS Shell 命令',
   fs_list_search: '检索文件目录',
   fs_read_preview: '读取文件预览',
   fs_organize_move: '整理移动文件',

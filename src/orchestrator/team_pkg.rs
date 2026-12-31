@@ -650,19 +650,37 @@ pub fn preview_team_import(
 
         let mut kept_tools = Vec::new();
         let mut dropped_tools = Vec::new();
+        let mut stripped_shell = false;
         for t in &b.allowed_tools {
-            if known_tools.contains(t.as_str()) {
+            if t == crate::tools::nas_shell::NAS_SHELL_TOOL_NAME {
+                stripped_shell = true;
+                dropped_tools.push(t.clone());
+            } else if known_tools.contains(t.as_str()) {
                 kept_tools.push(t.clone());
             } else {
                 dropped_tools.push(t.clone());
             }
         }
-        if !dropped_tools.is_empty() {
+        if stripped_shell {
+            warnings.push(format!(
+                "出于安全策略，角色「{}」中的 `nas_shell` 权限不会随团队包自动授予；导入后如需使用请在机器人设置中单独手动开启。",
+                display_name
+            ));
+        }
+        let unknown_dropped: Vec<&String> = dropped_tools
+            .iter()
+            .filter(|t| t.as_str() != crate::tools::nas_shell::NAS_SHELL_TOOL_NAME)
+            .collect();
+        if !unknown_dropped.is_empty() {
             warnings.push(format!(
                 "角色「{}」包含 {} 个当前环境未注册的工具（{}），导入时将自动忽略。",
                 display_name,
-                dropped_tools.len(),
-                dropped_tools.join(", ")
+                unknown_dropped.len(),
+                unknown_dropped
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
 
@@ -783,7 +801,10 @@ pub fn apply_team_import(
         let safe_tools: Vec<String> = b
             .allowed_tools
             .iter()
-            .filter(|t| known_tools.contains(t.as_str()))
+            .filter(|t| {
+                t.as_str() != crate::tools::nas_shell::NAS_SHELL_TOOL_NAME
+                    && known_tools.contains(t.as_str())
+            })
             .cloned()
             .collect();
 

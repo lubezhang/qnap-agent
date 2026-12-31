@@ -325,6 +325,9 @@ pub enum ToolRisk {
     ReadOnly,
     ReversibleWrite,
     PhysicalDelete,
+    /// Privileged host operations (e.g. non-read-only NAS shell commands) that ALWAYS
+    /// require explicit owner approval regardless of `Full` / `Ask` mode.
+    PrivilegedExec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

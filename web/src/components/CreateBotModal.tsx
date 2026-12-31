@@ -19,6 +19,7 @@ const DEFAULT_TOOLS = ['memory_update', 'session_search', 'ask_user', 'list_bots
 
 function riskBadge(risk: string): { label: string; color: string } {
   if (risk === 'physical_delete') return { label: '物理删除·必审', color: 'var(--danger)' };
+  if (risk === 'privileged_exec') return { label: '特权Shell·变更必审', color: 'var(--danger)' };
   if (risk === 'reversible_write') return { label: '可逆写', color: 'var(--warn)' };
   return { label: '只读', color: 'var(--text-muted)' };
 }

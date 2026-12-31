@@ -1,6 +1,7 @@
 pub mod builtin;
 pub mod fs_steward;
 pub mod media_hub;
+pub mod nas_shell;
 pub mod nas_sys;
 pub mod pt_sites;
 pub mod transmission;
@@ -124,6 +125,12 @@ pub trait Tool: Send + Sync {
     fn effective_risk(&self, _args: &Value) -> ToolRisk {
         self.spec().risk
     }
+    /// Optional non-bypassable preflight validation executed BEFORE ApprovalBroker prompts.
+    /// Hard-blocked requests (e.g. forbidden paths or destructive shell patterns) fail immediately
+    /// without opening a misleading approval card.
+    fn preflight_check(&self, _ctx: &ToolContext, _args: &Value) -> Result<()> {
+        Ok(())
+    }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput>;
 }
 
@@ -144,6 +151,7 @@ impl ToolRegistry {
             Arc::new(builtin::ManageRoutinesTool),
             Arc::new(nas_sys::NasHealthTool),
             Arc::new(nas_sys::QpkgInspectTool),
+            Arc::new(nas_shell::NasShellTool),
             Arc::new(fs_steward::FsListSearchTool),
             Arc::new(fs_steward::FsReadPreviewTool),
             Arc::new(fs_steward::FsOrganizeMoveTool),
