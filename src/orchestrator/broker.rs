@@ -6,10 +6,10 @@
 
 use crate::contracts::{MessageRecord, MessageRole, PendingRequest, RequestKind, RequestResponseInput};
 use crate::orchestrator::bus::EventBus;
-use crate::storage::{Storage, messages_repo};
+use crate::storage::{Storage, core_repo, messages_repo};
 use anyhow::{Result, bail};
 use chrono::{Duration, Utc};
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -33,6 +33,9 @@ struct PendingSlot {
 
 pub struct ApprovalBroker {
     pending: DashMap<String, Arc<PendingSlot>>,
+    /// Session-scoped approval grants keyed by `(thread_id, bot_id, tool_name)`.
+    /// Never populated for `PhysicalDelete` tools; cleared on context reset / thread delete / restart.
+    session_grants: DashSet<(String, String, String)>,
     storage: Arc<Storage>,
     bus: Arc<EventBus>,
     timeout: std::time::Duration,
@@ -54,10 +57,31 @@ impl ApprovalBroker {
     ) -> Arc<Self> {
         Arc::new(Self {
             pending: DashMap::new(),
+            session_grants: DashSet::new(),
             storage,
             bus,
             timeout,
         })
+    }
+
+    pub fn has_session_grant(&self, thread_id: &str, bot_id: &str, tool_name: &str) -> bool {
+        self.session_grants.contains(&(
+            thread_id.to_string(),
+            bot_id.to_string(),
+            tool_name.to_string(),
+        ))
+    }
+
+    pub fn grant_session(&self, thread_id: &str, bot_id: &str, tool_name: &str) {
+        self.session_grants.insert((
+            thread_id.to_string(),
+            bot_id.to_string(),
+            tool_name.to_string(),
+        ));
+    }
+
+    pub fn clear_session_grants(&self, thread_id: &str) {
+        self.session_grants.retain(|k| k.0 != thread_id);
     }
 
     pub fn list_pending(&self) -> Vec<PendingRequest> {
@@ -165,18 +189,55 @@ impl ApprovalBroker {
         };
 
         let dec = input.decision.trim().to_ascii_lowercase();
+        let allow_session_offered = slot
+            .request
+            .options
+            .iter()
+            .any(|o| o.id == "allow_session");
+        let granted_session = slot.request.kind == RequestKind::Approval
+            && dec == "allow_session"
+            && allow_session_offered;
         let approved = match slot.request.kind {
-            RequestKind::Approval => dec == "allow" || dec == "approve",
-            RequestKind::Question => dec == "answer" || dec == "submit" || !input.selected.is_empty() || input.free_text.is_some(),
+            RequestKind::Approval => {
+                dec == "allow" || dec == "approve" || dec == "allow_session"
+            }
+            RequestKind::Question => {
+                dec == "answer"
+                    || dec == "submit"
+                    || !input.selected.is_empty()
+                    || input.free_text.is_some()
+            }
+        };
+
+        if granted_session
+            && let Some(ref tool_name) = slot.request.tool_name
+        {
+            self.grant_session(&slot.request.thread_id, &slot.request.bot_id, tool_name);
+            let _ = self.storage.with_core_write(|c| {
+                core_repo::append_audit(
+                    c,
+                    &slot.request.bot_id,
+                    "approval.session_grant",
+                    &slot.request.thread_id,
+                    "ok",
+                    &format!("tool={tool_name}"),
+                )?;
+                Ok(())
+            });
+        }
+
+        let normalized_decision = if dec == "allow_session" && !granted_session {
+            // Never record `allow_session` when the request did not permit session-level grants (e.g. PhysicalDelete).
+            "allow".into()
+        } else if dec.is_empty() {
+            if approved { "allow".into() } else { "deny".into() }
+        } else {
+            dec
         };
 
         let outcome = RequestOutcome {
             approved,
-            decision: if dec.is_empty() {
-                if approved { "allow".into() } else { "deny".into() }
-            } else {
-                dec
-            },
+            decision: normalized_decision,
             selected: input.selected,
             free_text: input.free_text,
             timed_out: false,

@@ -567,3 +567,223 @@ async fn nas_shell_hard_blocked_command_fails_before_approval() {
     let out = last_out.lock().unwrap().clone().unwrap_or_default();
     assert!(out.contains("Safety Floor 硬拦截"), "got: {out}");
 }
+
+#[tokio::test]
+async fn nas_shell_allow_session_skips_repeat_prompts_and_resets_on_context_clear() {
+    let td = test_tempdir();
+    let data_dir = td.path().join("data");
+    let work_dir = td.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let dir1 = work_dir.join("session_sub_1");
+    let dir2 = work_dir.join("session_sub_2");
+    let dir3 = work_dir.join("session_sub_3");
+
+    let cfg = AppConfig::new(data_dir, "127.0.0.1".into(), 0).unwrap();
+    let last_out = Arc::new(Mutex::new(None));
+    let next_cmd = Arc::new(Mutex::new(format!("mkdir -p '{}'", dir1.display())));
+
+    struct DynamicShellLlm {
+        next_cmd: Arc<Mutex<String>>,
+        cwd: String,
+        last_out: Arc<Mutex<Option<String>>>,
+    }
+    #[async_trait]
+    impl LlmGateway for DynamicShellLlm {
+        async fn stream_chat(&self, req: LlmRequest, tx: mpsc::Sender<LlmStreamDelta>) -> Result<()> {
+            if let Some(tool_msg) = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| matches!(m.role, LlmRole::Tool))
+                && !req
+                    .messages
+                    .iter()
+                    .rev()
+                    .take_while(|m| !matches!(m.role, LlmRole::User))
+                    .all(|m| !matches!(m.role, LlmRole::Tool))
+            {
+                *self.last_out.lock().unwrap() = Some(tool_msg.content.clone());
+                let _ = tx.send(LlmStreamDelta::Text("done".into())).await;
+                let _ = tx
+                    .send(LlmStreamDelta::Done {
+                        finish_reason: "stop".into(),
+                    })
+                    .await;
+                return Ok(());
+            }
+            let cmd = self.next_cmd.lock().unwrap().clone();
+            let _ = tx
+                .send(LlmStreamDelta::ToolCall(LlmToolCall {
+                    id: format!("call-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+                    name: NAS_SHELL_TOOL_NAME.into(),
+                    arguments: json!({
+                        "command": cmd,
+                        "cwd": self.cwd,
+                        "reason": "会话免审批测试"
+                    }),
+                }))
+                .await;
+            let _ = tx
+                .send(LlmStreamDelta::Done {
+                    finish_reason: "tool_calls".into(),
+                })
+                .await;
+            Ok(())
+        }
+        async fn probe(&self, _provider: &ProviderRecord, _api_key: Option<&str>) -> ProbeResult {
+            ProbeResult {
+                ok: true,
+                latency_ms: 1,
+                message: "ok".into(),
+                models: vec![],
+            }
+        }
+    }
+
+    let llm: Arc<dyn LlmGateway> = Arc::new(DynamicShellLlm {
+        next_cmd: Arc::clone(&next_cmd),
+        cwd: work_dir.display().to_string(),
+        last_out: Arc::clone(&last_out),
+    });
+    let handles = compose_app(cfg, Some(llm)).unwrap();
+    let state = handles.state.clone();
+    seed_mock_provider(&state);
+
+    let valid_tools = ToolRegistry::known_tool_names();
+    let ops = create_bot_flow(
+        &state.storage,
+        &state.memory,
+        &state.undo,
+        &state.bus,
+        &valid_tools,
+        CreateBotActor::Owner,
+        CreateBotParams {
+            name: "运维专员".into(),
+            emoji: Some("🛠️".into()),
+            color: None,
+            role_summary: None,
+            group_name: None,
+            soul_md: None,
+            provider_id: Some("prov-mock".into()),
+            model: None,
+            approval_mode: Some(ApprovalMode::Full),
+            allowed_tools: vec![NAS_SHELL_TOOL_NAME.into()],
+            allowed_roots: vec![],
+            memory_grants: vec![],
+            pinned: false,
+            join_room_ids: vec![],
+            onboarding: false,
+        },
+    )
+    .unwrap();
+
+    // 1. First mutating command opens approval card WITH `allow_session` option
+    state
+        .runtime
+        .submit_turn(&ops.main_thread.id, "建目录1", None, vec![])
+        .await
+        .unwrap();
+    let req1 = {
+        let mut found = None;
+        for _ in 0..80 {
+            if let Some(p) = state
+                .broker
+                .list_pending()
+                .into_iter()
+                .find(|p| p.thread_id == ops.main_thread.id)
+            {
+                found = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        found.expect("first mutating command must open approval card")
+    };
+    assert!(
+        req1.options.iter().any(|o| o.id == "allow_session"),
+        "nas_shell approval card must offer allow_session option"
+    );
+    state
+        .broker
+        .respond(
+            &req1.req_id,
+            RequestResponseInput {
+                decision: "allow_session".into(),
+                selected: vec![],
+                free_text: None,
+            },
+        )
+        .unwrap();
+    wait_for_assistant_count(&state, &ops.main_thread.id, 1).await;
+    assert!(dir1.exists());
+    assert!(state.broker.has_session_grant(
+        &ops.main_thread.id,
+        &ops.bot.id,
+        NAS_SHELL_TOOL_NAME
+    ));
+
+    // 2. Second mutating command in the same session runs WITHOUT prompting
+    *next_cmd.lock().unwrap() = format!("mkdir -p '{}'", dir2.display());
+    state
+        .runtime
+        .submit_turn(&ops.main_thread.id, "建目录2", None, vec![])
+        .await
+        .unwrap();
+    wait_for_assistant_count(&state, &ops.main_thread.id, 2).await;
+    assert!(state.broker.list_pending().is_empty());
+    assert!(dir2.exists());
+
+    // 3. Hard-blocked command is STILL blocked even with session grant
+    *next_cmd.lock().unwrap() = "cat vault.bin".into();
+    state
+        .runtime
+        .submit_turn(&ops.main_thread.id, "读凭据", None, vec![])
+        .await
+        .unwrap();
+    wait_for_assistant_count(&state, &ops.main_thread.id, 3).await;
+    let blocked_out = last_out.lock().unwrap().clone().unwrap_or_default();
+    assert!(blocked_out.contains("Safety Floor 硬拦截"), "got: {blocked_out}");
+
+    // 4. Resetting thread context clears the session grant -> next mutating command prompts again
+    state.runtime.reset_thread_context(&ops.main_thread.id).unwrap();
+    assert!(!state.broker.has_session_grant(
+        &ops.main_thread.id,
+        &ops.bot.id,
+        NAS_SHELL_TOOL_NAME
+    ));
+    *next_cmd.lock().unwrap() = format!("mkdir -p '{}'", dir3.display());
+    state
+        .runtime
+        .submit_turn(&ops.main_thread.id, "建目录3", None, vec![])
+        .await
+        .unwrap();
+    let req3 = {
+        let mut found = None;
+        for _ in 0..80 {
+            if let Some(p) = state
+                .broker
+                .list_pending()
+                .into_iter()
+                .find(|p| p.thread_id == ops.main_thread.id)
+            {
+                found = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        found.expect("after context reset, mutating command must require approval again")
+    };
+    state
+        .broker
+        .respond(
+            &req3.req_id,
+            RequestResponseInput {
+                decision: "allow".into(),
+                selected: vec![],
+                free_text: None,
+            },
+        )
+        .unwrap();
+    wait_for_assistant_count(&state, &ops.main_thread.id, 4).await;
+    assert!(dir3.exists());
+}

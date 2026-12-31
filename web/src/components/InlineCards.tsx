@@ -207,21 +207,36 @@ export function ApprovalOrQuestionCard({ msg }: { msg: MessageRecord }) {
           )}
         </div>
       ) : isApproval ? (
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={busy}
             onClick={() => submitDecision('allow')}
-            class="px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+            class="px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50"
             style={{ background: 'var(--danger)', color: '#fff' }}
           >
             允许一次
           </button>
+          {Array.isArray(req?.options) && req.options.some((o) => o.id === 'allow_session') && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => submitDecision('allow_session')}
+              class="px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer disabled:opacity-50"
+              style={{
+                background: 'var(--bg-modal)',
+                borderColor: 'var(--danger)',
+                color: 'var(--danger)',
+              }}
+            >
+              当前会话允许
+            </button>
+          )}
           <button
             type="button"
             disabled={busy}
             onClick={() => submitDecision('deny')}
-            class="px-3 py-1.5 rounded-lg text-xs border cursor-pointer"
+            class="px-3 py-1.5 rounded-lg text-xs border cursor-pointer disabled:opacity-50"
             style={{
               background: 'var(--bg-modal)',
               borderColor: 'var(--border-strong)',
@@ -287,12 +302,15 @@ function formatResolvedDecision(decision?: string, approved?: boolean): string {
   switch (decision) {
     case 'allow':
       return '已允许执行';
+    case 'allow_session':
+      return '已允许（当前会话免审批）';
     case 'deny':
       return '已拒绝';
     case 'answer':
       return '已提交确认';
     case 'timeout':
-      return '已超时自动取消';
+    case 'timeout_denied':
+      return '已超时自动拒绝';
     default:
       return approved ? '已确认' : '已取消';
   }

@@ -634,17 +634,37 @@ fn parse_readonly_segments(input: &str) -> std::result::Result<Vec<Vec<String>>,
                 return Err("包含输入/Here-Doc 重定向，需主人审批确认".into());
             }
             '>' => {
-                // Allow harmless `2>&1` stderr-to-stdout merge only
+                // Allow harmless `2>&1` stderr-to-stdout merge or `2>/dev/null` stderr discard only
                 let is_stderr_merge = cur_tok == "2"
                     && i + 2 < n
                     && chars[i + 1] == '&'
                     && chars[i + 2] == '1'
-                    && (i + 3 == n || chars[i + 3].is_ascii_whitespace() || matches!(chars[i + 3], '|' | ';' | '&'));
+                    && (i + 3 == n
+                        || chars[i + 3].is_ascii_whitespace()
+                        || matches!(chars[i + 3], '|' | ';' | '&'));
                 if is_stderr_merge {
                     cur_tok.clear();
                     has_token = false;
                     i += 3;
                     continue;
+                }
+                if cur_tok == "2" {
+                    let mut j = i + 1;
+                    while j < n && matches!(chars[j], ' ' | '\t') {
+                        j += 1;
+                    }
+                    let dev_null: &[char] = &['/', 'd', 'e', 'v', '/', 'n', 'u', 'l', 'l'];
+                    if j + dev_null.len() <= n
+                        && chars[j..j + dev_null.len()] == *dev_null
+                        && (j + dev_null.len() == n
+                            || chars[j + dev_null.len()].is_ascii_whitespace()
+                            || matches!(chars[j + dev_null.len()], '|' | ';' | '&'))
+                    {
+                        cur_tok.clear();
+                        has_token = false;
+                        i = j + dev_null.len();
+                        continue;
+                    }
                 }
                 return Err("包含输出重定向 (`>` / `>>`)，需主人审批确认".into());
             }
@@ -971,6 +991,31 @@ fn validate_readonly_segment(tokens: &[String]) -> std::result::Result<(), Strin
                 Ok(())
             } else {
                 Err("`unzip` 解压操作需主人审批确认".into())
+            }
+        }
+        "command" => {
+            // POSIX `command -v <name>` / `command -V <name>` are pure read-only lookups
+            if args
+                .first()
+                .is_some_and(|a| matches!(a.as_str(), "-v" | "-V"))
+            {
+                Ok(())
+            } else {
+                Err("`command` 非只读 `-v/-V` 查询，需主人审批确认".into())
+            }
+        }
+        "nginx" => {
+            // Allow read-only version / compile flags / config syntax test (`-v`, `-V`, `-t`, `-T`)
+            let has_ro = args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-v" | "-V" | "-t" | "-T"));
+            let has_mut = args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-s" | "-g"));
+            if has_ro && !has_mut {
+                Ok(())
+            } else {
+                Err("`nginx` 非只读版本/配置检查，需主人审批确认".into())
             }
         }
         _ => Err(format!("命令 `{bin}` 不在只读白名单中，需主人审批确认")),
@@ -1304,6 +1349,16 @@ mod tests {
             classify_command("LC_ALL=C df -h /share"),
             CommandTier::ReadOnly
         );
+        assert_eq!(
+            classify_command(
+                "ps | grep '[n]ginx'; command -v nginx; ls -ld /etc/nginx /etc/config/nginx /usr/local/nginx/conf 2>/dev/null"
+            ),
+            CommandTier::ReadOnly
+        );
+        assert_eq!(
+            classify_command("/opt/sbin/nginx -V 2>&1; ls -l /opt/etc/nginx 2>/dev/null"),
+            CommandTier::ReadOnly
+        );
     }
 
     #[test]
@@ -1326,6 +1381,8 @@ mod tests {
             "LD_PRELOAD=/evil.so ls",
             "sleep 1 &",
             "echo a\necho b",
+            "nginx -s reload",
+            "command rm -rf /share/tmp_x",
         ];
         for cmd in must_approve {
             assert!(

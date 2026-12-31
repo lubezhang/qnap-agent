@@ -1480,6 +1480,7 @@ pub async fn delete_thread(
     {
         Ok(deleted) => {
             if deleted {
+                state.broker.clear_session_grants(&thread_id);
                 let _ = state
                     .storage
                     .with_messages_write(|c| messages_repo::delete_thread_messages(c, &thread_id));

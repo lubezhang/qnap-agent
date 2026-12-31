@@ -715,13 +715,20 @@ impl RuntimeEngine {
         }
 
         // Step 3: ApprovalBroker gate
-        // - PhysicalDelete and PrivilegedExec ALWAYS prompt regardless of Full / Ask mode
-        // - Ask mode prompts for ReversibleWrite as well
-        let needs_approval = matches!(
-            effective_risk,
-            ToolRisk::PhysicalDelete | ToolRisk::PrivilegedExec
-        ) || (approval_mode == ApprovalMode::Ask
-            && matches!(effective_risk, ToolRisk::ReversibleWrite));
+        // - PhysicalDelete ALWAYS prompts regardless of Full / Ask mode (never session-grantable)
+        // - PrivilegedExec ALWAYS prompts unless the owner granted session-scoped approval for this thread+bot+tool
+        // - Ask mode prompts for ReversibleWrite as well (unless session-granted)
+        let can_allow_session = !matches!(effective_risk, ToolRisk::PhysicalDelete);
+        let session_granted = can_allow_session
+            && self
+                .broker
+                .has_session_grant(&ctx.thread_id, &ctx.bot.id, &spec.name);
+        let needs_approval = !session_granted
+            && (matches!(
+                effective_risk,
+                ToolRisk::PhysicalDelete | ToolRisk::PrivilegedExec
+            ) || (approval_mode == ApprovalMode::Ask
+                && matches!(effective_risk, ToolRisk::ReversibleWrite)));
 
         if needs_approval {
             let title = if spec.name == crate::tools::nas_shell::NAS_SHELL_TOOL_NAME {
@@ -754,6 +761,23 @@ impl RuntimeEngine {
             } else {
                 Some(call.arguments.clone())
             };
+            let mut options = vec![QuestionOption {
+                id: "allow".into(),
+                label: "允许一次".into(),
+                description: None,
+            }];
+            if can_allow_session {
+                options.push(QuestionOption {
+                    id: "allow_session".into(),
+                    label: "当前会话允许".into(),
+                    description: None,
+                });
+            }
+            options.push(QuestionOption {
+                id: "deny".into(),
+                label: "拒绝".into(),
+                description: None,
+            });
             let req = PendingRequest {
                 req_id: Uuid::now_v7().to_string(),
                 thread_id: ctx.thread_id.clone(),
@@ -764,18 +788,7 @@ impl RuntimeEngine {
                 detail,
                 tool_name: Some(spec.name.clone()),
                 tool_args: safe_tool_args,
-                options: vec![
-                    QuestionOption {
-                        id: "allow".into(),
-                        label: "允许一次".into(),
-                        description: None,
-                    },
-                    QuestionOption {
-                        id: "deny".into(),
-                        label: "拒绝".into(),
-                        description: None,
-                    },
-                ],
+                options,
                 multi_select: false,
                 created_at: Utc::now(),
                 expires_at: Utc::now(),
@@ -2696,6 +2709,8 @@ impl RuntimeEngine {
         };
 
         let now = Utc::now();
+        // Resetting context also revokes any temporary session-scoped approval grants for this thread.
+        self.broker.clear_session_grants(&thread.id);
         let boundary_msg = MessageRecord {
             id: Uuid::now_v7().to_string(),
             thread_id: thread.id.clone(),
