@@ -1,6 +1,6 @@
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api } from '../api/client';
 import {
   activeBot,
@@ -205,9 +205,24 @@ codeRenderer.code = ({ text, lang }: { text: string; lang?: string }) => {
 
 marked.setOptions({ breaks: true, gfm: true, renderer: codeRenderer });
 
-function renderMarkdown(md: string): string {
-  const html = marked.parse(md || '', { async: false }) as string;
-  return DOMPurify.sanitize(html, {
+// Bounded LRU cache for sanitized Markdown HTML so typing, 1s progress timers, and 20Hz streaming
+// deltas never re-run `marked.parse` + `DOMPurify.sanitize` over unchanged history messages.
+const MARKDOWN_LRU_MAX = 400;
+const markdownHtmlCache = new Map<string, string>();
+
+function renderMarkdown(md: string, useCache = true): string {
+  const src = md || '';
+  if (!src) return '';
+  if (useCache) {
+    const cached = markdownHtmlCache.get(src);
+    if (cached !== undefined) {
+      markdownHtmlCache.delete(src);
+      markdownHtmlCache.set(src, cached);
+      return cached;
+    }
+  }
+  const html = marked.parse(src, { async: false }) as string;
+  const clean = DOMPurify.sanitize(html, {
     ADD_TAGS: ['button', 'svg', 'path', 'rect'],
     ADD_ATTR: [
       'data-code-action',
@@ -232,6 +247,14 @@ function renderMarkdown(md: string): string {
       'ry',
     ],
   });
+  if (useCache && src.length <= 200_000) {
+    if (markdownHtmlCache.size >= MARKDOWN_LRU_MAX) {
+      const oldestKey = markdownHtmlCache.keys().next().value;
+      if (oldestKey !== undefined) markdownHtmlCache.delete(oldestKey);
+    }
+    markdownHtmlCache.set(src, clean);
+  }
+  return clean;
 }
 
 function extractReasoningHeadline(reasoning: string): string | null {
@@ -395,11 +418,23 @@ export function ChatStream() {
   const bot = activeBot.value;
   const tid = activeThreadId.value;
   const messages = tid ? messagesByThread.value[tid] || [] : [];
-  const visibleMessages = messages.filter(
-    (m) =>
-      (m.role !== 'activity' && m.role !== 'undo') ||
-      (m.role === 'activity' && Boolean(m.metadata?.context_boundary)),
+  const visibleMessages = useMemo(
+    () =>
+      messages.filter(
+        (m) =>
+          (m.role !== 'activity' && m.role !== 'undo') ||
+          (m.role === 'activity' && Boolean(m.metadata?.context_boundary)),
+      ),
+    [messages],
   );
+  const allBotsList = bots.value;
+  const botById = useMemo(() => {
+    const map = new Map<string, (typeof allBotsList)[number]>();
+    for (const b of allBotsList) {
+      map.set(b.id, b);
+    }
+    return map;
+  }, [allBotsList]);
   const isRunning = tid ? Boolean(runningThreads.value[tid]) : false;
   const msgPagination = tid ? messagePaginationByThread.value[tid] || null : null;
   const ctxStats = tid ? contextByThread.value[tid] || null : null;
@@ -543,7 +578,8 @@ export function ChatStream() {
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     stickToBottomRef.current = distanceFromBottom < 140;
-    setShowScrollToBottom(distanceFromBottom > 420);
+    const shouldShow = distanceFromBottom > 420;
+    setShowScrollToBottom((prev) => (prev === shouldShow ? prev : shouldShow));
     if (
       el.scrollTop < 120 &&
       tid &&
@@ -890,21 +926,24 @@ export function ChatStream() {
     : [];
 
   // All valid @mention targets with their signature colors for inline composer highlighting
-  const mentionHighlightTargets: MentionHighlightTarget[] = (() => {
+  const allRoomsList = rooms.value;
+  const allGroupsList = groups.value;
+  const mentionHighlightTargets: MentionHighlightTarget[] = useMemo(() => {
     const list: MentionHighlightTarget[] = [
       { name: 'everyone', color: '#14B89A', kind: 'group' },
       { name: 'all', color: '#14B89A', kind: 'group' },
       { name: '所有人', color: '#14B89A', kind: 'group' },
       { name: '全员', color: '#14B89A', kind: 'group' },
     ];
-    for (const b of visibleBots) {
+    for (const b of allBotsList) {
+      if (b.hidden) continue;
       list.push({
         name: b.name,
         color: b.id === 'xiaozhi' ? '#14B89A' : b.color || '#14B89A',
         kind: 'bot',
       });
     }
-    for (const r of rooms.value) {
+    for (const r of allRoomsList) {
       if (r.id === 'family-hub') continue;
       list.push({
         name: r.name,
@@ -912,7 +951,7 @@ export function ChatStream() {
         kind: 'group',
       });
     }
-    for (const g of groups.value) {
+    for (const g of allGroupsList) {
       list.push({
         name: g.name,
         color: g.color || '#38BDF8',
@@ -920,7 +959,7 @@ export function ChatStream() {
       });
     }
     return list;
-  })();
+  }, [allBotsList, allRoomsList, allGroupsList]);
 
   // Build OpenMausBot-style Bots + Groups mention candidates
   const mentionTrigger = detectMentionAt(input, caretPos);
@@ -1713,6 +1752,283 @@ export function ChatStream() {
     }
   }
 
+  const isRoomThread = Boolean(room);
+  const activeBotId = bot?.id || null;
+  const threadContextResetAt = thread?.context_reset_at || null;
+
+  // Memoize the entire rendered history message list so composer typing, 1s progress timers,
+  // 20Hz streaming deltas, and menu toggles never re-diff or re-render persisted history messages.
+  const renderedHistoryNodes = useMemo(
+    () =>
+      visibleMessages.map((m, idx) => {
+        const prev = idx > 0 ? visibleMessages[idx - 1] : null;
+        const showDivider = shouldShowDivider(prev?.created_at || null, m.created_at);
+
+        const dividerNode = showDivider ? (
+          <div
+            class="text-center text-[11px] py-2 select-none"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {formatDateDivider(m.created_at)}
+          </div>
+        ) : null;
+
+        if (m.role === 'activity' && m.metadata?.context_boundary) {
+          const isLatestReset =
+            Boolean(threadContextResetAt) &&
+            String(m.metadata?.reset_at || '') === String(threadContextResetAt || '');
+          return (
+            <div key={m.id}>
+              {dividerNode}
+              <div class="my-3 flex items-center gap-3 select-none">
+                <div class="flex-1 h-px" style={{ background: 'var(--border-strong)' }} />
+                <div
+                  class="inline-flex items-center gap-2 px-3 py-1 rounded-full border text-[11px]"
+                  style={{
+                    background: 'var(--bg-card)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <span>✨ 新起上下文 · 以上消息不再发给模型</span>
+                  {isLatestReset && tid && !isRunning && (
+                    <button
+                      type="button"
+                      disabled={contextBusy}
+                      onClick={async () => {
+                        if (contextBusy) return;
+                        setContextBusy(true);
+                        try {
+                          await restoreActiveThreadContext(tid);
+                        } catch (err: any) {
+                          showToast(err?.message || '恢复上下文失败', 'error');
+                        } finally {
+                          setContextBusy(false);
+                        }
+                      }}
+                      class="underline cursor-pointer disabled:opacity-50"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      恢复以上上下文
+                    </button>
+                  )}
+                </div>
+                <div class="flex-1 h-px" style={{ background: 'var(--border-strong)' }} />
+              </div>
+            </div>
+          );
+        }
+        if (m.role === 'approval' || m.role === 'question') {
+          return (
+            <div key={m.id}>
+              {dividerNode}
+              <ApprovalOrQuestionCard msg={m} />
+            </div>
+          );
+        }
+        if (m.role === 'system') {
+          return (
+            <div key={m.id}>
+              {dividerNode}
+              <div
+                class="text-xs px-3.5 py-2 rounded-xl border mx-auto max-w-xl text-center"
+                style={{
+                  background: 'var(--bg-card)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                {m.content}
+              </div>
+            </div>
+          );
+        }
+
+        const isUser = m.role === 'user';
+        const senderBot = m.bot_id ? botById.get(m.bot_id) || null : null;
+        const isFindMatch = activeHitId === m.id || jumpHighlightMsgId === m.id;
+
+        return (
+          <div
+            key={m.id}
+            ref={(el) => {
+              msgNodesRef.current[m.id] = el;
+            }}
+          >
+            {dividerNode}
+            <div class={`group flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+              {!isUser && senderBot && (isRoomThread || senderBot.id !== activeBotId) && (
+                <div class="flex items-center gap-1.5 mb-1 ml-1 text-[11px] font-medium">
+                  <BotAvatar
+                    emoji={senderBot.emoji}
+                    color={senderBot.color}
+                    size="xs"
+                    isChief={senderBot.id === 'xiaozhi'}
+                  />
+                  <span style={{ color: senderBot.color }}>{senderBot.name}</span>
+                </div>
+              )}
+
+              <div class={`w-full flex items-end gap-1.5 ${isUser ? 'justify-end' : 'justify-start'}`}>
+                {isUser && m.content && (
+                  <div
+                    class="opacity-0 group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-0.5 shrink-0 mb-1 transition"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(m.content);
+                        showToast('已复制消息内容');
+                      }}
+                      class="w-6 h-6 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100"
+                      title="复制"
+                      aria-label="复制消息"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                        <rect x="9" y="9" width="13" height="13" rx="2" />
+                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startEditUserMessage(m.id, m.content)}
+                      class="w-6 h-6 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100"
+                      title="编辑并重发"
+                      aria-label="编辑消息"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M12 20h9" />
+                        <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startQuoteUserMessage(m.id, m.content)}
+                      class="w-6 h-6 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100"
+                      title="引用回复"
+                      aria-label="引用消息"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M9 17H5a2 2 0 0 1-2-2v-3a5 5 0 0 1 5-5h1" />
+                        <path d="M21 17h-4a2 2 0 0 1-2-2v-3a5 5 0 0 1 5-5h1" />
+                      </svg>
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  class={`${
+                    isUser ? 'max-w-[82%] sm:max-w-[76%]' : 'max-w-[88%] sm:max-w-[82%]'
+                  } w-fit min-w-0 rounded-[18px] px-4 py-2.5 transition`}
+                  style={{
+                    background: isUser ? 'var(--bg-bubble-user)' : 'var(--bg-bubble-bot)',
+                    color: isUser ? 'var(--text-bubble-user)' : 'var(--text-primary)',
+                    outline: isFindMatch ? '2px solid var(--accent)' : 'none',
+                    outlineOffset: '2px',
+                  }}
+                >
+                  {m.reasoning && <ReasoningDisclosure reasoning={m.reasoning} />}
+
+                  {Array.isArray(m.metadata?.attachments) && m.metadata.attachments.length > 0 && (
+                    <MessageAttachments
+                      attachments={m.metadata.attachments as ChatAttachment[]}
+                      isUserBubble={isUser}
+                      hasTextBelow={Boolean(m.content)}
+                      onOpenImage={(imgs, attIdx) =>
+                        setLightboxState({
+                          mode: 'message',
+                          images: imgs.map((a) => ({
+                            id: a.id,
+                            src: a.url,
+                            filename: a.filename,
+                            size: a.size,
+                            openUrl: a.url,
+                          })),
+                          index: attIdx,
+                        })
+                      }
+                    />
+                  )}
+
+                  {m.content &&
+                    (isUser && !m.content.includes('```') && !m.content.trimStart().startsWith('> ') ? (
+                      <div class="text-[14px] leading-[1.62] whitespace-pre-wrap break-words">
+                        <MentionHighlightedText
+                          text={m.content}
+                          targets={mentionHighlightTargets}
+                          fileRefs={
+                            Array.isArray(m.metadata?.attachments)
+                              ? (m.metadata.attachments as ChatAttachment[]).map((a) => ({
+                                  filename: a.filename,
+                                  iconColor: getFileBadgeStyle(a.filename, a.mime_type).iconColor,
+                                }))
+                              : []
+                          }
+                          tokenClass="om-mention-token-bubble"
+                          fileTokenClass="om-file-ref-token-bubble"
+                          showFileIcon
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        class="md-body text-[14px]"
+                        dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
+                      />
+                    ))}
+
+                  {m.metadata?.steered && (
+                    <div class="inline-flex items-center gap-1 text-[10px] mt-1 px-1.5 py-0.5 rounded-full bg-black/15 opacity-90">
+                      <span>↪</span>
+                      <span>运行中插话纠偏</span>
+                    </div>
+                  )}
+                </div>
+
+                {!isUser && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(m.content);
+                      showToast('已复制回复内容');
+                    }}
+                    class="opacity-0 group-hover:opacity-100 w-6 h-6 rounded-full inline-flex items-center justify-center shrink-0 mb-1 cursor-pointer transition"
+                    style={{ color: 'var(--text-muted)' }}
+                    title="复制内容"
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                      <rect x="9" y="9" width="13" height="13" rx="2" />
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                    </svg>
+                  </button>
+                )}
+              </div>
+
+              <div
+                class={`text-[11px] mt-1 select-none ${isUser ? 'mr-1' : 'ml-1'}`}
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {formatTime(m.created_at)}
+              </div>
+            </div>
+          </div>
+        );
+      }),
+    [
+      visibleMessages,
+      botById,
+      activeHitId,
+      jumpHighlightMsgId,
+      threadContextResetAt,
+      tid,
+      isRunning,
+      contextBusy,
+      mentionHighlightTargets,
+      isRoomThread,
+      activeBotId,
+    ],
+  );
+
   if (!thread) {
     return (
       <main
@@ -2192,7 +2508,7 @@ export function ChatStream() {
           {visibleMessages.length > 0 &&
             msgPagination &&
             !msgPagination.hasMore &&
-            msgPagination.totalCount > 30 && (
+            msgPagination.totalCount > 20 && (
               <div
                 class="text-center text-[11px] py-1.5 select-none"
                 style={{ color: 'var(--text-muted)' }}
@@ -2228,265 +2544,13 @@ export function ChatStream() {
             </div>
           )}
 
-          {visibleMessages.map((m, idx) => {
-            const prev = idx > 0 ? visibleMessages[idx - 1] : null;
-            const showDivider = shouldShowDivider(prev?.created_at || null, m.created_at);
-
-            const dividerNode = showDivider ? (
-              <div
-                class="text-center text-[11px] py-2 select-none"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                {formatDateDivider(m.created_at)}
-              </div>
-            ) : null;
-
-            if (m.role === 'activity' && m.metadata?.context_boundary) {
-              const isLatestReset =
-                Boolean(thread?.context_reset_at) &&
-                String(m.metadata?.reset_at || '') === String(thread?.context_reset_at || '');
-              return (
-                <div key={m.id}>
-                  {dividerNode}
-                  <div class="my-3 flex items-center gap-3 select-none">
-                    <div class="flex-1 h-px" style={{ background: 'var(--border-strong)' }} />
-                    <div
-                      class="inline-flex items-center gap-2 px-3 py-1 rounded-full border text-[11px]"
-                      style={{
-                        background: 'var(--bg-card)',
-                        borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-secondary)',
-                      }}
-                    >
-                      <span>✨ 新起上下文 · 以上消息不再发给模型</span>
-                      {isLatestReset && tid && !isRunning && (
-                        <button
-                          type="button"
-                          disabled={contextBusy}
-                          onClick={async () => {
-                            if (contextBusy) return;
-                            setContextBusy(true);
-                            try {
-                              await restoreActiveThreadContext(tid);
-                            } catch (err: any) {
-                              showToast(err?.message || '恢复上下文失败', 'error');
-                            } finally {
-                              setContextBusy(false);
-                            }
-                          }}
-                          class="underline cursor-pointer disabled:opacity-50"
-                          style={{ color: 'var(--accent)' }}
-                        >
-                          恢复以上上下文
-                        </button>
-                      )}
-                    </div>
-                    <div class="flex-1 h-px" style={{ background: 'var(--border-strong)' }} />
-                  </div>
-                </div>
-              );
-            }
-            if (m.role === 'approval' || m.role === 'question') {
-              return (
-                <div key={m.id}>
-                  {dividerNode}
-                  <ApprovalOrQuestionCard msg={m} />
-                </div>
-              );
-            }
-            if (m.role === 'system') {
-              return (
-                <div key={m.id}>
-                  {dividerNode}
-                  <div
-                    class="text-xs px-3.5 py-2 rounded-xl border mx-auto max-w-xl text-center"
-                    style={{
-                      background: 'var(--bg-card)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    {m.content}
-                  </div>
-                </div>
-              );
-            }
-
-            const isUser = m.role === 'user';
-            const senderBot = m.bot_id ? bots.value.find((b) => b.id === m.bot_id) : null;
-            const isFindMatch = activeHitId === m.id || jumpHighlightMsgId === m.id;
-
-            return (
-              <div
-                key={m.id}
-                ref={(el) => {
-                  msgNodesRef.current[m.id] = el;
-                }}
-              >
-                {dividerNode}
-                <div class={`group flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-                  {!isUser && senderBot && (room || senderBot.id !== bot?.id) && (
-                    <div class="flex items-center gap-1.5 mb-1 ml-1 text-[11px] font-medium">
-                      <BotAvatar
-                        emoji={senderBot.emoji}
-                        color={senderBot.color}
-                        size="xs"
-                        isChief={senderBot.id === 'xiaozhi'}
-                      />
-                      <span style={{ color: senderBot.color }}>{senderBot.name}</span>
-                    </div>
-                  )}
-
-                  <div class={`w-full flex items-end gap-1.5 ${isUser ? 'justify-end' : 'justify-start'}`}>
-                    {isUser && m.content && (
-                      <div
-                        class="opacity-0 group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-0.5 shrink-0 mb-1 transition"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(m.content);
-                            showToast('已复制消息内容');
-                          }}
-                          class="w-6 h-6 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100"
-                          title="复制"
-                          aria-label="复制消息"
-                        >
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                            <rect x="9" y="9" width="13" height="13" rx="2" />
-                            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                          </svg>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => startEditUserMessage(m.id, m.content)}
-                          class="w-6 h-6 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100"
-                          title="编辑并重发"
-                          aria-label="编辑消息"
-                        >
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M12 20h9" />
-                            <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
-                          </svg>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => startQuoteUserMessage(m.id, m.content)}
-                          class="w-6 h-6 rounded-full inline-flex items-center justify-center cursor-pointer transition hover:opacity-100"
-                          title="引用回复"
-                          aria-label="引用消息"
-                        >
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M9 17H5a2 2 0 0 1-2-2v-3a5 5 0 0 1 5-5h1" />
-                            <path d="M21 17h-4a2 2 0 0 1-2-2v-3a5 5 0 0 1 5-5h1" />
-                          </svg>
-                        </button>
-                      </div>
-                    )}
-
-                    <div
-                      class={`${
-                        isUser ? 'max-w-[82%] sm:max-w-[76%]' : 'max-w-[88%] sm:max-w-[82%]'
-                      } w-fit min-w-0 rounded-[18px] px-4 py-2.5 transition`}
-                      style={{
-                        background: isUser ? 'var(--bg-bubble-user)' : 'var(--bg-bubble-bot)',
-                        color: isUser ? 'var(--text-bubble-user)' : 'var(--text-primary)',
-                        outline: isFindMatch ? '2px solid var(--accent)' : 'none',
-                        outlineOffset: '2px',
-                      }}
-                    >
-                      {m.reasoning && <ReasoningDisclosure reasoning={m.reasoning} />}
-
-                      {Array.isArray(m.metadata?.attachments) && m.metadata.attachments.length > 0 && (
-                        <MessageAttachments
-                          attachments={m.metadata.attachments as ChatAttachment[]}
-                          isUserBubble={isUser}
-                          hasTextBelow={Boolean(m.content)}
-                          onOpenImage={(imgs, attIdx) =>
-                            setLightboxState({
-                              mode: 'message',
-                              images: imgs.map((a) => ({
-                                id: a.id,
-                                src: a.url,
-                                filename: a.filename,
-                                size: a.size,
-                                openUrl: a.url,
-                              })),
-                              index: attIdx,
-                            })
-                          }
-                        />
-                      )}
-
-                      {m.content && (isUser && !m.content.includes('```') && !m.content.trimStart().startsWith('> ') ? (
-                        <div class="text-[14px] leading-[1.62] whitespace-pre-wrap break-words">
-                          <MentionHighlightedText
-                            text={m.content}
-                            targets={mentionHighlightTargets}
-                            fileRefs={
-                              Array.isArray(m.metadata?.attachments)
-                                ? (m.metadata.attachments as ChatAttachment[]).map((a) => ({
-                                    filename: a.filename,
-                                    iconColor: getFileBadgeStyle(a.filename, a.mime_type).iconColor,
-                                  }))
-                                : []
-                            }
-                            tokenClass="om-mention-token-bubble"
-                            fileTokenClass="om-file-ref-token-bubble"
-                            showFileIcon
-                          />
-                        </div>
-                      ) : (
-                        <div
-                          class="md-body text-[14px]"
-                          dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
-                        />
-                      ))}
-
-                      {m.metadata?.steered && (
-                        <div class="inline-flex items-center gap-1 text-[10px] mt-1 px-1.5 py-0.5 rounded-full bg-black/15 opacity-90">
-                          <span>↪</span>
-                          <span>运行中插话纠偏</span>
-                        </div>
-                      )}
-                    </div>
-
-                    {!isUser && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(m.content);
-                          showToast('已复制回复内容');
-                        }}
-                        class="opacity-0 group-hover:opacity-100 w-6 h-6 rounded-full inline-flex items-center justify-center shrink-0 mb-1 cursor-pointer transition"
-                        style={{ color: 'var(--text-muted)' }}
-                        title="复制内容"
-                      >
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                          <rect x="9" y="9" width="13" height="13" rx="2" />
-                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                        </svg>
-                      </button>
-                    )}
-                  </div>
-
-                  <div
-                    class={`text-[11px] mt-1 select-none ${isUser ? 'mr-1' : 'ml-1'}`}
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    {formatTime(m.created_at)}
-                  </div>
-                </div>
-              </div>
-            );
-          })}
+          {renderedHistoryNodes}
 
           {/* Live Streaming Draft Bubbles (only once real answer text starts arriving) */}
           {activeDrafts
             .filter((d) => d.text.trim().length > 0)
             .map((d) => {
-              const senderBot = bots.value.find((b) => b.id === d.bot_id);
+              const senderBot = botById.get(d.bot_id) || null;
               return (
                 <div key={d.message_id} class="flex flex-col items-start">
                   {senderBot && (room || senderBot.id !== bot?.id) && (
@@ -2511,7 +2575,7 @@ export function ChatStream() {
                       {d.reasoning && <ReasoningDisclosure reasoning={d.reasoning} />}
                       <div
                         class="md-body text-[14px]"
-                        dangerouslySetInnerHTML={{ __html: renderMarkdown(d.text) }}
+                        dangerouslySetInnerHTML={{ __html: renderMarkdown(d.text, false) }}
                       />
                     </div>
                   </div>
@@ -2672,7 +2736,7 @@ export function ChatStream() {
                     <div
                       class="mt-1.5 ml-9 pl-2.5 border-l-2 max-w-[82%] max-h-[200px] overflow-y-auto md-body om-reasoning-md"
                       style={{ borderColor: 'var(--border-strong)' }}
-                      dangerouslySetInnerHTML={{ __html: renderMarkdown(liveReasoning) }}
+                      dangerouslySetInnerHTML={{ __html: renderMarkdown(liveReasoning, false) }}
                     />
                   )}
 

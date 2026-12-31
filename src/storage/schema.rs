@@ -698,5 +698,43 @@ pub fn migrate_messages(conn: &Connection) -> Result<()> {
             params![now],
         )?;
     }
+
+    if current < 3 {
+        // Schema v3: Materialized `is_visible` column + covering index so cursor pagination and
+        // COUNT(*) execute purely on the index B-Tree (zero LIKE scan / zero main-table reads).
+        let has_is_visible: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(messages)")?;
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            names.iter().any(|n| n == "is_visible")
+        };
+        if !has_is_visible {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN is_visible INTEGER NOT NULL DEFAULT 1",
+                [],
+            )
+            .context("add messages.is_visible column")?;
+        }
+        conn.execute_batch(
+            "UPDATE messages
+                SET is_visible = CASE
+                    WHEN role NOT IN ('activity', 'undo')
+                      OR (role = 'activity' AND metadata_json LIKE '%\"context_boundary\":true%')
+                    THEN 1 ELSE 0 END;
+            CREATE INDEX IF NOT EXISTS idx_messages_thread_ts_id
+                ON messages(thread_id, created_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_visible_page
+                ON messages(thread_id, is_visible, created_at DESC, id DESC);",
+        )
+        .context("apply messages.db schema v3 (is_visible covering index)")?;
+
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            params![now],
+        )?;
+    }
     Ok(())
 }

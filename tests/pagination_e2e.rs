@@ -415,4 +415,44 @@ async fn pagination_e2e_messages_cursor_and_bot_threads() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Verify SQLite uses the Schema v3 covering index `idx_messages_visible_page` for both
+    // visible pagination and COUNT(*) so large histories never scan main table pages.
+    let (page_plan, count_plan): (String, String) = state
+        .storage
+        .with_messages_read(|c| {
+            let mut stmt1 = c.prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
+                 FROM messages
+                 WHERE thread_id = ?1 AND is_visible = 1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 21",
+            )?;
+            let p1: Vec<String> = stmt1
+                .query_map([tid], |r| r.get::<_, String>(3))?
+                .filter_map(Result::ok)
+                .collect();
+
+            let mut stmt2 = c.prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT COUNT(*)
+                 FROM messages
+                 WHERE thread_id = ?1 AND is_visible = 1",
+            )?;
+            let p2: Vec<String> = stmt2
+                .query_map([tid], |r| r.get::<_, String>(3))?
+                .filter_map(Result::ok)
+                .collect();
+            Ok((p1.join(" | "), p2.join(" | ")))
+        })
+        .unwrap();
+    assert!(
+        page_plan.contains("idx_messages_visible_page"),
+        "expected visible pagination to use covering index, got: {page_plan}"
+    );
+    assert!(
+        count_plan.contains("COVERING INDEX idx_messages_visible_page"),
+        "expected visible COUNT(*) to use covering index, got: {count_plan}"
+    );
 }

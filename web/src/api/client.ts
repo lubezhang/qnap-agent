@@ -260,7 +260,7 @@ export const api = {
     }),
   listMessages: (
     threadId: string,
-    opts?: { limit?: number; before?: string | null; visibleOnly?: boolean },
+    opts?: { limit?: number; before?: string | null; visibleOnly?: boolean; signal?: AbortSignal },
   ) => {
     const qs = new URLSearchParams();
     if (opts?.limit != null) qs.set('limit', String(opts.limit));
@@ -269,6 +269,7 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<MessagePageResponse>(
       `/api/threads/${encodeURIComponent(threadId)}/messages${suffix}`,
+      opts?.signal ? { signal: opts.signal } : undefined,
     );
   },
   getThreadContext: (threadId: string) =>

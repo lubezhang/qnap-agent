@@ -68,7 +68,8 @@ export interface ThreadMessagePagination {
   loadingOlder: boolean;
 }
 
-export const DEFAULT_MESSAGE_PAGE_SIZE = 30;
+export const DEFAULT_MESSAGE_PAGE_SIZE = 20;
+const THREAD_SWITCH_CACHE_TRIM_LIMIT = 40;
 
 export const activeThreadId = signal<string | null>(null);
 export const messagesByThread = signal<Record<string, MessageRecord[]>>({});
@@ -472,22 +473,63 @@ function mergeMessagesChronological(
   });
 }
 
+const threadLoadControllers = new Map<string, AbortController>();
+const threadLoadSeqs = new Map<string, number>();
+
 export async function selectThread(threadId: string) {
+  const prevTid = activeThreadId.value;
+  if (prevTid && prevTid !== threadId) {
+    const prevCtrl = threadLoadControllers.get(prevTid);
+    if (prevCtrl) {
+      prevCtrl.abort();
+      threadLoadControllers.delete(prevTid);
+    }
+  }
   activeThreadId.value = threadId;
   mobileLeftOpen.value = false;
+
+  // SWR instant switch: if this thread already has cached history, show it immediately without a
+  // loading spinner; trim overly long previously-expanded caches so re-entering a huge thread stays instant.
+  const cached = messagesByThread.value[threadId];
+  const cachedPage = messagePaginationByThread.value[threadId];
+  if (cached && cached.length > 0 && cachedPage) {
+    if (cached.length > THREAD_SWITCH_CACHE_TRIM_LIMIT) {
+      const trimmed = cached.slice(-DEFAULT_MESSAGE_PAGE_SIZE);
+      messagesByThread.value = {
+        ...messagesByThread.value,
+        [threadId]: trimmed,
+      };
+      // Refresh tail cleanly so cursor & remainingCount stay exact after trimming
+      await loadThreadMessages(threadId, { silent: true });
+      return;
+    }
+    await loadThreadMessages(threadId, { preserveOlder: true, silent: true });
+    return;
+  }
+
   await loadThreadMessages(threadId);
 }
 
 export async function loadThreadMessages(
   threadId: string,
-  opts?: { preserveOlder?: boolean; limit?: number },
+  opts?: { preserveOlder?: boolean; limit?: number; silent?: boolean },
 ) {
   const limit = opts?.limit ?? DEFAULT_MESSAGE_PAGE_SIZE;
   const prevPage = messagePaginationByThread.value[threadId];
   const existing = messagesByThread.value[threadId] || [];
   const shouldPreserve = Boolean(opts?.preserveOlder && existing.length > 0 && prevPage);
 
-  if (!shouldPreserve) {
+  // Cancel any superseded in-flight fetch for the same thread to prevent out-of-order state clobbering
+  const oldCtrl = threadLoadControllers.get(threadId);
+  if (oldCtrl) {
+    oldCtrl.abort();
+  }
+  const controller = new AbortController();
+  threadLoadControllers.set(threadId, controller);
+  const seq = (threadLoadSeqs.get(threadId) || 0) + 1;
+  threadLoadSeqs.set(threadId, seq);
+
+  if (!shouldPreserve && !opts?.silent) {
     messagePaginationByThread.value = {
       ...messagePaginationByThread.value,
       [threadId]: {
@@ -502,15 +544,24 @@ export async function loadThreadMessages(
   }
 
   try {
-    const res = await api.listMessages(threadId, { limit, visibleOnly: true });
-    if (shouldPreserve && prevPage) {
-      const merged = mergeMessagesChronological(existing, res.messages);
-      const keptOlder = existing.length > res.messages.length;
+    const res = await api.listMessages(threadId, {
+      limit,
+      visibleOnly: true,
+      signal: controller.signal,
+    });
+    if (controller.signal.aborted || threadLoadSeqs.get(threadId) !== seq) {
+      return;
+    }
+    const latestExisting = messagesByThread.value[threadId] || [];
+    const latestPrevPage = messagePaginationByThread.value[threadId];
+    if (shouldPreserve && latestPrevPage) {
+      const merged = mergeMessagesChronological(latestExisting, res.messages);
+      const keptOlder = latestExisting.length > res.messages.length;
       messagePaginationByThread.value = {
         ...messagePaginationByThread.value,
         [threadId]: keptOlder
           ? {
-              ...prevPage,
+              ...latestPrevPage,
               totalCount: Math.max(res.total_count, merged.length),
               loadingInitial: false,
             }
@@ -550,7 +601,10 @@ export async function loadThreadMessages(
         [threadId]: res.context,
       };
     }
-  } catch (err) {
+  } catch (err: any) {
+    if (controller.signal.aborted || err?.name === 'AbortError') {
+      return;
+    }
     const cur = messagePaginationByThread.value[threadId];
     if (cur) {
       messagePaginationByThread.value = {
@@ -558,7 +612,13 @@ export async function loadThreadMessages(
         [threadId]: { ...cur, loadingInitial: false },
       };
     }
-    throw err;
+    if (!opts?.silent) {
+      throw err;
+    }
+  } finally {
+    if (threadLoadControllers.get(threadId) === controller) {
+      threadLoadControllers.delete(threadId);
+    }
   }
 }
 

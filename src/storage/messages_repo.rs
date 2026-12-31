@@ -11,11 +11,24 @@ fn parse_dt(s: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+fn is_message_visible(role: MessageRole, metadata: &Value) -> i64 {
+    if !matches!(role, MessageRole::Activity | MessageRole::Undo) {
+        return 1;
+    }
+    if role == MessageRole::Activity
+        && metadata.get("context_boundary").and_then(Value::as_bool) == Some(true)
+    {
+        return 1;
+    }
+    0
+}
+
 pub fn insert_message(conn: &Connection, msg: &MessageRecord) -> Result<()> {
+    let visible = is_message_visible(msg.role, &msg.metadata);
     conn.execute(
         "INSERT OR REPLACE INTO messages
-            (thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at, is_visible)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             msg.thread_id,
             msg.id,
@@ -26,6 +39,7 @@ pub fn insert_message(conn: &Connection, msg: &MessageRecord) -> Result<()> {
             serde_json::to_string(&msg.metadata)?,
             msg.pending_req_id,
             msg.created_at.to_rfc3339(),
+            visible,
         ],
     )?;
 
@@ -120,17 +134,10 @@ pub fn list_messages_page(
     let page_limit = limit.clamp(1, 500);
     let fetch_limit = (page_limit + 1) as i64;
     let vis_clause = if visible_only {
-        " AND (role NOT IN ('activity', 'undo') OR (role = 'activity' AND metadata_json LIKE '%\"context_boundary\":true%'))"
+        " AND is_visible = 1"
     } else {
         ""
     };
-
-    let total_sql = format!(
-        "SELECT COUNT(*) FROM messages WHERE thread_id = ?1{vis_clause}"
-    );
-    let total_count: usize = conn
-        .query_row(&total_sql, params![thread_id], |r| r.get::<_, i64>(0))?
-        .max(0) as usize;
 
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(MessageRecord, String)> {
         let meta_str: String = r.get(6)?;
@@ -149,8 +156,9 @@ pub fn list_messages_page(
         Ok((rec, raw_created))
     };
 
-    let mut desc_rows: Vec<(MessageRecord, String)> = Vec::new();
-    match before_cursor.and_then(decode_message_cursor) {
+    let parsed_cursor = before_cursor.and_then(decode_message_cursor);
+    let mut desc_rows: Vec<(MessageRecord, String)> = Vec::with_capacity(page_limit + 1);
+    match &parsed_cursor {
         Some((before_ts, Some(before_id))) => {
             let sql = format!(
                 "SELECT thread_id, id, role, bot_id, content, reasoning, metadata_json, pending_req_id, created_at
@@ -202,25 +210,50 @@ pub fn list_messages_page(
         desc_rows.truncate(page_limit);
     }
 
-    let (next_cursor, remaining_count) = if has_more {
-        if let Some((oldest_msg, oldest_raw_ts)) = desc_rows.last() {
-            let cursor = format!("{oldest_raw_ts}|{}", oldest_msg.id);
-            let rem_sql = format!(
-                "SELECT COUNT(*) FROM messages
-                 WHERE thread_id = ?1{vis_clause}
-                   AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))"
-            );
-            let rem: usize = conn
-                .query_row(&rem_sql, params![thread_id, oldest_raw_ts, &oldest_msg.id], |r| {
-                    r.get::<_, i64>(0)
-                })?
-                .max(0) as usize;
-            (Some(cursor), rem)
+    // Fast-path counts using covering partial index `idx_messages_visible_page`:
+    // - First page with no more rows: 0 COUNT(*) queries needed!
+    // - First page with more rows: 1 COUNT(*) query gives both `total_count` and `remaining_count`!
+    // - Subsequent cursor pages: covering partial index keeps COUNT(*) sub-millisecond.
+    let total_sql = format!(
+        "SELECT COUNT(*) FROM messages WHERE thread_id = ?1{vis_clause}"
+    );
+    let (total_count, next_cursor, remaining_count) = if parsed_cursor.is_none() {
+        if !has_more {
+            (desc_rows.len(), None, 0)
         } else {
-            (None, 0)
+            let total: usize = conn
+                .query_row(&total_sql, params![thread_id], |r| r.get::<_, i64>(0))?
+                .max(0) as usize;
+            let cursor = desc_rows
+                .last()
+                .map(|(oldest_msg, oldest_raw_ts)| format!("{oldest_raw_ts}|{}", oldest_msg.id));
+            let rem = total.saturating_sub(desc_rows.len());
+            (total, cursor, rem)
         }
     } else {
-        (None, 0)
+        let total: usize = conn
+            .query_row(&total_sql, params![thread_id], |r| r.get::<_, i64>(0))?
+            .max(0) as usize;
+        if has_more {
+            if let Some((oldest_msg, oldest_raw_ts)) = desc_rows.last() {
+                let cursor = format!("{oldest_raw_ts}|{}", oldest_msg.id);
+                let rem_sql = format!(
+                    "SELECT COUNT(*) FROM messages
+                     WHERE thread_id = ?1{vis_clause}
+                       AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))"
+                );
+                let rem: usize = conn
+                    .query_row(&rem_sql, params![thread_id, oldest_raw_ts, &oldest_msg.id], |r| {
+                        r.get::<_, i64>(0)
+                    })?
+                    .max(0) as usize;
+                (total, Some(cursor), rem)
+            } else {
+                (total, None, 0)
+            }
+        } else {
+            (total, None, 0)
+        }
     };
 
     desc_rows.reverse();

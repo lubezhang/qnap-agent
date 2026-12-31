@@ -1465,22 +1465,30 @@ pub async fn list_messages(
     AxumPath(thread_id): AxumPath<String>,
     Query(q): Query<ListMessagesQuery>,
 ) -> Response {
-    let limit = q.limit.unwrap_or(30).clamp(1, 500);
+    let limit = q.limit.unwrap_or(20).clamp(1, 500);
     let visible_only = q.visible_only.unwrap_or(false);
-    let context = if q.before.is_none() {
-        state
-            .storage
-            .with_core_read(|c| core_repo::get_thread(c, &thread_id))
-            .ok()
-            .flatten()
-            .map(|t| state.runtime.compute_thread_context_stats(&t))
-    } else {
-        None
-    };
-    match state.storage.with_messages_read(|c| {
-        messages_repo::list_messages_page(c, &thread_id, q.before.as_deref(), limit, visible_only)
-    }) {
-        Ok(page) => Json(json!({
+    let before = q.before.clone();
+    let st = state.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let context = if before.is_none() {
+            st.storage
+                .with_core_read(|c| core_repo::get_thread(c, &thread_id))
+                .ok()
+                .flatten()
+                .map(|t| st.runtime.compute_thread_context_stats(&t))
+        } else {
+            None
+        };
+        let page = st.storage.with_messages_read(|c| {
+            messages_repo::list_messages_page(c, &thread_id, before.as_deref(), limit, visible_only)
+        })?;
+        Ok::<_, anyhow::Error>((page, context))
+    })
+    .await;
+
+    match result {
+        Ok(Ok((page, context))) => Json(json!({
             "messages": page.messages,
             "context": context,
             "has_more": page.has_more,
@@ -1489,6 +1497,7 @@ pub async fn list_messages(
             "remaining_count": page.remaining_count,
         }))
         .into_response(),
+        Ok(Err(e)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

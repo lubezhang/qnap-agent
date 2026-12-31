@@ -366,6 +366,7 @@ export function MessageAttachments({
                 alt={att.filename}
                 class="max-w-[240px] max-h-[200px] object-cover block transition-transform duration-150 group-hover/msg-img:scale-[1.02]"
                 loading="lazy"
+                decoding="async"
               />
             </button>
           ))}
