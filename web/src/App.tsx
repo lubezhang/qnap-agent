@@ -11,6 +11,7 @@ import { InboxPanel } from './components/InboxPanel';
 import { RoutinesModal } from './components/RoutinesModal';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
+import { TeamTransferModal } from './components/TeamTransferModal';
 import { UndoDrawer } from './components/UndoDrawer';
 import {
   appVersion,
@@ -258,6 +259,7 @@ export function App() {
       </div>
 
       <UndoDrawer />
+      <TeamTransferModal />
       <AppCenterModal />
       <RoutinesModal />
       <CreateBotModal />

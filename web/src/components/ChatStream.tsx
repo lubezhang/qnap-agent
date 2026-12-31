@@ -1857,17 +1857,56 @@ export function ChatStream() {
           >
             {dividerNode}
             <div class={`group flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-              {!isUser && senderBot && (isRoomThread || senderBot.id !== activeBotId) && (
-                <div class="flex items-center gap-1.5 mb-1 ml-1 text-[11px] font-medium">
-                  <BotAvatar
-                    emoji={senderBot.emoji}
-                    color={senderBot.color}
-                    size="xs"
-                    isChief={senderBot.id === 'xiaozhi'}
-                  />
-                  <span style={{ color: senderBot.color }}>{senderBot.name}</span>
-                </div>
-              )}
+              {!isUser && senderBot && (isRoomThread || senderBot.id !== activeBotId) && (() => {
+                const routeMeta = m.metadata?.routing as
+                  | {
+                      mode?: string;
+                      used_auto?: boolean;
+                      confidence?: number;
+                      reason?: string;
+                      fallback_reason?: string;
+                      latency_ms?: number;
+                      model?: string;
+                    }
+                  | undefined;
+                const showAutoBadge = isRoomThread && routeMeta?.mode === 'auto';
+                const pct =
+                  typeof routeMeta?.confidence === 'number'
+                    ? Math.round(routeMeta.confidence * 100)
+                    : null;
+                const routeTitle = routeMeta?.used_auto
+                  ? `智能路由选人：${routeMeta.reason || '按专长匹配'}${routeMeta.latency_ms ? ` · ${routeMeta.latency_ms}ms` : ''}${routeMeta.model ? ` · ${routeMeta.model}` : ''}`
+                  : `智能路由回退主管：${routeMeta?.fallback_reason || routeMeta?.reason || '默认兜底'}${routeMeta?.latency_ms ? ` · ${routeMeta.latency_ms}ms` : ''}`;
+                return (
+                  <div class="flex items-center flex-wrap gap-1.5 mb-1 ml-1 text-[11px] font-medium">
+                    <BotAvatar
+                      emoji={senderBot.emoji}
+                      color={senderBot.color}
+                      size="xs"
+                      isChief={senderBot.id === 'xiaozhi'}
+                    />
+                    <span style={{ color: senderBot.color }}>{senderBot.name}</span>
+                    {showAutoBadge && (
+                      <span
+                        title={routeTitle}
+                        class="px-1.5 py-0.5 rounded-full text-[10px] font-normal select-none"
+                        style={{
+                          background: routeMeta?.used_auto
+                            ? 'var(--accent-soft)'
+                            : 'var(--bg-elevated)',
+                          color: routeMeta?.used_auto
+                            ? 'var(--accent)'
+                            : 'var(--text-muted)',
+                        }}
+                      >
+                        {routeMeta?.used_auto
+                          ? `✨ 自动路由${pct !== null ? ` · ${pct}%` : ''}`
+                          : '↩ 回退主管'}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div class={`w-full flex items-end gap-1.5 ${isUser ? 'justify-end' : 'justify-start'}`}>
                 {isUser && m.content && (

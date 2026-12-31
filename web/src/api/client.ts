@@ -205,6 +205,30 @@ export const api = {
   deleteRoom: (roomId: string) =>
     request<{ deleted: boolean }>(`/api/rooms/${encodeURIComponent(roomId)}`, { method: 'DELETE' }),
 
+  exportTeamPackage: (input: {
+    bot_ids?: string[];
+    room_ids?: string[];
+    include_routines?: boolean;
+  }) =>
+    request<import('../types').TeamExportResponse>('/api/teams/export', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  previewTeamImport: (markdown: string) =>
+    request<import('../types').TeamImportPreview>('/api/teams/import/preview', {
+      method: 'POST',
+      body: JSON.stringify({ markdown }),
+    }),
+  applyTeamImport: (input: {
+    markdown: string;
+    import_rooms?: boolean;
+    import_routines?: boolean;
+  }) =>
+    request<import('../types').TeamImportApplyResult>('/api/teams/import', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
   listGroups: () => request<import('../types').BotGroup[]>('/api/groups'),
   createGroup: (name: string, color?: string) =>
     request<{ groups: import('../types').BotGroup[] }>('/api/groups', {

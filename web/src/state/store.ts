@@ -102,6 +102,8 @@ export const routinesFilterBotId = signal<string>('');
 export const routinesOpenNew = signal<boolean>(false);
 export const showCreateBot = signal<boolean>(false);
 export const showUndoDrawer = signal<boolean>(false);
+export const showTeamTransfer = signal<boolean>(false);
+export const teamTransferTab = signal<'export' | 'import'>('export');
 export const showCommandPalette = signal<boolean>(false);
 export const jumpTargetMessage = signal<{ threadId: string; msgId: string; nonce: number } | null>(
   null,
@@ -194,6 +196,11 @@ export function openRoutines(options?: { botId?: string; createNew?: boolean }) 
   routinesFilterBotId.value = options?.botId || '';
   routinesOpenNew.value = Boolean(options?.createNew);
   showRoutines.value = true;
+}
+
+export function openTeamTransfer(tab: 'export' | 'import' = 'export') {
+  teamTransferTab.value = tab;
+  showTeamTransfer.value = true;
 }
 
 export function watchForRestart(previousVersion: string) {
@@ -763,6 +770,7 @@ export function connectSse() {
     'bot.created',
     'bot.updated',
     'bot.deleted',
+    'team.imported',
     'groups.updated',
     'thread.created',
     'thread.context_reset',
@@ -1167,6 +1175,10 @@ function reduceRuntimeEvent(type: string, ev: any) {
     }
     case 'memory.updated': {
       memoryRevision.value = memoryRevision.value + 1;
+      break;
+    }
+    case 'team.imported': {
+      void loadBootstrap();
       break;
     }
     case 'bot.created': {

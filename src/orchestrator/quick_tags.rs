@@ -1220,6 +1220,8 @@ mod tests {
             allowed_roots: Vec::new(),
             memory_grants: Vec::new(),
             memory_enabled: true,
+            auto_upkeep_enabled: false,
+            room_capture_enabled: false,
             pinned: false,
             hidden: false,
             builtin: false,

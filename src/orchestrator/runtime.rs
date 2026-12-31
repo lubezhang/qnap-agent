@@ -20,14 +20,16 @@ use crate::contracts::{
 use crate::integrations::{composio, mcp_client};
 use crate::orchestrator::broker::ApprovalBroker;
 use crate::orchestrator::bus::EventBus;
+use crate::orchestrator::decider::{AutoRouteDecision, decide_room_bot};
 use crate::orchestrator::memory_layers::MemoryLayers;
 use crate::orchestrator::pressure::PressureMonitor;
 use crate::orchestrator::prompt_split::build_prompt_split;
 use crate::orchestrator::provenance::tag_provenance;
 use crate::orchestrator::router::{
-    RouteDecision, route_direct_message, route_room_message_with_context,
+    RouteDecision, has_explicit_mentions, route_direct_message, route_room_message_with_context,
 };
 use crate::orchestrator::undo::UndoManager;
+use crate::orchestrator::upkeep::{MemoryUpkeepManager, TurnCaptureContext};
 use crate::orchestrator::usage::{BudgetDecision, RecordUsageInput, UsageTracker};
 use crate::storage::{Storage, core_repo, messages_repo};
 use crate::tools::{
@@ -109,6 +111,7 @@ pub struct RuntimeEngine {
     bus: Arc<EventBus>,
     pressure: Arc<PressureMonitor>,
     usage: Arc<UsageTracker>,
+    upkeep: Arc<MemoryUpkeepManager>,
     slots: Arc<Semaphore>,
     active_threads: DashMap<String, Arc<ActiveThreadHandle>>,
     routines: std::sync::OnceLock<Arc<dyn RoutineService>>,
@@ -129,6 +132,15 @@ impl RuntimeEngine {
         pressure: Arc<PressureMonitor>,
         usage: Arc<UsageTracker>,
     ) -> Arc<Self> {
+        let upkeep = MemoryUpkeepManager::new(
+            Arc::clone(&storage),
+            Arc::clone(&vault),
+            Arc::clone(&llm),
+            Arc::clone(&memory),
+            Arc::clone(&bus),
+            Arc::clone(&pressure),
+            Arc::clone(&usage),
+        );
         Arc::new(Self {
             cfg,
             storage,
@@ -141,6 +153,7 @@ impl RuntimeEngine {
             bus,
             pressure,
             usage,
+            upkeep,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
             active_threads: DashMap::new(),
             routines: std::sync::OnceLock::new(),
@@ -300,13 +313,16 @@ impl RuntimeEngine {
             .with_core_read(core_repo::list_rooms)
             .map_err(|e| SubmitError::Internal(e.to_string()))?;
 
-        let target_bots: Vec<String> = match thread.kind {
+        let (target_bots, auto_route): (Vec<String>, Option<AutoRouteDecision>) = match thread.kind {
             ThreadKind::Direct => {
                 let bid = thread
                     .bot_id
                     .clone()
                     .ok_or_else(|| SubmitError::Internal("单聊线程缺少 bot_id".into()))?;
-                route_direct_message(&bid, &all_bots, &all_rooms, &effective_prompt)
+                (
+                    route_direct_message(&bid, &all_bots, &all_rooms, &effective_prompt),
+                    None,
+                )
             }
             ThreadKind::Room => {
                 let room_id = thread
@@ -324,57 +340,75 @@ impl RuntimeEngine {
                     .cloned()
                     .collect();
 
-                match route_room_message_with_context(&room, &members, &all_bots, &all_rooms, trimmed) {
-                    RouteDecision::Dispatch(ids) => ids,
-                    RouteDecision::MentionRequired => {
-                        let sys_msg = MessageRecord {
-                            id: Uuid::now_v7().to_string(),
-                            thread_id: thread_id.to_string(),
-                            role: MessageRole::System,
-                            bot_id: None,
-                            content: "当前群聊处于「仅 @ 响应」模式，请使用 @角色名 指定要回复的成员。".into(),
-                            reasoning: None,
-                            metadata: json!({}),
-                            pending_req_id: None,
-                            created_at: Utc::now(),
-                        };
-                        let _ = self
-                            .storage
-                            .with_messages_write(|c| messages_repo::insert_message(c, &sys_msg));
-                        self.bus.emit(
-                            "turn.completed",
-                            Some(thread_id.to_string()),
-                            None,
-                            json!({ "message": sys_msg }),
-                        );
-                        let resp = json!({
-                            "mode": "mention_required",
-                            "thread_id": thread_id,
-                            "message": user_msg,
-                        });
-                        self.record_receipt(send_id, thread_id, &resp);
-                        return Ok(resp);
-                    }
-                    RouteDecision::Disambiguate {
-                        raw_token,
-                        candidates,
-                    } => {
-                        // Spawn disambiguation question card task -> then dispatch chosen bot(s)
-                        let rt = Arc::clone(self);
-                        let tid = thread_id.to_string();
-                        let prompt_text = trimmed.to_string();
-                        let lead_id = room.lead_bot_id.clone();
-                        tokio::spawn(async move {
-                            rt.run_room_disambiguation(tid, lead_id, raw_token, candidates, prompt_text)
-                                .await;
-                        });
-                        let resp = json!({
-                            "mode": "disambiguating",
-                            "thread_id": thread_id,
-                            "message": user_msg,
-                        });
-                        self.record_receipt(send_id, thread_id, &resp);
-                        return Ok(resp);
+                let explicit_mentions = has_explicit_mentions(trimmed, &all_bots, &all_rooms);
+                if !explicit_mentions && room.routing_mode == crate::contracts::RoutingMode::Auto {
+                    let decision = decide_room_bot(
+                        &self.storage,
+                        &self.vault,
+                        &self.llm,
+                        &self.pressure,
+                        &self.usage,
+                        &room,
+                        &members,
+                        thread_id,
+                        trimmed,
+                    )
+                    .await;
+                    let chosen = decision.bot_id.clone();
+                    (vec![chosen], Some(decision))
+                } else {
+                    match route_room_message_with_context(&room, &members, &all_bots, &all_rooms, trimmed) {
+                        RouteDecision::Dispatch(ids) => (ids, None),
+                        RouteDecision::MentionRequired => {
+                            let sys_msg = MessageRecord {
+                                id: Uuid::now_v7().to_string(),
+                                thread_id: thread_id.to_string(),
+                                role: MessageRole::System,
+                                bot_id: None,
+                                content: "当前群聊处于「仅 @ 响应」模式，请使用 @角色名 指定要回复的成员。".into(),
+                                reasoning: None,
+                                metadata: json!({}),
+                                pending_req_id: None,
+                                created_at: Utc::now(),
+                            };
+                            let _ = self
+                                .storage
+                                .with_messages_write(|c| messages_repo::insert_message(c, &sys_msg));
+                            self.bus.emit(
+                                "turn.completed",
+                                Some(thread_id.to_string()),
+                                None,
+                                json!({ "message": sys_msg }),
+                            );
+                            let resp = json!({
+                                "mode": "mention_required",
+                                "thread_id": thread_id,
+                                "message": user_msg,
+                            });
+                            self.record_receipt(send_id, thread_id, &resp);
+                            return Ok(resp);
+                        }
+                        RouteDecision::Disambiguate {
+                            raw_token,
+                            candidates,
+                        } => {
+                            // Spawn disambiguation question card task -> then dispatch chosen bot(s)
+                            let rt = Arc::clone(self);
+                            let tid = thread_id.to_string();
+                            let prompt_text = trimmed.to_string();
+                            let lead_id = room.lead_bot_id.clone();
+                            tokio::spawn(async move {
+                                rt.run_room_disambiguation(tid, lead_id, raw_token, candidates, prompt_text)
+                                    .await;
+                            });
+                            let resp = json!({
+                                "mode": "disambiguating",
+                                "thread_id": thread_id,
+                                "message": user_msg,
+                            });
+                            self.record_receipt(send_id, thread_id, &resp);
+                            return Ok(resp);
+                        }
                     }
                 }
             }
@@ -416,6 +450,7 @@ impl RuntimeEngine {
         let tid = thread_id.to_string();
         let prompt = effective_prompt;
         let bots_copy = target_bots.clone();
+        let route_for_turn = auto_route.clone();
         tokio::spawn(async move {
             let mut handles = Vec::new();
             for bot_id in bots_copy {
@@ -423,8 +458,10 @@ impl RuntimeEngine {
                 let t = thread.clone();
                 let p = prompt.clone();
                 let ah = Arc::clone(&active_handle);
+                let rd = route_for_turn.clone();
                 handles.push(tokio::spawn(async move {
-                    r.execute_bot_turn(t, bot_id, p, Authority::Owner, ah).await;
+                    r.execute_bot_turn_with_route(t, bot_id, p, Authority::Owner, ah, rd)
+                        .await;
                 }));
             }
             for h in handles {
@@ -433,12 +470,15 @@ impl RuntimeEngine {
             rt.active_threads.remove(&tid);
         });
 
-        let resp = json!({
+        let mut resp = json!({
             "mode": "started",
             "thread_id": thread_id,
             "target_bots": target_bots,
             "message": user_msg,
         });
+        if let Some(ref rd) = auto_route {
+            resp["routing"] = rd.to_metadata_value();
+        }
         self.record_receipt(send_id, thread_id, &resp);
         Ok(resp)
     }
@@ -1019,6 +1059,7 @@ impl RuntimeEngine {
                 UsageSource::Routine,
                 Some(routine.id.clone()),
                 None,
+                None,
             )
             .await;
 
@@ -1121,6 +1162,7 @@ impl RuntimeEngine {
                 channel_usage_source,
                 None,
                 None,
+                None,
             )
             .await;
 
@@ -1138,6 +1180,19 @@ impl RuntimeEngine {
         authority: Authority,
         active: Arc<ActiveThreadHandle>,
     ) {
+        self.execute_bot_turn_with_route(thread, bot_id, prompt, authority, active, None)
+            .await;
+    }
+
+    async fn execute_bot_turn_with_route(
+        self: &Arc<Self>,
+        thread: Thread,
+        bot_id: String,
+        prompt: String,
+        authority: Authority,
+        active: Arc<ActiveThreadHandle>,
+        auto_route: Option<AutoRouteDecision>,
+    ) {
         let chain = vec![bot_id.clone()];
         let _ = self
             .execute_bot_turn_inner(
@@ -1153,6 +1208,7 @@ impl RuntimeEngine {
                 UsageSource::Chat,
                 None,
                 None,
+                auto_route,
             )
             .await;
     }
@@ -1172,6 +1228,7 @@ impl RuntimeEngine {
         usage_source: UsageSource,
         routine_id: Option<String>,
         inherited_approval_mode: Option<ApprovalMode>,
+        auto_route: Option<AutoRouteDecision>,
     ) -> BotTurnOutcome {
         let Ok(Some(mut bot)) = self.storage.with_core_read(|c| core_repo::get_bot(c, &bot_id)) else {
             return BotTurnOutcome {
@@ -1243,11 +1300,15 @@ impl RuntimeEngine {
         assignment.updated_at = Utc::now();
         self.save_and_emit_assignment(&assignment);
 
+        let mut started_payload = json!({ "assignment_id": assignment_id });
+        if let Some(ref rd) = auto_route {
+            started_payload["routing"] = rd.to_metadata_value();
+        }
         self.bus.emit(
             "turn.started",
             Some(thread.id.clone()),
             Some(bot.id.clone()),
-            json!({ "assignment_id": assignment_id }),
+            started_payload,
         );
 
         // Resolve provider & model
@@ -1392,6 +1453,7 @@ impl RuntimeEngine {
         let mut turn_total_tokens = 0u64;
         let mut turn_cost_usd = 0.0f64;
         let mut turn_usage_estimated = false;
+        let mut verified_tool_outputs: Vec<String> = Vec::new();
         let assistant_msg_id = Uuid::now_v7().to_string();
 
         for step in 0..MAX_STEPS {
@@ -1700,6 +1762,12 @@ impl RuntimeEngine {
                         step_success_count += 1;
                         same_error_strikes = 0;
                         last_error_text.clear();
+                        if verified_tool_outputs.len() < 4 {
+                            let snippet: String = tool_out.chars().take(500).collect();
+                            if !snippet.trim().is_empty() {
+                                verified_tool_outputs.push(format!("[{}] {}", tc.name, snippet));
+                            }
+                        }
                         llm_messages.push(LlmMessage {
                             role: LlmRole::Tool,
                             content: tool_out,
@@ -1789,6 +1857,19 @@ impl RuntimeEngine {
                 .record_daily_log(&bot.id, &thread.title, &redacted_content);
         }
 
+        // Optional background memory capture (opt-in only; zero work when disabled)
+        if !suppress_chat_output && bot.memory_enabled && bot.auto_upkeep_enabled {
+            self.upkeep.maybe_spawn_capture(TurnCaptureContext {
+                bot: bot.clone(),
+                thread_id: thread.id.clone(),
+                thread_kind: thread.kind,
+                authority,
+                user_prompt: prompt.clone(),
+                assistant_reply: redacted_content.clone(),
+                verified_tool_outputs,
+            });
+        }
+
         if suppress_chat_output {
             // In `coordinate_bots(reply="wait")` mode, the delegated teammate returns its
             // structured result to the caller bot instead of posting a duplicate assistant
@@ -1827,6 +1908,23 @@ impl RuntimeEngine {
                 }),
             );
         } else {
+            let mut msg_meta = json!({
+                "assignment_id": assignment.id,
+                "model": model,
+                "steps": assignment.evidence.steps,
+                "tool_calls": assignment.evidence.tool_calls,
+                "usage": {
+                    "input_tokens": turn_input_tokens,
+                    "output_tokens": turn_output_tokens,
+                    "cached_input_tokens": turn_cached_tokens,
+                    "total_tokens": turn_total_tokens,
+                    "cost_usd": turn_cost_usd,
+                    "estimated": turn_usage_estimated,
+                },
+            });
+            if let Some(ref rd) = auto_route {
+                msg_meta["routing"] = rd.to_metadata_value();
+            }
             let msg = MessageRecord {
                 id: assistant_msg_id,
                 thread_id: thread.id.clone(),
@@ -1834,20 +1932,7 @@ impl RuntimeEngine {
                 bot_id: Some(bot.id.clone()),
                 content: redacted_content.clone(),
                 reasoning: redacted_reasoning,
-                metadata: json!({
-                    "assignment_id": assignment.id,
-                    "model": model,
-                    "steps": assignment.evidence.steps,
-                    "tool_calls": assignment.evidence.tool_calls,
-                    "usage": {
-                        "input_tokens": turn_input_tokens,
-                        "output_tokens": turn_output_tokens,
-                        "cached_input_tokens": turn_cached_tokens,
-                        "total_tokens": turn_total_tokens,
-                        "cost_usd": turn_cost_usd,
-                        "estimated": turn_usage_estimated,
-                    },
-                }),
+                metadata: msg_meta,
                 pending_req_id: None,
                 created_at: Utc::now(),
             };
@@ -2100,6 +2185,7 @@ impl RuntimeEngine {
                             UsageSource::Delegation,
                             None,
                             inherited_approval_mode,
+                            None,
                         )
                         .await;
                 });
@@ -2146,6 +2232,7 @@ impl RuntimeEngine {
                         UsageSource::Delegation,
                         None,
                         inherited_approval_mode,
+                        None,
                     )
                     .await;
                 (target_id, target_name, outcome)

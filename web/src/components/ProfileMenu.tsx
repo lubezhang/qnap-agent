@@ -7,6 +7,7 @@ import {
   openAppCenter,
   openRoutines,
   openSettings,
+  openTeamTransfer,
   pressure,
   routineRuns,
   routines,
@@ -412,6 +413,35 @@ export function ProfileMenu() {
                 <path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5" />
               </svg>
               <span class="flex-1 truncate">应用中心</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeAll();
+                openTeamTransfer('export');
+              }}
+              class="om-nav-row w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left cursor-pointer"
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                class="shrink-0"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                <circle cx="9" cy="7" r="4" />
+                <path d="M22 11h-6" />
+                <path d="M19 8v6" />
+              </svg>
+              <span class="flex-1 truncate">团队导入 / 导出</span>
             </button>
 
             <button

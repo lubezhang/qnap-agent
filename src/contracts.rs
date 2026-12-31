@@ -103,6 +103,10 @@ pub struct BotProfile {
     pub memory_grants: Vec<MemoryGrant>,
     #[serde(default = "default_memory_enabled")]
     pub memory_enabled: bool,
+    #[serde(default)]
+    pub auto_upkeep_enabled: bool,
+    #[serde(default)]
+    pub room_capture_enabled: bool,
     pub pinned: bool,
     pub hidden: bool,
     pub builtin: bool,
@@ -145,6 +149,10 @@ pub struct Room {
     pub group_name: Option<String>,
     pub lead_bot_id: String,
     pub routing_mode: RoutingMode,
+    #[serde(default)]
+    pub router_provider_id: Option<String>,
+    #[serde(default)]
+    pub router_model: Option<String>,
     pub member_bot_ids: Vec<String>,
     pub thread_id: String,
     pub created_at: DateTime<Utc>,
@@ -1186,6 +1194,8 @@ pub enum UsageSource {
     Routine,
     Delegation,
     QuickTags,
+    AutoRouter,
+    MemoryUpkeep,
 }
 
 impl UsageSource {
@@ -1196,6 +1206,8 @@ impl UsageSource {
             Self::Routine => "routine",
             Self::Delegation => "delegation",
             Self::QuickTags => "quick_tags",
+            Self::AutoRouter => "auto_router",
+            Self::MemoryUpkeep => "memory_upkeep",
         }
     }
 
@@ -1205,6 +1217,8 @@ impl UsageSource {
             "routine" => Self::Routine,
             "delegation" => Self::Delegation,
             "quick_tags" => Self::QuickTags,
+            "auto_router" => Self::AutoRouter,
+            "memory_upkeep" => Self::MemoryUpkeep,
             _ => Self::Chat,
         }
     }
@@ -1216,6 +1230,8 @@ impl UsageSource {
             Self::Routine => "定时任务",
             Self::Delegation => "角色协作",
             Self::QuickTags => "快捷标签",
+            Self::AutoRouter => "智能路由",
+            Self::MemoryUpkeep => "后台记忆提炼",
         }
     }
 }

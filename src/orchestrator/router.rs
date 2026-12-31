@@ -21,7 +21,39 @@ fn is_mention_boundary(ch: char) -> bool {
     ch.is_whitespace()
         || matches!(
             ch,
-            ',' | '，' | '.' | '。' | ':' | '：' | ';' | '；' | '!' | '！' | '?' | '？' | ')' | '）' | '(' | '（' | '@'
+            ',' | '，'
+                | '、'
+                | '.'
+                | '。'
+                | ':'
+                | '：'
+                | ';'
+                | '；'
+                | '!'
+                | '！'
+                | '?'
+                | '？'
+                | ')'
+                | '）'
+                | '('
+                | '（'
+                | '['
+                | ']'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '"'
+                | '\''
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '/'
+                | '\\'
+                | '<'
+                | '>'
+                | '@'
         )
 }
 
@@ -48,9 +80,10 @@ pub fn extract_mentions_with_known(text: &str, known_names: &[String]) -> Vec<St
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '@' {
-            // Avoid matching emails like `user@example.com`
-            let preceded_by_word =
-                i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
+            // Avoid matching emails like `user@example.com`, `foo-bar@gmail.com`, `a.b+c@x.io`
+            let preceded_by_word = i > 0
+                && (chars[i - 1].is_alphanumeric()
+                    || matches!(chars[i - 1], '_' | '-' | '.' | '+'));
             if !preceded_by_word {
                 let start = i + 1;
                 if start >= chars.len() {
@@ -226,6 +259,13 @@ pub fn route_direct_message(
     }
 }
 
+/// Returns true if the message contains at least one explicit `@mention` token.
+pub fn has_explicit_mentions(text: &str, all_bots: &[BotProfile], all_rooms: &[Room]) -> bool {
+    let visible_bots: Vec<BotProfile> = all_bots.iter().filter(|b| !b.hidden).cloned().collect();
+    let known = collect_known_mention_names(&visible_bots, all_rooms);
+    !extract_mentions_with_known(text, &known).is_empty()
+}
+
 pub fn route_room_message(room: &Room, members: &[BotProfile], text: &str) -> RouteDecision {
     route_room_message_with_context(room, members, members, std::slice::from_ref(room), text)
 }
@@ -369,6 +409,8 @@ mod tests {
             allowed_roots: vec![],
             memory_grants: vec![],
             memory_enabled: true,
+            auto_upkeep_enabled: false,
+            room_capture_enabled: false,
             pinned: false,
             hidden: false,
             builtin: false,
@@ -385,6 +427,8 @@ mod tests {
             group_name: None,
             lead_bot_id: "xiaozhi".into(),
             routing_mode: mode,
+            router_provider_id: None,
+            router_model: None,
             member_bot_ids: vec!["xiaozhi".into(), "xiaowei".into(), "xiaozhi_fs".into()],
             thread_id: "t-hub".into(),
             created_at: Utc::now(),
@@ -437,6 +481,8 @@ mod tests {
             group_name: Some("服务器".into()),
             lead_bot_id: "bot-nas".into(),
             routing_mode: RoutingMode::Lead,
+            router_provider_id: None,
+            router_model: None,
             member_bot_ids: vec!["bot-nas".into(), "bot-gcp".into()],
             thread_id: "thread-room-srv".into(),
             created_at: Utc::now(),
@@ -494,5 +540,36 @@ mod tests {
             ),
             RouteDecision::Dispatch(vec!["bot-maple".into()])
         );
+    }
+
+    #[test]
+    fn chinese_enumeration_comma_and_hyphenated_email_boundaries() {
+        let members = vec![
+            mk_bot("xiaozhi", "小智"),
+            mk_bot("xiaowei", "小维"),
+            mk_bot("xiaozhi_fs", "小知"),
+        ];
+        let room = mk_room(RoutingMode::Lead);
+
+        // Chinese enumeration comma `、` separates multiple mentions cleanly
+        assert_eq!(
+            route_room_message(&room, &members, "@小智、@小维 请一起看看这个问题"),
+            RouteDecision::Dispatch(vec!["xiaozhi".into(), "xiaowei".into()])
+        );
+
+        // Hyphenated / dotted emails must NOT trigger mention disambiguation
+        assert_eq!(
+            route_room_message(
+                &room,
+                &members,
+                "把报告发到 foo-bar@gmail.com 或 ops.team+nas@example.org"
+            ),
+            RouteDecision::Dispatch(vec!["xiaozhi".into()])
+        );
+        assert!(!has_explicit_mentions(
+            "联系人 foo-bar@gmail.com",
+            &members,
+            std::slice::from_ref(&room)
+        ));
     }
 }

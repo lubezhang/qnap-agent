@@ -829,6 +829,44 @@ pub fn search_memory_fts(
     Ok(out)
 }
 
+/// Searches strictly inside `memory/archive.md` via derived `memory_fts` so archive recall
+/// is never starved by higher-ranking topic files.
+pub fn search_memory_archive_fts(
+    conn: &Connection,
+    bot_id: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<MemoryFtsHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let fts_q = cjk_fts_query(query);
+    if fts_q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT f.bot_id, f.path, m.content, bm25(memory_fts) AS rank
+         FROM memory_fts f
+         JOIN memory_files m ON m.bot_id = f.bot_id AND m.path = f.path
+         WHERE memory_fts MATCH ?1 AND f.bot_id = ?2 AND f.path = 'memory/archive.md'
+         ORDER BY rank ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![fts_q, bot_id, limit as i64], |r| {
+        Ok(MemoryFtsHit {
+            bot_id: r.get(0)?,
+            path: r.get(1)?,
+            content: r.get(2)?,
+            rank: r.get(3)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 /// Collects all upload IDs currently referenced by persisted message attachments so background GC
 /// only removes unreferenced orphan files under `${DATA_DIR}/uploads/`.
 pub fn list_referenced_upload_ids(conn: &Connection) -> Result<std::collections::HashSet<String>> {

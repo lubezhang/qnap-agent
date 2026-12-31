@@ -90,6 +90,10 @@ pub fn build_router(state: AppState) -> Router {
         // Rooms
         .route("/api/rooms", get(handlers::list_rooms).post(handlers::create_room))
         .route("/api/rooms/{room_id}", patch(handlers::patch_room).delete(handlers::delete_room))
+        // Portable Team Package Export / Import
+        .route("/api/teams/export", post(handlers::export_team_package))
+        .route("/api/teams/import/preview", post(handlers::preview_team_import))
+        .route("/api/teams/import", post(handlers::apply_team_import))
         // Threads & Turns
         .route("/api/threads/{thread_id}", patch(handlers::patch_thread).delete(handlers::delete_thread))
         .route("/api/threads/{thread_id}/messages", get(handlers::list_messages))

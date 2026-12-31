@@ -572,17 +572,19 @@ impl MemoryLayers {
 
                 let mut removed_total = 0usize;
 
-                // 1. Purge from ABOUT_ME.md
-                let about = self.read_shared_file("ABOUT_ME.md")?;
-                let (filtered_about, n1) = remove_matching_lines(&about.content, needle);
-                if n1 > 0 {
-                    let _ = self.write_shared_file_unlocked(
-                        "ABOUT_ME.md",
-                        &filtered_about,
-                        Some(&about.hash),
-                        "forget",
-                    );
-                    removed_total += n1;
+                // 1. Purge from ABOUT_ME.md & TEAM.md
+                for shared_name in ["ABOUT_ME.md", "TEAM.md"] {
+                    let shared = self.read_shared_file(shared_name)?;
+                    let (filtered_shared, ns) = remove_matching_lines(&shared.content, needle);
+                    if ns > 0 {
+                        let _ = self.write_shared_file_unlocked(
+                            shared_name,
+                            &filtered_shared,
+                            Some(&shared.hash),
+                            "forget",
+                        );
+                        removed_total += ns;
+                    }
                 }
 
                 // 2. Purge from bot's MEMORY.md
@@ -659,6 +661,23 @@ impl MemoryLayers {
                                     );
                                     removed_total += nn;
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // 6. Purge from recent daily logs (`memory/log/*.md`) so 48h brief never resurfaces forgotten facts
+                let log_dir = self.cfg.bot_workspace_dir(req.bot_id).join("memory/log");
+                if let Ok(entries) = std::fs::read_dir(log_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("md")
+                            && let Ok(raw) = std::fs::read_to_string(&p)
+                        {
+                            let (filtered, nl) = remove_matching_lines(&raw, needle);
+                            if nl > 0 {
+                                let _ = atomic_write(&p, &filtered);
+                                removed_total += nl;
                             }
                         }
                     }
@@ -960,8 +979,8 @@ impl MemoryLayers {
             }
         }
 
-        // 48h Recent-work brief (max 10 lines; in rooms skip direct private chat snippets)
-        let brief = self.build_48h_brief(&bot.id, thread);
+        // 48h Recent-work brief (max 10 lines; respects forget-blocklist and isolates rooms)
+        let brief = self.build_48h_brief(&bot.id, thread, &blocklist);
         if !brief.is_empty() {
             sections.push(format!(
                 "<recent-work-brief window=\"48h\">\n{brief}\n</recent-work-brief>"
@@ -1305,51 +1324,51 @@ impl MemoryLayers {
         }
     }
 
-    fn build_48h_brief(&self, bot_id: &str, current_thread: &Thread) -> String {
+    fn build_48h_brief(
+        &self,
+        bot_id: &str,
+        current_thread: &Thread,
+        blocklist: &ForgetBlocklist,
+    ) -> String {
         let mut lines: Vec<String> = Vec::new();
         let is_room = current_thread.kind == ThreadKind::Room;
 
-        // In 1:1 chats, read recent daily logs first
-        if !is_room {
-            let today = Utc::now();
-            for days_ago in [0i64, 1, 2] {
-                let d = (today - Duration::days(days_ago))
-                    .format("%Y-%m-%d")
-                    .to_string();
-                let p = self
-                    .cfg
-                    .bot_workspace_dir(bot_id)
-                    .join("memory/log")
-                    .join(format!("{d}.md"));
-                if let Ok(raw) = std::fs::read_to_string(p) {
-                    for l in raw.lines().rev() {
-                        if !l.trim().is_empty() {
-                            lines.push(l.trim().to_string());
-                            if lines.len() >= RECENT_BRIEF_MAX_LINES {
-                                break;
-                            }
+        // Room isolation: never leak 1:1 private daily logs OR other rooms' snippets into a group room.
+        // The current room's recent history is already present directly in conversation messages.
+        if is_room {
+            return String::new();
+        }
+
+        // In 1:1 chats, read recent daily logs first (filtering forget-blocklist terms)
+        let today = Utc::now();
+        for days_ago in [0i64, 1, 2] {
+            let d = (today - Duration::days(days_ago))
+                .format("%Y-%m-%d")
+                .to_string();
+            let p = self
+                .cfg
+                .bot_workspace_dir(bot_id)
+                .join("memory/log")
+                .join(format!("{d}.md"));
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                for l in raw.lines().rev() {
+                    let trimmed = l.trim();
+                    if !trimmed.is_empty() && !is_blocklisted(trimmed, blocklist) {
+                        lines.push(trimmed.to_string());
+                        if lines.len() >= RECENT_BRIEF_MAX_LINES {
+                            break;
                         }
                     }
                 }
-                if lines.len() >= RECENT_BRIEF_MAX_LINES {
-                    break;
-                }
+            }
+            if lines.len() >= RECENT_BRIEF_MAX_LINES {
+                break;
             }
         }
 
-        // Supplement with recent assistant messages within 48h (room turns exclude direct private threads)
+        // Supplement with recent assistant messages within 48h (filtered by forget-blocklist)
         if lines.len() < RECENT_BRIEF_MAX_LINES {
             let since = Utc::now() - Duration::hours(48);
-            let allowed_threads: Option<HashSet<String>> = if is_room {
-                self.storage.with_core_read(core_repo::list_threads).ok().map(|ts| {
-                    ts.into_iter()
-                        .filter(|t| t.kind == ThreadKind::Room)
-                        .map(|t| t.id)
-                        .collect()
-                })
-            } else {
-                None
-            };
             if let Ok(msgs) = self.storage.with_messages_read(|c| {
                 messages_repo::recent_bot_assistant_messages(
                     c,
@@ -1360,9 +1379,7 @@ impl MemoryLayers {
                 )
             }) {
                 for m in msgs {
-                    if let Some(ref allowed) = allowed_threads
-                        && !allowed.contains(&m.thread_id)
-                    {
+                    if is_blocklisted(&m.content, blocklist) {
                         continue;
                     }
                     let snippet: String = m.content.replace('\n', " ").chars().take(100).collect();
@@ -1530,11 +1547,11 @@ impl MemoryLayers {
             }
         }
 
-        // 3. Up to 2 archive.md hits via derived FTS5 (`memory_fts`) + scored line selection
+        // 3. Up to 2 archive.md hits via dedicated archive-scoped FTS5 query (never starved by topic hits)
         if let Ok(arch_hits) = self.storage.with_messages_read(|c| {
-            messages_repo::search_memory_fts(c, &bot.id, trimmed_q, true, 2)
+            messages_repo::search_memory_archive_fts(c, &bot.id, trimmed_q, 2)
         }) {
-            for h in arch_hits.into_iter().filter(|h| h.path == "memory/archive.md") {
+            for h in arch_hits {
                 let best = pick_best_matching_lines(&h.content, trimmed_q, blocklist, 2);
                 for snippet in best {
                     let entry = format!("- [归档记忆] {snippet}\n");

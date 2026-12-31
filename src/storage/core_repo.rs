@@ -161,6 +161,8 @@ fn map_bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
         group_name: r.get(16)?,
         thinking_level: r.get(17)?,
         memory_enabled: r.get::<_, i64>(18).unwrap_or(1) != 0,
+        auto_upkeep_enabled: r.get::<_, i64>(19).unwrap_or(0) != 0,
+        room_capture_enabled: r.get::<_, i64>(20).unwrap_or(0) != 0,
     })
 }
 
@@ -169,7 +171,7 @@ pub fn list_bots(conn: &Connection) -> Result<Vec<BotProfile>> {
         "SELECT id, name, emoji, color, role_summary, provider_id, model, approval_mode,
                 allowed_tools_json, allowed_roots_json, memory_grants_json,
                 pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level,
-                memory_enabled
+                memory_enabled, auto_upkeep_enabled, room_capture_enabled
          FROM bots ORDER BY pinned DESC, builtin DESC, created_at ASC",
     )?;
     let rows = stmt.query_map([], map_bot_row)?;
@@ -185,7 +187,7 @@ pub fn get_bot(conn: &Connection, id: &str) -> Result<Option<BotProfile>> {
         "SELECT id, name, emoji, color, role_summary, provider_id, model, approval_mode,
                 allowed_tools_json, allowed_roots_json, memory_grants_json,
                 pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level,
-                memory_enabled
+                memory_enabled, auto_upkeep_enabled, room_capture_enabled
          FROM bots WHERE id = ?1",
         params![id],
         map_bot_row,
@@ -200,8 +202,8 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
             (id, name, emoji, color, role_summary, provider_id, model, approval_mode,
              allowed_tools_json, allowed_roots_json, memory_grants_json,
              pinned, hidden, builtin, created_at, updated_at, group_name, thinking_level,
-             memory_enabled)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             memory_enabled, auto_upkeep_enabled, room_capture_enabled)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             emoji = excluded.emoji,
@@ -218,6 +220,8 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
             group_name = excluded.group_name,
             thinking_level = excluded.thinking_level,
             memory_enabled = excluded.memory_enabled,
+            auto_upkeep_enabled = excluded.auto_upkeep_enabled,
+            room_capture_enabled = excluded.room_capture_enabled,
             updated_at = excluded.updated_at",
         params![
             bot.id,
@@ -239,6 +243,8 @@ pub fn upsert_bot(conn: &Connection, bot: &BotProfile) -> Result<()> {
             bot.group_name,
             bot.thinking_level,
             if bot.memory_enabled { 1 } else { 0 },
+            if bot.auto_upkeep_enabled { 1 } else { 0 },
+            if bot.room_capture_enabled { 1 } else { 0 },
         ],
     )?;
     Ok(())
@@ -440,7 +446,8 @@ pub fn add_room_member(conn: &Connection, room_id: &str, bot_id: &str) -> Result
 
 pub fn list_rooms(conn: &Connection) -> Result<Vec<Room>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at, group_name
+        "SELECT id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at, group_name,
+                router_provider_id, router_model
          FROM rooms ORDER BY created_at ASC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -450,6 +457,8 @@ pub fn list_rooms(conn: &Connection) -> Result<Vec<Room>> {
             description: r.get(2)?,
             lead_bot_id: r.get(3)?,
             routing_mode: RoutingMode::from_str_lossy(&r.get::<_, String>(4)?),
+            router_provider_id: r.get(9)?,
+            router_model: r.get(10)?,
             member_bot_ids: Vec::new(),
             thread_id: r.get(5)?,
             created_at: parse_dt(&r.get::<_, String>(6)?),
@@ -482,14 +491,16 @@ pub fn upsert_room(conn: &Connection, room: &Room) -> Result<()> {
         bail!("主管 Bot 必须在群聊成员列表内");
     }
     conn.execute(
-        "INSERT INTO rooms (id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at, group_name)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO rooms (id, name, description, lead_bot_id, routing_mode, thread_id, created_at, updated_at, group_name, router_provider_id, router_model)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             description = excluded.description,
             lead_bot_id = excluded.lead_bot_id,
             routing_mode = excluded.routing_mode,
             group_name = excluded.group_name,
+            router_provider_id = excluded.router_provider_id,
+            router_model = excluded.router_model,
             updated_at = excluded.updated_at",
         params![
             room.id,
@@ -501,6 +512,8 @@ pub fn upsert_room(conn: &Connection, room: &Room) -> Result<()> {
             room.created_at.to_rfc3339(),
             room.updated_at.to_rfc3339(),
             room.group_name,
+            room.router_provider_id,
+            room.router_model,
         ],
     )?;
     conn.execute(

@@ -272,12 +272,15 @@ impl UsageTracker {
             };
         }
 
-        // 6. Warning threshold check (optional background shedding for QuickTags)
+        // 6. Warning threshold check (optional background shedding for QuickTags / MemoryUpkeep)
         let warning = detect_warning_message(&cfg, &today, &month, &routine_today, warn_ratio);
-        if source == UsageSource::QuickTags && cfg.pause_background_on_warn && warning.is_some() {
+        if matches!(source, UsageSource::QuickTags | UsageSource::MemoryUpkeep)
+            && cfg.pause_background_on_warn
+            && warning.is_some()
+        {
             return BudgetDecision::Block {
                 rule: "background_warn_pause".into(),
-                reason: "预算已达到预警线，已自动跳过后台快捷标签总结，将额度保留给正常对话。".into(),
+                reason: "预算已达到预警线，已自动跳过后台任务调用，将额度保留给正常对话。".into(),
             };
         }
 

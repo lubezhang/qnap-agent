@@ -55,6 +55,10 @@ function sourceLabel(src: string): string {
       return '角色协作';
     case 'quick_tags':
       return '快捷标签';
+    case 'auto_router':
+      return '智能路由';
+    case 'memory_upkeep':
+      return '后台记忆提炼';
     default:
       return src;
   }

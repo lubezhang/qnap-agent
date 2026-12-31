@@ -797,6 +797,8 @@ pub struct PatchBotInput {
     pub allowed_roots: Option<Vec<String>>,
     pub memory_grants: Option<Vec<MemoryGrant>>,
     pub memory_enabled: Option<bool>,
+    pub auto_upkeep_enabled: Option<bool>,
+    pub room_capture_enabled: Option<bool>,
     pub pinned: Option<bool>,
     pub hidden: Option<bool>,
 }
@@ -870,6 +872,16 @@ pub async fn patch_bot(
     }
     if let Some(v) = patch.memory_enabled {
         bot.memory_enabled = v;
+    }
+    if let Some(v) = patch.auto_upkeep_enabled {
+        bot.auto_upkeep_enabled = v;
+        if !v {
+            // Room capture depends on auto_upkeep_enabled; turning off upkeep clears room capture too
+            bot.room_capture_enabled = false;
+        }
+    }
+    if let Some(v) = patch.room_capture_enabled {
+        bot.room_capture_enabled = v && bot.auto_upkeep_enabled;
     }
     if let Some(v) = patch.pinned {
         bot.pinned = v;
@@ -1122,6 +1134,8 @@ pub struct CreateRoomInput {
     pub group_name: Option<String>,
     pub lead_bot_id: String,
     pub routing_mode: Option<RoutingMode>,
+    pub router_provider_id: Option<String>,
+    pub router_model: Option<String>,
     pub member_bot_ids: Vec<String>,
 }
 
@@ -1156,6 +1170,18 @@ pub async fn create_room(
         group_name: group_name.clone(),
         lead_bot_id: input.lead_bot_id,
         routing_mode: input.routing_mode.unwrap_or(RoutingMode::Lead),
+        router_provider_id: input
+            .router_provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        router_model: input
+            .router_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
         member_bot_ids: input.member_bot_ids,
         thread_id: thread_id.clone(),
         created_at: now,
@@ -1200,6 +1226,8 @@ pub struct PatchRoomInput {
     pub group_name: Option<String>,
     pub lead_bot_id: Option<String>,
     pub routing_mode: Option<RoutingMode>,
+    pub router_provider_id: Option<Option<String>>,
+    pub router_model: Option<Option<String>>,
     pub member_bot_ids: Option<Vec<String>>,
 }
 
@@ -1237,6 +1265,20 @@ pub async fn patch_room(
     }
     if let Some(v) = patch.routing_mode {
         room.routing_mode = v;
+    }
+    if let Some(v) = patch.router_provider_id {
+        room.router_provider_id = v
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+    }
+    if let Some(v) = patch.router_model {
+        room.router_model = v
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
     }
     if let Some(v) = patch.member_bot_ids {
         room.member_bot_ids = v;
@@ -4889,5 +4931,71 @@ pub async fn clear_usage_history(State(state): State<AppState>) -> Response {
     match state.usage.clear_history("owner") {
         Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// --- Portable `.md` Team Package Export / Preview / Import ---
+
+pub async fn export_team_package(
+    State(state): State<AppState>,
+    Json(req): Json<crate::orchestrator::team_pkg::TeamExportRequest>,
+) -> Response {
+    match crate::orchestrator::team_pkg::export_team_package(
+        &state.storage,
+        &state.memory,
+        state.vault.as_ref(),
+        &state.tools,
+        &req,
+    ) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TeamImportPreviewInput {
+    pub markdown: String,
+}
+
+pub async fn preview_team_import(
+    State(state): State<AppState>,
+    Json(input): Json<TeamImportPreviewInput>,
+) -> Response {
+    match crate::orchestrator::team_pkg::preview_team_import(
+        &state.storage,
+        state.vault.as_ref(),
+        &state.tools,
+        &input.markdown,
+    ) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn apply_team_import(
+    State(state): State<AppState>,
+    Json(req): Json<crate::orchestrator::team_pkg::TeamImportApplyRequest>,
+) -> Response {
+    match crate::orchestrator::team_pkg::apply_team_import(
+        &state.storage,
+        &state.memory,
+        state.vault.as_ref(),
+        &state.tools,
+        &req,
+    ) {
+        Ok(result) => {
+            state.bus.emit(
+                "team.imported",
+                None,
+                None,
+                json!({
+                    "created_bots": result.created_bots.len(),
+                    "created_rooms": result.created_rooms.len(),
+                    "created_routines": result.created_routines.len(),
+                }),
+            );
+            (StatusCode::CREATED, Json(result)).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

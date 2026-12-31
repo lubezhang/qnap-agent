@@ -43,6 +43,8 @@ export interface BotProfile {
   allowed_roots: string[];
   memory_grants: MemoryGrant[];
   memory_enabled?: boolean;
+  auto_upkeep_enabled?: boolean;
+  room_capture_enabled?: boolean;
   pinned: boolean;
   hidden: boolean;
   builtin: boolean;
@@ -57,6 +59,8 @@ export interface Room {
   group_name?: string | null;
   lead_bot_id: string;
   routing_mode: RoutingMode;
+  router_provider_id?: string | null;
+  router_model?: string | null;
   member_bot_ids: string[];
   thread_id: string;
   created_at: string;
@@ -632,7 +636,14 @@ export interface TelegramChannelView {
   updated_at: string;
 }
 
-export type UsageSource = 'chat' | 'telegram' | 'routine' | 'delegation' | 'quick_tags';
+export type UsageSource =
+  | 'chat'
+  | 'telegram'
+  | 'routine'
+  | 'delegation'
+  | 'quick_tags'
+  | 'auto_router'
+  | 'memory_upkeep';
 
 export interface LlmUsageEvent {
   id: string;
@@ -812,4 +823,71 @@ export interface ThreadPageResponse {
   page_size: number;
   total_pages: number;
   has_more: boolean;
+}
+
+export interface TeamExportSummary {
+  bot_count: number;
+  room_count: number;
+  routine_count: number;
+  excludes_chat_history: boolean;
+  excludes_memory_files: boolean;
+  excludes_credentials: boolean;
+}
+
+export interface TeamExportResponse {
+  filename: string;
+  markdown: string;
+  summary: TeamExportSummary;
+}
+
+export interface TeamImportPreviewBot {
+  source_id: string;
+  target_id: string;
+  name: string;
+  target_name: string;
+  emoji: string;
+  color: string;
+  role_summary: string;
+  allowed_tools: string[];
+  dropped_tools: string[];
+  soul_chars: number;
+  id_conflict: boolean;
+}
+
+export interface TeamImportPreviewRoom {
+  name: string;
+  routing_mode: RoutingMode;
+  lead_bot_name: string;
+  member_count: number;
+}
+
+export interface TeamImportPreviewRoutine {
+  name: string;
+  bot_name: string;
+  schedule_summary: string;
+  forced_paused: boolean;
+}
+
+export interface TeamImportSecurityReport {
+  credentials_stripped: boolean;
+  memory_excluded: boolean;
+  chat_history_excluded: boolean;
+  routines_forced_paused: boolean;
+  suspicious_secret_hits: number;
+}
+
+export interface TeamImportPreview {
+  format: string;
+  bots: TeamImportPreviewBot[];
+  rooms: TeamImportPreviewRoom[];
+  routines: TeamImportPreviewRoutine[];
+  warnings: string[];
+  security: TeamImportSecurityReport;
+}
+
+export interface TeamImportApplyResult {
+  created_bots: BotProfile[];
+  created_rooms: Room[];
+  created_routines: RoutineRecord[];
+  warnings: string[];
 }

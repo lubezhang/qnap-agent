@@ -317,6 +317,8 @@ pub fn create_bot_flow(
         allowed_roots,
         memory_grants: params.memory_grants,
         memory_enabled: true,
+        auto_upkeep_enabled: false,
+        room_capture_enabled: false,
         pinned: params.pinned,
         hidden: false,
         builtin: false,

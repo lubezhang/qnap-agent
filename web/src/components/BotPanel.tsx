@@ -453,6 +453,47 @@ export function BotPanel() {
     }
   }
 
+  async function onToggleAutoUpkeep() {
+    if (!bot || togglingMemory) return;
+    const next = !bot.auto_upkeep_enabled;
+    setTogglingMemory(true);
+    try {
+      await api.patchBot(bot.id, { auto_upkeep_enabled: next });
+      await loadBootstrap();
+      showToast(
+        next
+          ? '已开启后台自动提炼（每轮对话后自动沉淀关键事实，可随时撤销）'
+          : '已关闭后台自动提炼（恢复零后台 Token 消耗）',
+      );
+    } catch (err: any) {
+      showToast(err?.message || '切换后台提炼开关失败', 'error');
+    } finally {
+      setTogglingMemory(false);
+    }
+  }
+
+  async function onToggleRoomCapture() {
+    if (!bot || togglingMemory) return;
+    const next = !bot.room_capture_enabled;
+    setTogglingMemory(true);
+    try {
+      await api.patchBot(bot.id, {
+        auto_upkeep_enabled: next ? true : bot.auto_upkeep_enabled,
+        room_capture_enabled: next,
+      });
+      await loadBootstrap();
+      showToast(
+        next
+          ? '已开启群聊防幻觉学习（严格校验主人原文引用与工具核验结果）'
+          : '已关闭群聊自动学习',
+      );
+    } catch (err: any) {
+      showToast(err?.message || '切换群聊学习开关失败', 'error');
+    } finally {
+      setTogglingMemory(false);
+    }
+  }
+
   async function onCreateTopic() {
     if (!bot) return;
     const raw = newTopicName.trim().replace(/\.md$/i, '');
@@ -1085,8 +1126,61 @@ export function BotPanel() {
                 }}
               >
                 <option value="lead">主管兜底（未 @ 时由主管回复）</option>
+                <option value="auto">智能路由（1.5s 自动选专员，超时回退主管）</option>
                 <option value="mention_only">仅 @ 响应（需明确 @角色 或 @everyone）</option>
               </select>
+              {room.routing_mode === 'auto' && (
+                <div class="pt-1.5 space-y-1">
+                  <label class="block text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    路由分类模型（可选，留空跟随主管/默认模型）
+                  </label>
+                  <select
+                    value={
+                      room.router_provider_id
+                        ? `${room.router_provider_id}::${room.router_model || ''}`
+                        : ''
+                    }
+                    onChange={(e) => {
+                      const raw = (e.target as HTMLSelectElement).value;
+                      if (!raw) {
+                        void onPatchRoom(
+                          { router_provider_id: null, router_model: null },
+                          '路由模型已恢复默认',
+                        );
+                      } else {
+                        const [pid, mdl] = raw.split('::');
+                        void onPatchRoom(
+                          {
+                            router_provider_id: pid || null,
+                            router_model: mdl || null,
+                          },
+                          '已更新智能路由模型',
+                        );
+                      }
+                    }}
+                    class="w-full px-2.5 py-1.5 rounded-xl border outline-none cursor-pointer text-[11px]"
+                    style={{
+                      background: 'var(--bg-input)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <option value="">自动复用主管或默认可用模型</option>
+                    {providers.value
+                      .filter((p) => p.enabled)
+                      .flatMap((p) => {
+                        const models = Array.from(
+                          new Set([p.default_model, ...(p.models || [])].filter(Boolean)),
+                        );
+                        return models.map((m) => (
+                          <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
+                            {p.name} · {m}
+                          </option>
+                        ));
+                      })}
+                  </select>
+                </div>
+              )}
             </div>
 
             {isCustomRoom && (
@@ -2676,27 +2770,84 @@ export function BotPanel() {
         /* 资料库 (Knowledge / Transparent 4-layer Memory Editor) */
         <div class="flex-1 flex flex-col min-h-0 px-3.5 pb-3">
           <div
-            class="mb-2 px-2.5 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-[11px]"
+            class="mb-2 px-2.5 py-2 rounded-xl border space-y-2 text-[11px]"
             style={{ background: 'var(--bg-card)', borderColor: 'var(--border-subtle)' }}
           >
-            <div class="min-w-0">
-              <div class="font-medium">允许此助手使用记忆</div>
-              <div class="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
-                {bot.memory_enabled === false ? '已暂停注入、召回与写入（文件保留）' : '自动加载核心记忆并按需召回主题与归档'}
+            <div class="flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="font-medium">允许此助手使用记忆</div>
+                <div class="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                  {bot.memory_enabled === false ? '已暂停注入、召回与写入（文件保留）' : '自动加载核心记忆并按需召回主题与归档'}
+                </div>
               </div>
+              <button
+                type="button"
+                disabled={togglingMemory}
+                onClick={onToggleMemoryEnabled}
+                class="shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
+                style={{
+                  background: bot.memory_enabled === false ? 'var(--bg-elevated)' : 'var(--accent)',
+                  color: bot.memory_enabled === false ? 'var(--text-muted)' : 'var(--accent-contrast)',
+                }}
+              >
+                {bot.memory_enabled === false ? '已关闭' : '已开启'}
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={togglingMemory}
-              onClick={onToggleMemoryEnabled}
-              class="shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
-              style={{
-                background: bot.memory_enabled === false ? 'var(--bg-elevated)' : 'var(--accent)',
-                color: bot.memory_enabled === false ? 'var(--text-muted)' : 'var(--accent-contrast)',
-              }}
-            >
-              {bot.memory_enabled === false ? '已关闭' : '已开启'}
-            </button>
+
+            {bot.memory_enabled !== false && (
+              <>
+                <div
+                  class="pt-1.5 border-t flex items-center justify-between gap-2"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <div class="min-w-0">
+                    <div class="font-medium">后台自动提炼（默认关）</div>
+                    <div class="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                      对话后自动提炼事实并记入日记（可撤销；关闭零额外消耗）
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={togglingMemory}
+                    onClick={onToggleAutoUpkeep}
+                    class="shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
+                    style={{
+                      background: bot.auto_upkeep_enabled ? 'var(--accent)' : 'var(--bg-elevated)',
+                      color: bot.auto_upkeep_enabled ? 'var(--accent-contrast)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {bot.auto_upkeep_enabled ? '已开启' : '已关闭'}
+                  </button>
+                </div>
+
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="font-medium">群聊防幻觉学习（默认关）</div>
+                    <div class="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                      仅采信主人原文逐字引用与工具核验结果，防同伴幻觉传染
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={togglingMemory}
+                    onClick={onToggleRoomCapture}
+                    class="shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
+                    style={{
+                      background:
+                        bot.auto_upkeep_enabled && bot.room_capture_enabled
+                          ? 'var(--accent)'
+                          : 'var(--bg-elevated)',
+                      color:
+                        bot.auto_upkeep_enabled && bot.room_capture_enabled
+                          ? 'var(--accent-contrast)'
+                          : 'var(--text-muted)',
+                    }}
+                  >
+                    {bot.auto_upkeep_enabled && bot.room_capture_enabled ? '已开启' : '已关闭'}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
 
           <div class="flex flex-wrap gap-1 pb-2">

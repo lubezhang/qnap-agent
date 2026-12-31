@@ -540,6 +540,26 @@ pub fn migrate_core(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    if current < 13 {
+        // Schema v13: Per-bot optional background memory upkeep & room anti-hallucination capture
+        // (both strictly opt-in, default 0) + optional per-room auto-router model override.
+        let _ = conn.execute(
+            "ALTER TABLE bots ADD COLUMN auto_upkeep_enabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE bots ADD COLUMN room_capture_enabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE rooms ADD COLUMN router_provider_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE rooms ADD COLUMN router_model TEXT", []);
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (13, ?1)",
+            params![now],
+        )?;
+    }
+
     seed_defaults(conn)?;
 
     Ok(())
